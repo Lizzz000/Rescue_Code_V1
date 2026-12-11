@@ -4,9 +4,29 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import queue
 import threading
 import time
-from typing import Callable
+from typing import Any
+from urllib.parse import urlsplit
+
+
+def _optional_number(data: dict, key: str, default: float) -> float:
+    if key not in data:
+        return default
+    value = data[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f'{key} must be a number')
+    return float(value)
+
+
+def _optional_int(data: dict, key: str, default: int) -> int:
+    if key not in data:
+        return default
+    value = data[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f'{key} must be an integer')
+    return value
 
 
 class ConsoleWebServer:
@@ -16,18 +36,21 @@ class ConsoleWebServer:
         web_root: Path,
         host: str = '127.0.0.1',
         port: int = 8092,
-        on_drive_mode: Callable[[int], None] | None = None,
-        on_gripper: Callable[[int, float], None] | None = None,
-        on_clear_watchdog: Callable[[], None] | None = None,
-        on_mission_control: Callable[[int], None] | None = None,
+        on_drive_mode=None,
+        on_gripper=None,
+        on_clear_watchdog=None,
+        on_mission_control=None,
     ) -> None:
         self.teleop_state = teleop_state
         self.web_root = Path(web_root)
+        # 旧调用点仍可传入回调。HTTP 线程只入队，由 ROS 主线程 poll_actions 后再执行。
         self.on_drive_mode = on_drive_mode
         self.on_gripper = on_gripper
         self.on_clear_watchdog = on_clear_watchdog
         self.on_mission_control = on_mission_control
         self._preview_lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+        self._actions: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self._latest_jpeg: bytes = b''
         self.telemetry: dict = {
             'link_online': False,
@@ -52,6 +75,30 @@ class ConsoleWebServer:
     def update_preview_jpeg(self, data: bytes) -> None:
         with self._preview_lock:
             self._latest_jpeg = data
+
+    def update_telemetry(self, patch: dict) -> None:
+        with self._telemetry_lock:
+            for key, value in patch.items():
+                if key == 'odom' and isinstance(value, dict):
+                    self.telemetry['odom'] = dict(value)
+                else:
+                    self.telemetry[key] = value
+
+    def snapshot_telemetry(self) -> dict:
+        with self._telemetry_lock:
+            snap = dict(self.telemetry)
+            odom = snap.get('odom')
+            if isinstance(odom, dict):
+                snap['odom'] = dict(odom)
+            return snap
+
+    def poll_actions(self) -> list[tuple[str, Any]]:
+        items: list[tuple[str, Any]] = []
+        while True:
+            try:
+                items.append(self._actions.get_nowait())
+            except queue.Empty:
+                return items
 
     def start(self) -> None:
         self._thread.start()
@@ -78,19 +125,26 @@ class ConsoleWebServer:
             def _read_json(self) -> dict:
                 n = int(self.headers.get('Content-Length', '0'))
                 raw = self.rfile.read(n) if n > 0 else b'{}'
-                return json.loads(raw.decode('utf-8'))
+                parsed = json.loads(raw.decode('utf-8'))
+                if not isinstance(parsed, dict):
+                    raise TypeError('JSON body must be an object')
+                return parsed
+
+            def _request_path(self) -> str:
+                return urlsplit(self.path).path
 
             def do_GET(self) -> None:
-                if self.path == '/' or self.path == '/index.html':
+                path = self._request_path()
+                if path == '/' or path == '/index.html':
                     html = (parent.web_root / 'index.html').read_bytes()
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/html; charset=utf-8')
                     self.send_header('Content-Length', str(len(html)))
                     self.end_headers()
                     self.wfile.write(html)
-                elif self.path == '/api/status':
-                    self._send_json(200, parent.telemetry)
-                elif self.path == '/api/preview.jpg':
+                elif path == '/api/status':
+                    self._send_json(200, parent.snapshot_telemetry())
+                elif path == '/api/preview.jpg':
                     with parent._preview_lock:
                         jpg = parent._latest_jpeg
                     if not jpg:
@@ -106,6 +160,7 @@ class ConsoleWebServer:
                     self._send_json(404, {'error': 'not found'})
 
             def do_POST(self) -> None:
+                path = self._request_path()
                 try:
                     data = self._read_json()
                 except Exception as exc:
@@ -113,34 +168,39 @@ class ConsoleWebServer:
                     return
 
                 now = time.monotonic()
-                if self.path == '/api/teleop':
-                    cmd = parent.teleop_state.set_command(
-                        float(data.get('vx', 0.0)),
-                        float(data.get('vy', 0.0)),
-                        float(data.get('wz', 0.0)),
-                        now,
-                    )
-                    self._send_json(200, {'ok': True, 'vx': cmd.vx, 'vy': cmd.vy, 'wz': cmd.wz})
-                elif self.path == '/api/release':
-                    parent.teleop_state.release(now)
-                    self._send_json(200, {'ok': True})
-                elif self.path == '/api/drive_mode':
-                    if parent.on_drive_mode:
-                        parent.on_drive_mode(int(data.get('mode', 2)))
-                    self._send_json(200, {'ok': True})
-                elif self.path == '/api/gripper':
-                    if parent.on_gripper:
-                        parent.on_gripper(int(data.get('action', 1)), float(data.get('target_deg', 0.0)))
-                    self._send_json(200, {'ok': True})
-                elif self.path == '/api/clear_watchdog':
-                    if parent.on_clear_watchdog:
-                        parent.on_clear_watchdog()
-                    self._send_json(200, {'ok': True})
-                elif self.path == '/api/mission':
-                    if parent.on_mission_control:
-                        parent.on_mission_control(int(data.get('command', 1)))
-                    self._send_json(200, {'ok': True})
-                else:
-                    self._send_json(404, {'error': 'not found'})
+                try:
+                    if path == '/api/teleop':
+                        cmd = parent.teleop_state.set_command(
+                            _optional_number(data, 'vx', 0.0),
+                            _optional_number(data, 'vy', 0.0),
+                            _optional_number(data, 'wz', 0.0),
+                            now,
+                        )
+                        self._send_json(200, {'ok': True, 'vx': cmd.vx, 'vy': cmd.vy, 'wz': cmd.wz})
+                    elif path == '/api/release':
+                        parent.teleop_state.release(now)
+                        self._send_json(200, {'ok': True})
+                    elif path == '/api/drive_mode':
+                        parent._actions.put(('drive_mode', _optional_int(data, 'mode', 2)))
+                        self._send_json(200, {'ok': True})
+                    elif path == '/api/gripper':
+                        parent._actions.put((
+                            'gripper',
+                            (
+                                _optional_int(data, 'action', 1),
+                                _optional_number(data, 'target_deg', 0.0),
+                            ),
+                        ))
+                        self._send_json(200, {'ok': True})
+                    elif path == '/api/clear_watchdog':
+                        parent._actions.put(('clear_watchdog', None))
+                        self._send_json(200, {'ok': True})
+                    elif path == '/api/mission':
+                        parent._actions.put(('mission', _optional_int(data, 'command', 1)))
+                        self._send_json(200, {'ok': True})
+                    else:
+                        self._send_json(404, {'error': 'not found'})
+                except (TypeError, ValueError) as exc:
+                    self._send_json(400, {'error': str(exc)})
 
         return Handler

@@ -25,8 +25,19 @@ void ChassisHal_Tick100Hz(uint32_t now_ms);
 void ChassisActuator_ApplyOmniVelocity(
     uint8_t mode, int16_t vx_mmps, int16_t vy_mmps, int16_t wz_mradps);
 
-/** Execute gripper action from 0x02 command and return immediate ack status (0x11). */
+/**
+ * 执行 0x02 并立刻回复一帧 0x11。
+ * 受理且开始运动返回 MOVING(1)，非法指令返回 REJECTED(5)。
+ * 这只是受理回执，终态要等 ChassisHal_ReportGripperResult。
+ */
 uint8_t ChassisActuator_ExecuteGripper(const ChassisGripperCmd *cmd);
+
+/**
+ * 夹爪进入 REACHED(2) / STALLED(3) / TIMEOUT(4) 时调用。
+ * 实现必须同步更新随后 0x10 的 gripper_state，并再发送一帧终态 0x11。
+ */
+void ChassisHal_ReportGripperResult(
+    uint32_t req_id, uint8_t terminal_status, int16_t gripper_pos_01deg);
 
 /** Non-blocking UART DMA transmit primitive implemented by STM32 BSP. */
 size_t ChassisHal_UartDmaSend(const uint8_t *bytes, size_t len);

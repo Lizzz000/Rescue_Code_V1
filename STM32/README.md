@@ -9,6 +9,7 @@ STM32/
 ├── Interface/                # [已提供] 与 Jetson 严格对齐的 C99 协议与回调钩子
 │   ├── serial_frame.h
 │   ├── chassis_protocol.h
+│   ├── chassis_core.h
 │   └── chassis_hal_hooks.h
 ├── Core/                     # CubeMX 生成的启动、时钟、USART+DMA、定时器与 CAN 外设配置
 ├── BSP/                      # 串口 DMA+IDLE 收发、编码器/CAN 电机反馈、IMU 与夹爪执行器
@@ -34,7 +35,65 @@ STM32/
 2. **1 kHz 控制周期** (`ChassisHal_Tick1kHz`)：执行三轮电机闭环与 250 ms 看门狗检测；超时立即零速刹车并置位 `CHASSIS_FLAG_WATCHDOG_LATCHED` (`bit 1`)。
 3. **看门狗解锁握手**：锁存后仅当连续收到 **3 帧 `mode = CHASSIS_MODE_DISABLE (0)`** 时清除 `WATCHDOG_LATCHED`（Jetson 端 `omni_driver` 会自动执行解锁）。
 4. **100 Hz 遥测周期** (`ChassisHal_Tick100Hz`)：打包发送 28 B `0x10` 帧。
+5. **夹爪回执**：收到 `0x02` 时立即回复一次 `0x11`。受理并开始运动回 `MOVING (1)`，非法指令回 `REJECTED (5)`。到达终态 `REACHED (2)`、`STALLED (3)` 或 `TIMEOUT (4)` 时，同步更新 `0x10` 的 `gripper_state`，并调用 `ChassisHal_ReportGripperResult` 再发送一帧终态 `0x11`。业务结构体含对齐填充，禁止直接 `memcpy` 到串口，必须使用 `ChassisProtocol_Encode*` / `Decode*`。
 
-## 4. 联调自检
+## 4. 最小 App 循环
+
+`chassis_core.h` 已包含正逆运动学、中点里程计、250 ms 看门狗和 3 帧 `DISABLE` 解锁。CubeMX 工程只需在 1 kHz 任务里对接编码器、IMU 和串口 DMA：
+
+```c
+#include "chassis_core.h"
+
+static ChassisCoreState g_core;
+
+void App_Init(void)
+{
+    ChassisCore_Init(&g_core, 160.0f); /* 半径 mm，与 chassis_radius_m = 0.160 一致 */
+    g_core.battery_mv = 24000U;
+}
+
+void App_OnUartBytes(const uint8_t *bytes, size_t len, uint32_t now_ms)
+{
+    ChassisCore_OnRxBytes(&g_core, bytes, len, now_ms);
+    if (g_core.tx_len > 0U) {
+        UartDma_Send(g_core.tx_frame, g_core.tx_len); /* 即时 0x11 */
+        g_core.tx_len = 0U;
+    }
+    Motor_SetWheelSpeed(g_core.cmd_wheel_mmps);
+}
+
+void App_Tick1kHz(uint32_t now_ms)
+{
+    float wheel_mmps[3];
+    int16_t gyro_z = 0;
+    bool imu_ready = Imu_ReadGyroZ(&gyro_z);
+    Encoder_ReadWheelMmps(wheel_mmps);
+    ChassisCore_Tick1kHz(&g_core, now_ms, wheel_mmps, imu_ready, gyro_z);
+    Motor_SetWheelSpeed(g_core.cmd_wheel_mmps);
+    if (g_core.tx_len > 0U) {
+        UartDma_Send(g_core.tx_frame, g_core.tx_len); /* 夹爪超时终态 0x11 */
+        g_core.tx_len = 0U;
+    }
+}
+
+void App_OnGripperDone(uint8_t terminal_status, int16_t pos_01deg)
+{
+    /* 到位传 CHASSIS_GRIPPER_REACHED，夹住物块堵转传 CHASSIS_GRIPPER_STALLED */
+    ChassisCore_CompleteGripper(&g_core, terminal_status, pos_01deg);
+    if (g_core.tx_len > 0U) {
+        UartDma_Send(g_core.tx_frame, g_core.tx_len);
+        g_core.tx_len = 0U;
+    }
+}
+
+void App_Tick100Hz(uint32_t now_ms)
+{
+    uint8_t frame[40];
+    size_t len = ChassisCore_BuildTelemetryFrame(&g_core, now_ms, frame);
+    UartDma_Send(frame, len);
+}
+```
+
+## 5. 联调自检
 
 可使用 [serial_protocol_v2.md](../docs/serial_protocol_v2.md) 中的 4 组 Golden Hex Vectors 进行环回测试。

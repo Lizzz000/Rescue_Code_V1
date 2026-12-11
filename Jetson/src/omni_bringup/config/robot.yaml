@@ -1,6 +1,116 @@
 version: 2
 advanced_config: robot_advanced.yaml
 
+# 全局坐标系：场地中心物块堆为原点 (0.0, 0.0)，+X 向前，+Y 向左，逆时针 yaw_deg 为正。
+
+# ==================== 1. 比赛场次与出发区选择 ====================
+match:
+  # 当前上场出发区，也可用 launch 参数 departure_zone 覆盖
+  active_departure_zone: left_red
+  auto_start: true
+  max_supply_count: 2
+  max_total_deliveries: 4
+  first_trip_single_green: true
+
+# ==================== 2. 赛场全局坐标与各出发区档案 ====================
+arena:
+  pile_scatter_xy_m: [0.00, 0.00]
+  center_search_standoff_m: 0.20
+  departure_zones:
+    left_red:
+      use_blue_interior: false
+      start_xy_yaw_deg: [-1.20, 0.85, -35.0]
+      transit_waypoints: ""
+      safe_zone_standoff_xy_yaw_deg: [-1.15, 0.00, 180.0]
+      left_half_lateral_offset_m: 0.155
+      right_half_lateral_offset_m: -0.155
+    right_red:
+      use_blue_interior: false
+      start_xy_yaw_deg: [-1.20, -0.85, 35.0]
+      transit_waypoints: ""
+      safe_zone_standoff_xy_yaw_deg: [-1.15, 0.00, 180.0]
+      left_half_lateral_offset_m: 0.155
+      right_half_lateral_offset_m: -0.155
+    left_blue:
+      use_blue_interior: true
+      start_xy_yaw_deg: [1.20, -0.85, 145.0]
+      transit_waypoints: ""
+      safe_zone_standoff_xy_yaw_deg: [1.15, 0.00, 0.0]
+      left_half_lateral_offset_m: 0.155
+      right_half_lateral_offset_m: -0.155
+    right_blue:
+      use_blue_interior: true
+      start_xy_yaw_deg: [1.20, 0.85, -145.0]
+      transit_waypoints: ""
+      safe_zone_standoff_xy_yaw_deg: [1.15, 0.00, 0.0]
+      left_half_lateral_offset_m: 0.155
+      right_half_lateral_offset_m: -0.155
+
+# ==================== 3. 开局到达物块堆旋转 1 圈撞散 ====================
+scatter:
+  enabled: true
+  spin_angle_deg: 360.0
+  spin_wz_rad_s: 2.20
+  spin_vx_mps: 0.00
+  timeout_s: 5.0
+
+# ==================== 4. 夹爪动作与 ROI 夹取确认 ====================
+gripper:
+  open_deg: 0.0
+  close_deg: -50.0
+  cmd_timeout_ms: 1500
+  keep_closed_while_moving: true
+  grasp_advance_speed_mps: 0.18
+  grasp_advance_duration_s: 0.12
+  roi:
+    enabled: true
+    xywh_norm: [0.35, 0.66, 0.30, 0.32]
+    min_confidence: 0.25
+    confirm_frames: 3
+    min_pass_frames: 2
+    timeout_s: 0.65
+  roi_fail_recovery:
+    retreat_speed_mps: 0.22
+    retreat_duration_s: 0.70
+    turn_away_deg: 18.0
+    strafe_speed_mps: 0.18
+
+# ==================== 5. 安全区半区投放、盲推、后退重对准与里程计校准 ====================
+drop:
+  whole_target_xy: [0.5077, 0.3250]
+  left_half_target_xy: [0.5000, 0.3400]
+  right_half_target_xy: [0.5000, 0.3400]
+  zone_align_tol_xy: [0.020, 0.020]
+  zone_align_confirm_frames: 2
+  zone_align_timeout_s: 4.0
+  blind_push_speed_mps: 0.25
+  blind_push_duration_s: 1.10
+  retreat_speed_mps: 0.25
+  retreat_duration_s: 1.15
+  realign_update_yaw: false
+
+# ==================== 6. 全向导航与视觉伺服参数 ====================
+control:
+  nav_kp_xy: 1.40
+  nav_max_speed_mps: 0.50
+  nav_kp_yaw: 2.20
+  nav_max_wz_rad_s: 2.00
+  nav_pos_tol_m: 0.05
+  nav_yaw_tol_deg: 3.5
+  cargo_target_xy: [0.50, 0.80]
+  cargo_align_tol_xy: [0.025, 0.025]
+  cargo_align_confirm_frames: 2
+  cargo_lateral_gate_norm: 0.10
+  cargo_servo_timeout_s: 6.0
+  search_patrol_period_s: 8.0
+  servo_kp_zone: 0.55
+  servo_max_zone_mps: 0.30
+  servo_kp_cargo_x: 0.65
+  servo_kp_cargo_y: 0.60
+  servo_max_cargo_mps: 0.35
+  scan_wz_rad_s: 0.45
+  scan_half_sector_deg: 75.0
+
 shared:
   image:
     width: 1920

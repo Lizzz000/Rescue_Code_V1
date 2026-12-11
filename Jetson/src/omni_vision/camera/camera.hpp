@@ -46,7 +46,7 @@ struct CameraConfig
   /// gstreamer 自动管线在请求 MJPG/JPEG 时使用 NVDEC 解码；原始格式走对应的原始图像管线。
   /// MJPEG 在本地转为 BGR，其他自动管线输出 BGR；自定义管线必须在 appsink 前协商为 BGR。
   /// 自动MJPEG先按JPEG边界组帧，再由解码和颜色转换前的单项队列保留最新画面；组帧不校验熵数据。
-  /// appsink仍只缓存一项，自定义管线不会被额外插入组帧步骤。
+  /// buffer_size > 0 时 appsink 使用同样的 max-buffers 并丢弃旧帧；内部 leaky queue 仍只留 1 帧。自定义管线不会被额外插入组帧步骤。
   /// 是否支持及其实际帧率、CPU 开销需在目标设备验证。
   std::string backend{"v4l2"};
 

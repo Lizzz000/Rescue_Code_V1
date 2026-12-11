@@ -127,13 +127,6 @@ tracking:
     blue_min_distance_ratio: 0.10
 
 mission:
-  auto_start: true
-  max_supply_count: 2
-  max_total_deliveries: 4
-  whole_target_x: 0.5077
-  whole_target_y: 0.3250
-  cargo_target_x: 0.50
-  cargo_target_y: 0.80
   vision_task_topic: /detect_node/active_task
   field_topic: /detect_node/field/results
   target_topic: /select_node/target

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -101,14 +102,34 @@ def load_and_validate(config_path: Path, schema_path: Path | None = None) -> dic
     return merged
 
 
-def _resolve_abs(path_value: str, base_dir: Path) -> str:
+def _resolve_model_path(
+    path_value: str,
+    base_dir: Path,
+    vision_share: Path | None = None,
+) -> str:
+    """把模型或标签路径解析成绝对路径。
+
+    相对路径按安装前缀、omni_vision 的 share，以及工作区祖先目录依次查找。
+    单测环境里文件可能不存在，此时仍返回相对 base_dir 的绝对路径。
+    """
     s = str(path_value).strip()
     if not s:
         return ''
     p = Path(s)
-    if not p.is_absolute():
-        p = base_dir / p
-    return str(p.resolve())
+    if p.is_absolute():
+        return str(p.resolve())
+
+    candidates = [base_dir / p]
+    if vision_share is not None:
+        candidates.append(vision_share / 'models' / p.name)
+        candidates.append(vision_share / p)
+    for ancestor in list(base_dir.parents)[:4]:
+        candidates.append(ancestor / p)
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate.resolve())
+    return str((base_dir / p).resolve())
 
 
 def _compile_field_params(vision: dict[str, Any]) -> dict[str, Any]:
@@ -221,9 +242,183 @@ def _compile_field_params(vision: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _as_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f'{name} must be a number')
+    number = float(value)
+    if not math.isfinite(number):
+        raise ConfigError(f'{name} must be finite')
+    return number
+
+
+def _vec(value: Any, length: int, name: str) -> list[float]:
+    if not isinstance(value, list) or len(value) != length:
+        raise ConfigError(f'{name} must have length {length}')
+    return [_as_number(item, name) for item in value]
+
+
+def _nonneg(value: Any, name: str) -> float:
+    number = _as_number(value, name)
+    if number < 0.0:
+        raise ConfigError(f'{name} must be >= 0')
+    return number
+
+
+def _reject_empty_lists(value: Any, path: str) -> None:
+    if isinstance(value, list):
+        if len(value) == 0:
+            raise ConfigError(f'empty list at {path}')
+        for index, item in enumerate(value):
+            _reject_empty_lists(item, f'{path}[{index}]')
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _reject_empty_lists(item, f'{path}.{key}')
+
+
+def _selected_zone(cfg: dict[str, Any], departure_zone_override: str | None) -> tuple[str, dict[str, Any]]:
+    arena = cfg.get('arena', {})
+    zones = arena.get('departure_zones', {})
+    if not isinstance(zones, dict) or not zones:
+        raise ConfigError('arena.departure_zones is empty')
+    match = cfg.get('match', {})
+    override = (departure_zone_override or '').strip()
+    zone_name = override or str(match.get('active_departure_zone', '')).strip()
+    if zone_name not in zones or not isinstance(zones[zone_name], dict):
+        available = ', '.join(sorted(str(key) for key in zones))
+        raise ConfigError(f"Unknown departure_zone {zone_name!r}, available: {available}")
+    return zone_name, zones[zone_name]
+
+
+def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -> dict[str, Any]:
+    match = cfg.get('match', {})
+    mission = cfg.get('mission', {})
+    arena = cfg.get('arena', {})
+    scatter = cfg.get('scatter', {})
+    gripper = cfg.get('gripper', {})
+    roi = gripper.get('roi', {})
+    recover = gripper.get('roi_fail_recovery', {})
+    drop = cfg.get('drop', {})
+    control = cfg.get('control', {})
+    shared = cfg.get('shared', {})
+    classes = shared.get('classes', {})
+    img = shared.get('image', {})
+    tracking = cfg.get('tracking', {})
+    trk = tracking.get('track', {})
+
+    start = _vec(zone.get('start_xy_yaw_deg'), 3, f'{zone_name}.start_xy_yaw_deg')
+    safe = _vec(zone.get('safe_zone_standoff_xy_yaw_deg'), 3, f'{zone_name}.safe_zone_standoff_xy_yaw_deg')
+    pile = _vec(arena.get('pile_scatter_xy_m', [0.0, 0.0]), 2, 'arena.pile_scatter_xy_m')
+    roi_xywh = _vec(roi.get('xywh_norm', [0.35, 0.66, 0.30, 0.32]), 4, 'gripper.roi.xywh_norm')
+    whole = _vec(drop.get('whole_target_xy', [0.5077, 0.3250]), 2, 'drop.whole_target_xy')
+    left_half = _vec(drop.get('left_half_target_xy', [0.50, 0.34]), 2, 'drop.left_half_target_xy')
+    right_half = _vec(drop.get('right_half_target_xy', [0.50, 0.34]), 2, 'drop.right_half_target_xy')
+    zone_tol = _vec(drop.get('zone_align_tol_xy', [0.020, 0.020]), 2, 'drop.zone_align_tol_xy')
+    cargo_xy = _vec(control.get('cargo_target_xy', [0.50, 0.80]), 2, 'control.cargo_target_xy')
+    cargo_tol = _vec(control.get('cargo_align_tol_xy', [0.025, 0.025]), 2, 'control.cargo_align_tol_xy')
+    waypoints = zone.get('transit_waypoints', '')
+    if not isinstance(waypoints, str):
+        raise ConfigError(f'{zone_name}.transit_waypoints must be a string')
+
+    def deg(name: str, value: Any) -> float:
+        return _as_number(value, name) * math.pi / 180.0
+
+    return {
+        'auto_start': bool(match.get('auto_start', mission.get('auto_start', True))),
+        'max_supply_count': int(match.get('max_supply_count', mission.get('max_supply_count', 2))),
+        'max_total_deliveries': int(match.get('max_total_deliveries', mission.get('max_total_deliveries', 4))),
+        'first_trip_single_green': bool(match.get('first_trip_single_green', True)),
+        'active_departure_zone': zone_name,
+        'green_class_id': int(classes.get('green', 0)),
+        'blue_class_id': int(classes.get('blue', 1)),
+        'black_class_id': int(classes.get('black', 2)),
+        'orange_class_id': int(classes.get('orange', 3)),
+        'start_x_m': start[0],
+        'start_y_m': start[1],
+        'start_yaw_rad': deg(f'{zone_name}.start_yaw_deg', start[2]),
+        'transit_waypoints': waypoints,
+        'pile_x_m': pile[0],
+        'pile_y_m': pile[1],
+        'center_search_standoff_m': _nonneg(arena.get('center_search_standoff_m', 0.20), 'arena.center_search_standoff_m'),
+        'safe_zone_x_m': safe[0],
+        'safe_zone_y_m': safe[1],
+        'safe_zone_yaw_rad': deg(f'{zone_name}.safe_yaw_deg', safe[2]),
+        'left_half_lateral_offset_m': _as_number(zone.get('left_half_lateral_offset_m', 0.155), 'left_half_lateral_offset_m'),
+        'right_half_lateral_offset_m': _as_number(zone.get('right_half_lateral_offset_m', -0.155), 'right_half_lateral_offset_m'),
+        'scatter_enabled': bool(scatter.get('enabled', True)),
+        'scatter_spin_angle_rad': deg('scatter.spin_angle_deg', scatter.get('spin_angle_deg', 360.0)),
+        'scatter_spin_wz_rad_s': _as_number(scatter.get('spin_wz_rad_s', 2.20), 'scatter.spin_wz_rad_s'),
+        'scatter_spin_vx_mps': _as_number(scatter.get('spin_vx_mps', 0.0), 'scatter.spin_vx_mps'),
+        'scatter_timeout_s': _nonneg(scatter.get('timeout_s', 5.0), 'scatter.timeout_s'),
+        'gripper_open_deg': _as_number(gripper.get('open_deg', 0.0), 'gripper.open_deg'),
+        'gripper_close_deg': _as_number(gripper.get('close_deg', -50.0), 'gripper.close_deg'),
+        'gripper_cmd_timeout_ms': int(_nonneg(gripper.get('cmd_timeout_ms', 1500), 'gripper.cmd_timeout_ms')),
+        'keep_closed_while_moving': bool(gripper.get('keep_closed_while_moving', True)),
+        'grasp_advance_speed_mps': _nonneg(gripper.get('grasp_advance_speed_mps', 0.18), 'gripper.grasp_advance_speed_mps'),
+        'grasp_advance_duration_s': _nonneg(gripper.get('grasp_advance_duration_s', 0.12), 'gripper.grasp_advance_duration_s'),
+        'roi_enabled': bool(roi.get('enabled', True)),
+        'roi_x': roi_xywh[0],
+        'roi_y': roi_xywh[1],
+        'roi_w': _nonneg(roi_xywh[2], 'gripper.roi.width'),
+        'roi_h': _nonneg(roi_xywh[3], 'gripper.roi.height'),
+        'roi_min_confidence': _nonneg(roi.get('min_confidence', 0.25), 'gripper.roi.min_confidence'),
+        'roi_confirm_frames': int(_nonneg(roi.get('confirm_frames', 3), 'gripper.roi.confirm_frames')),
+        'roi_min_pass_frames': int(_nonneg(roi.get('min_pass_frames', 2), 'gripper.roi.min_pass_frames')),
+        'roi_timeout_s': _nonneg(roi.get('timeout_s', 0.65), 'gripper.roi.timeout_s'),
+        'roi_fail_retreat_speed_mps': _nonneg(recover.get('retreat_speed_mps', 0.22), 'gripper.roi_fail_recovery.retreat_speed_mps'),
+        'roi_fail_retreat_duration_s': _nonneg(recover.get('retreat_duration_s', 0.70), 'gripper.roi_fail_recovery.retreat_duration_s'),
+        'roi_fail_turn_away_rad': deg('gripper.roi_fail_recovery.turn_away_deg', recover.get('turn_away_deg', 18.0)),
+        'roi_fail_strafe_speed_mps': _nonneg(recover.get('strafe_speed_mps', 0.18), 'gripper.roi_fail_recovery.strafe_speed_mps'),
+        'whole_target_x': whole[0],
+        'whole_target_y': whole[1],
+        'left_half_target_x': left_half[0],
+        'left_half_target_y': left_half[1],
+        'right_half_target_x': right_half[0],
+        'right_half_target_y': right_half[1],
+        'zone_align_tol_x': _nonneg(zone_tol[0], 'drop.zone_align_tol_x'),
+        'zone_align_tol_y': _nonneg(zone_tol[1], 'drop.zone_align_tol_y'),
+        'zone_align_confirm_frames': int(_nonneg(drop.get('zone_align_confirm_frames', 2), 'drop.zone_align_confirm_frames')),
+        'zone_align_timeout_s': _nonneg(drop.get('zone_align_timeout_s', 4.0), 'drop.zone_align_timeout_s'),
+        'blind_push_speed_mps': _nonneg(drop.get('blind_push_speed_mps', 0.25), 'drop.blind_push_speed_mps'),
+        'blind_push_duration_s': _nonneg(drop.get('blind_push_duration_s', 1.10), 'drop.blind_push_duration_s'),
+        'retreat_speed_mps': _nonneg(drop.get('retreat_speed_mps', 0.25), 'drop.retreat_speed_mps'),
+        'retreat_duration_s': _nonneg(drop.get('retreat_duration_s', 1.15), 'drop.retreat_duration_s'),
+        'realign_update_yaw': bool(drop.get('realign_update_yaw', False)),
+        'nav_kp_xy': _nonneg(control.get('nav_kp_xy', 1.40), 'control.nav_kp_xy'),
+        'nav_max_speed_mps': _nonneg(control.get('nav_max_speed_mps', 0.50), 'control.nav_max_speed_mps'),
+        'nav_kp_yaw': _nonneg(control.get('nav_kp_yaw', 2.20), 'control.nav_kp_yaw'),
+        'nav_max_wz_rad_s': _nonneg(control.get('nav_max_wz_rad_s', 2.00), 'control.nav_max_wz_rad_s'),
+        'nav_pos_tol_m': _nonneg(control.get('nav_pos_tol_m', 0.05), 'control.nav_pos_tol_m'),
+        'nav_yaw_tol_rad': deg('control.nav_yaw_tol_deg', control.get('nav_yaw_tol_deg', 3.5)),
+        'cargo_target_x': cargo_xy[0],
+        'cargo_target_y': cargo_xy[1],
+        'cargo_align_tol_x': _nonneg(cargo_tol[0], 'control.cargo_align_tol_x'),
+        'cargo_align_tol_y': _nonneg(cargo_tol[1], 'control.cargo_align_tol_y'),
+        'cargo_align_confirm_frames': int(_nonneg(control.get('cargo_align_confirm_frames', 2), 'control.cargo_align_confirm_frames')),
+        'cargo_lateral_gate_norm': _nonneg(control.get('cargo_lateral_gate_norm', 0.10), 'control.cargo_lateral_gate_norm'),
+        'cargo_servo_timeout_s': _nonneg(control.get('cargo_servo_timeout_s', 6.0), 'control.cargo_servo_timeout_s'),
+        'search_patrol_period_s': _nonneg(control.get('search_patrol_period_s', 8.0), 'control.search_patrol_period_s'),
+        'servo_kp_zone': _nonneg(control.get('servo_kp_zone', 0.55), 'control.servo_kp_zone'),
+        'servo_max_zone_mps': _nonneg(control.get('servo_max_zone_mps', 0.30), 'control.servo_max_zone_mps'),
+        'servo_kp_cargo_x': _nonneg(control.get('servo_kp_cargo_x', 0.65), 'control.servo_kp_cargo_x'),
+        'servo_kp_cargo_y': _nonneg(control.get('servo_kp_cargo_y', 0.60), 'control.servo_kp_cargo_y'),
+        'servo_max_cargo_mps': _nonneg(control.get('servo_max_cargo_mps', 0.35), 'control.servo_max_cargo_mps'),
+        'scan_wz_rad_s': _nonneg(control.get('scan_wz_rad_s', 0.45), 'control.scan_wz_rad_s'),
+        'scan_half_sector_rad': deg('control.scan_half_sector_deg', control.get('scan_half_sector_deg', 75.0)),
+        'image_width': int(img.get('width', 1920)),
+        'image_height': int(img.get('height', 1080)),
+        'vision_task_topic': str(mission.get('vision_task_topic', '/detect_node/active_task')),
+        'field_topic': str(mission.get('field_topic', '/detect_node/field/results')),
+        'target_topic': str(mission.get('target_topic', '/select_node/target')),
+        'vision_service': str(mission.get('vision_service', '/detect_node/set_field')),
+        'detections_topic': str(trk.get('detections_topic', '/detect_node/seg/detections')),
+    }
+
+
 def compile_node_params(
     cfg: dict[str, Any],
     workspace_root: Path | None = None,
+    vision_share: Path | None = None,
+    departure_zone_override: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     base_dir = workspace_root or Path(__file__).resolve().parents[3]
     serial = cfg.get('serial', {})
@@ -237,13 +432,17 @@ def compile_node_params(
     tracking = cfg.get('tracking', {})
     trk = tracking.get('track', {})
     sel = tracking.get('select', {})
-    mission = cfg.get('mission', {})
+    mission = cfg.get('match', {})
+    legacy_mission = cfg.get('mission', {})
     console = cfg.get('console', {})
+    zone_name, zone = _selected_zone(cfg, departure_zone_override)
 
     detect_params: dict[str, Any] = {
         'task': str(det.get('task', 'both')),
-        'seg_model_path': _resolve_abs(str(vision.get('seg_model_path', 'Models/seg.fp16.trt')), base_dir),
-        'seg_labels_path': _resolve_abs(str(vision.get('seg_labels_path', '')), base_dir),
+        'seg_model_path': _resolve_model_path(
+            str(vision.get('seg_model_path', 'Models/seg.fp16.trt')), base_dir, vision_share),
+        'seg_labels_path': _resolve_model_path(
+            str(vision.get('seg_labels_path', '')), base_dir, vision_share),
         'dla_core': int(det.get('dla_core', -1)),
         'conf_threshold_seg': float(vision.get('conf_threshold_seg', 0.25)),
         'nms_threshold': float(det.get('nms_threshold', 0.7)),
@@ -273,8 +472,11 @@ def compile_node_params(
         'frame_id': str(det.get('frame_id', 'camera_optical_frame')),
     }
     detect_params.update(_compile_field_params(vision))
+    # 出发区颜色直接决定场地内部是红底还是蓝底。
+    detect_params['field.use_blue_interior'] = bool(zone.get('use_blue_interior', False))
+    max_supply_count = int(mission.get('max_supply_count', legacy_mission.get('max_supply_count', 2)))
 
-    return {
+    compiled = {
         'chassis_driver_node': {
             'serial_device': str(serial.get('device', '/dev/ttyUSB0')),
             'baudrate': int(serial.get('baudrate', 921600)),
@@ -312,29 +514,15 @@ def compile_node_params(
             'candidate_class_points': [float(x) for x in shared.get('candidate_class_points', [5.0, 10.0, 15.0])],
             'blue_class_id': int(classes.get('blue', 1)),
             'first_class_id': int(classes.get('green', 0)),
+            'supply_class_ids': [int(classes.get('green', 0)), int(classes.get('black', 2))],
+            'max_supply_count': max_supply_count,
             'reset_timeout_s': float(sel.get('reset_timeout_s', 1.0)),
         },
-        'mission_node': {
-            'auto_start': bool(mission.get('auto_start', True)),
-            'max_supply_count': int(mission.get('max_supply_count', 2)),
-            'max_total_deliveries': int(mission.get('max_total_deliveries', 4)),
-            'green_class_id': int(classes.get('green', 0)),
-            'blue_class_id': int(classes.get('blue', 1)),
-            'black_class_id': int(classes.get('black', 2)),
-            'orange_class_id': int(classes.get('orange', 3)),
-            'whole_target_x': float(mission.get('whole_target_x', 0.5077)),
-            'whole_target_y': float(mission.get('whole_target_y', 0.3250)),
-            'cargo_target_x': float(mission.get('cargo_target_x', 0.50)),
-            'cargo_target_y': float(mission.get('cargo_target_y', 0.80)),
-            'image_width': int(img.get('width', 1920)),
-            'image_height': int(img.get('height', 1080)),
-            'vision_task_topic': str(mission.get('vision_task_topic', '/detect_node/active_task')),
-            'field_topic': str(mission.get('field_topic', '/detect_node/field/results')),
-            'target_topic': str(mission.get('target_topic', '/select_node/target')),
-            'vision_service': str(mission.get('vision_service', '/detect_node/set_field')),
-        },
+        'mission_node': _mission_params(cfg, zone_name, zone),
         'omni_console_node': {
             'web_host': str(console.get('web_host', '127.0.0.1')),
             'web_port': int(console.get('web_port', 8092)),
         },
     }
+    _reject_empty_lists(compiled, 'params')
+    return compiled

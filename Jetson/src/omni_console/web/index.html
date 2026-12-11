@@ -51,12 +51,53 @@
       KeyA: [0, 0.40, 0], KeyD: [0, -0.40, 0],
       KeyQ: [0, 0, 1.4], KeyE: [0, 0, -1.4]
     };
-    let activeKey = null;
+    const held = new Set();
+    let repeatTimer = null;
+
+    function sendHeld() {
+      let vx = 0, vy = 0, wz = 0;
+      held.forEach((code) => {
+        const value = keyMap[code];
+        if (!value) return;
+        vx += value[0];
+        vy += value[1];
+        wz += value[2];
+      });
+      post('/api/teleop', {vx, vy, wz});
+    }
+
+    function startRepeat() {
+      if (repeatTimer !== null) return;
+      repeatTimer = setInterval(() => {
+        if (held.size === 0) return;
+        sendHeld();
+      }, 100);
+    }
+
+    function stopAll() {
+      held.clear();
+      if (repeatTimer !== null) {
+        clearInterval(repeatTimer);
+        repeatTimer = null;
+      }
+      post('/api/release', {});
+    }
+
     window.addEventListener('keydown', (e) => {
-      if (keyMap[e.code]) { activeKey = e.code; const [vx, vy, wz] = keyMap[e.code]; post('/api/teleop', {vx, vy, wz}); }
+      if (!keyMap[e.code] || e.repeat) return;
+      held.add(e.code);
+      sendHeld();
+      startRepeat();
     });
     window.addEventListener('keyup', (e) => {
-      if (e.code === activeKey) { activeKey = null; post('/api/release', {}); }
+      if (!held.has(e.code)) return;
+      held.delete(e.code);
+      if (held.size === 0) stopAll();
+      else sendHeld();
+    });
+    window.addEventListener('blur', stopAll);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopAll();
     });
     setInterval(async () => {
       const res = await fetch('/api/status');

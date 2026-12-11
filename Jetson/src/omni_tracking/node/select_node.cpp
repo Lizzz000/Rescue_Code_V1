@@ -37,6 +37,7 @@ SelectNode::SelectNode(const rclcpp::NodeOptions & options)
     throw rescue::ConfigurationError(error.what());
   }
   selector_->setFirstClass(std::to_string(settings_.first_class));
+  selector_->setSupplyClasses(settings_.supply_classes);
   selector_->setLaterTransports(false);
   createRosInterfaces();
   RCLCPP_INFO(get_logger(), "Target selection: %s -> ~/target", settings_.tracks_topic.c_str());
@@ -72,6 +73,13 @@ SelectNode::Settings SelectNode::loadParameters()
     *this, "mission_status_topic", descriptor);
   const auto reset_timeout_s = rescue::declareRequired<double>(
     *this, "reset_timeout_s", descriptor);
+  const auto supply_classes = rescue::declareRequired<std::vector<std::int64_t>>(
+    *this, "supply_class_ids", descriptor);
+  const auto max_supply_count = rescue::declareRequired<std::int64_t>(
+    *this, "max_supply_count", descriptor);
+  if (max_supply_count < 0) {
+    throw rescue::ConfigurationError("max_supply_count must be >= 0");
+  }
   if (first_class < 0 || first_class == blue ||
     std::find(classes.begin(), classes.end(), first_class) == classes.end() ||
     mission_topic.empty() || mission_topic.find_first_of(" \t\n\r\f\v") != std::string::npos)
@@ -79,7 +87,7 @@ SelectNode::Settings SelectNode::loadParameters()
     throw rescue::ConfigurationError("first class must be a non-blue candidate");
   }
   return {tracks_topic, mode_topic, mission_topic, image_width, image_height, ratio,
-    classes, points, blue, first_class, reset_timeout_s};
+    classes, points, blue, first_class, supply_classes, max_supply_count, reset_timeout_s};
 }
 
 // ---- SelectNode：ROS 接口 ----
@@ -133,8 +141,13 @@ void SelectNode::missionCallback(
   if (stamp < mission_stamp_ns_) {return;}
   mission_stamp_ns_ = stamp;
   const bool later = msg->trip_phase == MissionStatus::TRIP_SUBSEQUENT;
-  if (!selector_->setLaterTransports(later)) {return;}
-  // 保留较新的超时或任务截止时间。
+  const bool later_changed = selector_->setLaterTransports(later);
+  // max_supply_count == 0 时绿/黑立即不可选，与 cargo_policy 的 `< max` 一致。
+  const bool quota_reached =
+    msg->delivered_supply_count >= static_cast<std::uint32_t>(settings_.max_supply_count);
+  const bool quota_changed = selector_->setSupplyQuotaReached(quota_reached);
+  if (!later_changed && !quota_changed) {return;}
+  // 资格变化后清掉按旧规则选出的目标。
   frame_gate_.clear(stamp);
   clearTarget(msg->header.stamp);
 }

@@ -27,16 +27,27 @@ public:
 private:
   void onStepTimer();
   void publishStatus(const std::string & detail);
+  void publishZeroTwist(const rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr & publisher);
+  void stopResidualMotion();
 
   OmniMissionStateMachine fsm_;
   MissionInput input_{};
   int image_width_{1920};
   int image_height_{1080};
+  double gripper_open_deg_{0.0};
+  double gripper_close_deg_{-50.0};
+  std::uint16_t gripper_timeout_ms_{1500U};
   double last_target_rx_s_{0.0};
   double last_field_rx_s_{0.0};
   std::string last_requested_vision_task_;
+  std::string departure_zone_{"left_red"};
+  double last_vision_req_s_{-1.0};
   std::uint8_t last_drive_mode_{2U};
-  std::uint32_t pending_gripper_req_id_{0U};
+  std::uint32_t dispatched_gripper_seq_{0U};
+  std::uint32_t inflight_gripper_seq_{0U};
+  std::uint32_t active_gripper_req_id_{0U};
+  bool was_moving_servo_{false};
+  bool was_moving_nav_{false};
 
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr servo_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr nav_pub_;
@@ -46,6 +57,7 @@ private:
   rclcpp::Subscription<omni_interfaces::msg::VisionTaskState>::SharedPtr task_sub_;
   rclcpp::Subscription<omni_interfaces::msg::FieldObservation>::SharedPtr field_sub_;
   rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr target_sub_;
+  rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr detections_sub_;
 
   rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr vision_client_;
   rclcpp::Client<omni_interfaces::srv::SetDriveMode>::SharedPtr mode_client_;

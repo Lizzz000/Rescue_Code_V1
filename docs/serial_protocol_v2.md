@@ -16,7 +16,7 @@ C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[cha
 | `0x01` | Jetson → STM32 | 9 B | `<HBhhh` | `seq`, `mode(0=DISABLE,1=ENABLE,2=ESTOP)`, `vx_mmps`, `vy_mmps`, `wz_mradps` |
 | `0x02` | Jetson → STM32 | 9 B | `<IBhH` | `req_id`, `action(0=STOP,1=OPEN,2=CLOSE,3=RESET)`, `target_01deg`, `timeout_ms` |
 | `0x10` | STM32 → Jetson | 28 B | `<IiihhhhhhhBB` | `stamp_ms`, `odom_x_mm`, `odom_y_mm`, `yaw_mrad`, `vx_mmps`, `vy_mmps`, `wz_mradps`, `gyro_z_mradps`, `battery_mv`, `gripper_pos_01deg`, `flags`, `gripper_state` |
-| `0x11` | STM32 → Jetson | 7 B | `<IBh` | `req_id`, `status(0=REJECTED,1=ACCEPTED,2=REACHED,3=STALLED,4=TIMEOUT)`, `gripper_pos_01deg` |
+| `0x11` | STM32 → Jetson | 7 B | `<IBh` | `req_id`, `status(0=IDLE,1=MOVING,2=REACHED,3=STALLED,4=TIMEOUT,5=REJECTED)`, `gripper_pos_01deg` |
 
 ## 3. Golden Hex Vectors
 

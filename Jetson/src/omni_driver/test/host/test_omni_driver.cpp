@@ -130,6 +130,67 @@ void testOmniKinematicsAndWatchdog()
   session.step(t0 + std::chrono::milliseconds(10), nullptr, nullptr);
   assert(!raw->tx_frames_.empty() && raw->tx_frames_.back()[6] == 0U);
 }
+
+std::size_t countMsg(const MockSerialPort & port, std::uint8_t msg_id)
+{
+  std::size_t count = 0U;
+  for (const auto & frame : port.tx_frames_) {
+    if (frame.size() > 2U && frame[2] == msg_id) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::vector<std::uint8_t> gripperAckFrame(std::uint32_t req_id, std::uint8_t status)
+{
+  std::vector<std::uint8_t> payload(7U, 0U);
+  payload[0] = static_cast<std::uint8_t>(req_id & 0xFFU);
+  payload[1] = static_cast<std::uint8_t>((req_id >> 8U) & 0xFFU);
+  payload[2] = static_cast<std::uint8_t>((req_id >> 16U) & 0xFFU);
+  payload[3] = static_cast<std::uint8_t>((req_id >> 24U) & 0xFFU);
+  payload[4] = status;
+  return SerialFrameCodec::encode(ChassisProtocol::kMsgGripperAck, payload);
+}
+
+std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
+{
+  std::vector<std::uint8_t> payload(28U, 0U);
+  payload[27] = gripper_state;
+  return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
+}
+
+void testGripperMovingAckStopsRetryAndTelemetryPromotes()
+{
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t0 = ChassisSession::Clock::now();
+  session.step(t0, nullptr, nullptr);
+
+  const auto req = session.requestGripper(GripperAction::Close, -50.0, 1500U, t0);
+  assert(req != 0U);
+  session.step(t0 + std::chrono::milliseconds(60), nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1U);
+
+  raw->pushRx(gripperAckFrame(req, static_cast<std::uint8_t>(GripperState::Moving)));
+  session.step(t0 + std::chrono::milliseconds(80), nullptr, nullptr);
+  session.step(t0 + std::chrono::milliseconds(200), nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1U);
+  assert(session.stats().last_gripper_ack_status == GripperState::Moving);
+
+  raw->pushRx(telemetryFrame(static_cast<std::uint8_t>(GripperState::Stalled)));
+  session.step(t0 + std::chrono::milliseconds(220), nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Stalled);
+
+  const auto second = session.requestGripper(GripperAction::Open, 0.0, 1500U, t0 + std::chrono::milliseconds(300));
+  session.step(t0 + std::chrono::milliseconds(360), nullptr, nullptr);
+  raw->pushRx(gripperAckFrame(second, static_cast<std::uint8_t>(GripperState::Moving)));
+  session.step(t0 + std::chrono::milliseconds(380), nullptr, nullptr);
+  raw->pushRx(telemetryFrame(static_cast<std::uint8_t>(GripperState::Reached)));
+  session.step(t0 + std::chrono::milliseconds(400), nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Reached);
+}
 }  // namespace
 
 int main()
@@ -137,6 +198,7 @@ int main()
   testGoldenVectors();
   testOmniVectorClampAndPriority();
   testOmniKinematicsAndWatchdog();
+  testGripperMovingAckStopsRetryAndTelemetryPromotes();
   std::printf("test_omni_driver PASSED\n");
   return 0;
 }

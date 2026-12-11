@@ -1,0 +1,407 @@
+#ifndef RESCUE_CHASSIS_CORE_H
+#define RESCUE_CHASSIS_CORE_H
+
+/* 可移植的三轮全向控制核心。只依赖协议头，电机和 IMU 由调用方每拍送进来。 */
+
+#include <math.h>
+#include <string.h>
+#include "chassis_protocol.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CHASSIS_CORE_WATCHDOG_MS 250U
+#define CHASSIS_CORE_UNLOCK_FRAMES 3U
+#define CHASSIS_CORE_PI 3.14159265358979323846f
+#define CHASSIS_CORE_TWO_PI 6.28318530717958647692f
+#define CHASSIS_CORE_TX_BUF_BYTES (SERIAL_FRAME_MAX_BYTES * 4U)
+
+typedef uint8_t (*ChassisCore_GripperHook)(
+    void *user, const ChassisGripperCmd *cmd, int16_t *pos_01deg);
+
+typedef struct ChassisCoreState
+{
+    SerialFrameParserC parser;
+    float radius_mm;
+    float x_mm;
+    float y_mm;
+    float yaw_rad;
+    float cmd_vx_mmps;
+    float cmd_vy_mmps;
+    float cmd_wz_mradps;
+    float cmd_wheel_mmps[3];
+    float meas_vx_mmps;
+    float meas_vy_mmps;
+    float meas_wz_mradps;
+    uint8_t mode;
+    uint8_t flags;
+    uint8_t disable_streak;
+    uint8_t cmd_seen;
+    uint32_t last_cmd_ms;
+    uint16_t battery_mv;
+    int16_t gyro_z_mradps;
+    int16_t gripper_pos_01deg;
+    uint8_t gripper_state;
+    uint32_t gripper_req_id;
+    uint32_t gripper_start_ms;
+    uint32_t gripper_timeout_ms;
+    uint8_t gripper_busy;
+    uint8_t tx_frame[CHASSIS_CORE_TX_BUF_BYTES];
+    size_t tx_len;
+    ChassisCore_GripperHook gripper_hook;
+    void *gripper_user;
+} ChassisCoreState;
+
+static inline int16_t ChassisCore_SaturateI16(float value)
+{
+    long rounded = lroundf(value);
+    if (rounded > 32767L)
+    {
+        rounded = 32767L;
+    }
+    if (rounded < -32768L)
+    {
+        rounded = -32768L;
+    }
+    return (int16_t)rounded;
+}
+
+static inline float ChassisCore_WrapAngle(float rad)
+{
+    if (!isfinite(rad))
+    {
+        return 0.0f;
+    }
+    return remainderf(rad, CHASSIS_CORE_TWO_PI);
+}
+
+static inline void ChassisCore_Init(ChassisCoreState *st, float radius_mm)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    st->radius_mm = radius_mm > 1.0f ? radius_mm : 160.0f;
+    st->gripper_state = CHASSIS_GRIPPER_IDLE;
+    SerialFrame_ParserInit(&st->parser);
+}
+
+/* 前轮 0°、左后 120°、右后 240°。角速度单位是 mrad/s，半径单位是 mm。 */
+static inline void ChassisCore_InverseKinematics(
+    float vx_mmps, float vy_mmps, float wz_mradps, float radius_mm, float out_wheel_mmps[3])
+{
+    const float tangential = radius_mm * wz_mradps * 0.001f;
+    if (out_wheel_mmps == NULL)
+    {
+        return;
+    }
+    out_wheel_mmps[0] = vy_mmps + tangential;
+    out_wheel_mmps[1] = (-0.8660254037844386f * vx_mmps) - (0.5f * vy_mmps) + tangential;
+    out_wheel_mmps[2] = (0.8660254037844386f * vx_mmps) - (0.5f * vy_mmps) + tangential;
+}
+
+static inline void ChassisCore_ForwardKinematics(
+    const float wheel_mmps[3], float radius_mm,
+    float *vx_mmps, float *vy_mmps, float *wz_mradps)
+{
+    float front = 0.0f;
+    float left = 0.0f;
+    float right = 0.0f;
+    if (wheel_mmps == NULL)
+    {
+        return;
+    }
+    front = wheel_mmps[0];
+    left = wheel_mmps[1];
+    right = wheel_mmps[2];
+    if (vx_mmps != NULL)
+    {
+        *vx_mmps = (right - left) / 1.7320508075688772f;
+    }
+    if (vy_mmps != NULL)
+    {
+        *vy_mmps = ((2.0f * front) - left - right) / 3.0f;
+    }
+    if (wz_mradps != NULL)
+    {
+        if (radius_mm > 1.0e-3f)
+        {
+            *wz_mradps = ((front + left + right) / (3.0f * radius_mm)) * 1000.0f;
+        }
+        else
+        {
+            *wz_mradps = 0.0f;
+        }
+    }
+}
+
+static inline void ChassisCore_RefreshTelemetry(ChassisCoreState *st, uint32_t now_ms, ChassisTelemetryFrame *out)
+{
+    if ((st == NULL) || (out == NULL))
+    {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->stamp_ms = now_ms;
+    out->odom_x_mm = (int32_t)lroundf(st->x_mm);
+    out->odom_y_mm = (int32_t)lroundf(st->y_mm);
+    out->yaw_mrad = ChassisCore_SaturateI16(st->yaw_rad * 1000.0f);
+    out->vx_mmps = ChassisCore_SaturateI16(st->meas_vx_mmps);
+    out->vy_mmps = ChassisCore_SaturateI16(st->meas_vy_mmps);
+    out->wz_mradps = ChassisCore_SaturateI16(st->meas_wz_mradps);
+    out->gyro_z_mradps = st->gyro_z_mradps;
+    out->battery_mv = st->battery_mv;
+    out->gripper_pos_01deg = st->gripper_pos_01deg;
+    out->flags = st->flags;
+    out->gripper_state = st->gripper_state;
+}
+
+/* 用轮速正解得到车体速度，再用中点航向把它旋到里程计坐标。 */
+static inline void ChassisCore_IntegrateOdometry(
+    ChassisCoreState *st, const float wheel_mmps[3],
+    bool imu_ready, int16_t gyro_z_mradps, float dt_s)
+{
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float wz = 0.0f;
+    float yaw_rate = 0.0f;
+    float dpsi = 0.0f;
+    float mid = 0.0f;
+    float cosine = 0.0f;
+    float sine = 0.0f;
+    if ((st == NULL) || (wheel_mmps == NULL) || !(dt_s > 0.0f))
+    {
+        return;
+    }
+    ChassisCore_ForwardKinematics(wheel_mmps, st->radius_mm, &vx, &vy, &wz);
+    st->meas_vx_mmps = vx;
+    st->meas_vy_mmps = vy;
+    st->meas_wz_mradps = wz;
+    st->gyro_z_mradps = gyro_z_mradps;
+    yaw_rate = imu_ready ? ((float)gyro_z_mradps * 0.001f) : (wz * 0.001f);
+    dpsi = yaw_rate * dt_s;
+    mid = st->yaw_rad + (0.5f * dpsi);
+    cosine = cosf(mid);
+    sine = sinf(mid);
+    st->x_mm += ((cosine * vx) - (sine * vy)) * dt_s;
+    st->y_mm += ((sine * vx) + (cosine * vy)) * dt_s;
+    st->yaw_rad = ChassisCore_WrapAngle(st->yaw_rad + dpsi);
+    if (imu_ready)
+    {
+        st->flags = (uint8_t)(st->flags | CHASSIS_FLAG_IMU_READY);
+    }
+}
+
+static inline void ChassisCore_QueueFrame(ChassisCoreState *st, const uint8_t *frame, size_t len)
+{
+    if ((st == NULL) || (frame == NULL) || (len == 0U) || (len > SERIAL_FRAME_MAX_BYTES))
+    {
+        return;
+    }
+    if ((st->tx_len + len) > sizeof(st->tx_frame))
+    {
+        return;
+    }
+    memcpy(st->tx_frame + st->tx_len, frame, len);
+    st->tx_len += len;
+}
+
+static inline void ChassisCore_QueueGripperAck(ChassisCoreState *st, uint8_t status)
+{
+    ChassisGripperAckFrame ack;
+    uint8_t bytes[16];
+    size_t len = 0U;
+    if (st == NULL)
+    {
+        return;
+    }
+    ack.req_id = st->gripper_req_id;
+    ack.status = status;
+    ack.gripper_pos_01deg = st->gripper_pos_01deg;
+    len = ChassisProtocol_EncodeGripperAck(&ack, bytes);
+    ChassisCore_QueueFrame(st, bytes, len);
+}
+
+static inline void ChassisCore_CompleteGripper(
+    ChassisCoreState *st, uint8_t terminal_status, int16_t pos_01deg)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    st->gripper_busy = 0U;
+    st->gripper_pos_01deg = pos_01deg;
+    st->gripper_state = terminal_status;
+    ChassisCore_QueueGripperAck(st, terminal_status);
+}
+
+static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const ChassisVelocityCmd *cmd, uint32_t now_ms)
+{
+    const uint8_t latched = (uint8_t)((st->flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U);
+    st->last_cmd_ms = now_ms;
+    st->cmd_seen = 1U;
+    if (latched)
+    {
+        if (cmd->mode == CHASSIS_MODE_DISABLE)
+        {
+            if (st->disable_streak < 255U)
+            {
+                st->disable_streak = (uint8_t)(st->disable_streak + 1U);
+            }
+            if (st->disable_streak >= CHASSIS_CORE_UNLOCK_FRAMES)
+            {
+                st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_WATCHDOG_LATCHED);
+                st->disable_streak = 0U;
+            }
+        }
+        else
+        {
+            st->disable_streak = 0U;
+        }
+        st->cmd_vx_mmps = 0.0f;
+        st->cmd_vy_mmps = 0.0f;
+        st->cmd_wz_mradps = 0.0f;
+        st->cmd_wheel_mmps[0] = 0.0f;
+        st->cmd_wheel_mmps[1] = 0.0f;
+        st->cmd_wheel_mmps[2] = 0.0f;
+        return;
+    }
+    st->disable_streak = 0U;
+    st->mode = cmd->mode;
+    if (cmd->mode == CHASSIS_MODE_ENABLE)
+    {
+        st->cmd_vx_mmps = (float)cmd->vx_mmps;
+        st->cmd_vy_mmps = (float)cmd->vy_mmps;
+        st->cmd_wz_mradps = (float)cmd->wz_mradps;
+        st->flags = (uint8_t)(st->flags | CHASSIS_FLAG_ENABLED);
+    }
+    else
+    {
+        st->cmd_vx_mmps = 0.0f;
+        st->cmd_vy_mmps = 0.0f;
+        st->cmd_wz_mradps = 0.0f;
+        st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
+    }
+    ChassisCore_InverseKinematics(
+        st->cmd_vx_mmps, st->cmd_vy_mmps, st->cmd_wz_mradps, st->radius_mm, st->cmd_wheel_mmps);
+}
+
+static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisGripperCmd *cmd, uint32_t now_ms)
+{
+    uint8_t status = CHASSIS_GRIPPER_REJECTED;
+    int16_t pos = 0;
+    if ((st == NULL) || (cmd == NULL))
+    {
+        return;
+    }
+    pos = st->gripper_pos_01deg;
+    st->gripper_req_id = cmd->req_id;
+    if (cmd->action <= CHASSIS_GRIPPER_RESET)
+    {
+        status = CHASSIS_GRIPPER_MOVING;
+        if (st->gripper_hook != NULL)
+        {
+            status = st->gripper_hook(st->gripper_user, cmd, &pos);
+        }
+    }
+    st->gripper_pos_01deg = pos;
+    st->gripper_state = status;
+    if (status == CHASSIS_GRIPPER_MOVING)
+    {
+        st->gripper_busy = 1U;
+        st->gripper_start_ms = now_ms;
+        st->gripper_timeout_ms = (cmd->timeout_ms > 0U) ? (uint32_t)cmd->timeout_ms : 1500U;
+    }
+    else
+    {
+        st->gripper_busy = 0U;
+        st->gripper_timeout_ms = 0U;
+    }
+    ChassisCore_QueueGripperAck(st, status);
+}
+
+static inline void ChassisCore_OnRxBytes(
+    ChassisCoreState *st, const uint8_t *bytes, size_t len, uint32_t now_ms)
+{
+    size_t i = 0U;
+    if ((st == NULL) || (bytes == NULL))
+    {
+        return;
+    }
+    for (i = 0U; i < len; ++i)
+    {
+        SerialFrame frame;
+        if (SerialFrame_ParserFeedByte(&st->parser, bytes[i], &frame) == 0)
+        {
+            continue;
+        }
+        if (frame.msg_id == CHASSIS_MSG_VELOCITY_CMD)
+        {
+            ChassisVelocityCmd cmd;
+            if (ChassisProtocol_DecodeVelocityCmd(&frame, &cmd))
+            {
+                ChassisCore_ApplyVelocity(st, &cmd, now_ms);
+            }
+        }
+        else if (frame.msg_id == CHASSIS_MSG_GRIPPER_CMD)
+        {
+            ChassisGripperCmd cmd;
+            if (ChassisProtocol_DecodeGripperCmd(&frame, &cmd))
+            {
+                ChassisCore_ApplyGripper(st, &cmd, now_ms);
+            }
+        }
+    }
+}
+
+static inline void ChassisCore_Tick1kHz(
+    ChassisCoreState *st, uint32_t now_ms,
+    const float wheel_mmps_meas[3], bool imu_ready, int16_t gyro_z_mradps)
+{
+    const float *wheels = NULL;
+    if (st == NULL)
+    {
+        return;
+    }
+    wheels = (wheel_mmps_meas != NULL) ? wheel_mmps_meas : st->cmd_wheel_mmps;
+    ChassisCore_IntegrateOdometry(st, wheels, imu_ready, gyro_z_mradps, 0.001f);
+    if ((st->cmd_seen != 0U) && ((now_ms - st->last_cmd_ms) > CHASSIS_CORE_WATCHDOG_MS))
+    {
+        st->cmd_vx_mmps = 0.0f;
+        st->cmd_vy_mmps = 0.0f;
+        st->cmd_wz_mradps = 0.0f;
+        st->cmd_wheel_mmps[0] = 0.0f;
+        st->cmd_wheel_mmps[1] = 0.0f;
+        st->cmd_wheel_mmps[2] = 0.0f;
+        st->mode = CHASSIS_MODE_DISABLE;
+        st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_WATCHDOG_LATCHED) & (uint8_t)~CHASSIS_FLAG_ENABLED);
+        st->disable_streak = 0U;
+    }
+    if ((st->gripper_busy != 0U) &&
+        ((uint32_t)(now_ms - st->gripper_start_ms) >= st->gripper_timeout_ms))
+    {
+        ChassisCore_CompleteGripper(st, CHASSIS_GRIPPER_TIMEOUT, st->gripper_pos_01deg);
+    }
+}
+
+static inline size_t ChassisCore_BuildTelemetryFrame(
+    const ChassisCoreState *st, uint32_t now_ms, uint8_t *out_bytes)
+{
+    ChassisCoreState copy;
+    ChassisTelemetryFrame frame;
+    if ((st == NULL) || (out_bytes == NULL))
+    {
+        return 0U;
+    }
+    copy = *st;
+    ChassisCore_RefreshTelemetry(&copy, now_ms, &frame);
+    return ChassisProtocol_EncodeTelemetry(&frame, out_bytes);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RESCUE_CHASSIS_CORE_H */

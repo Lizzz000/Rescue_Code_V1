@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <variant>
@@ -120,6 +121,8 @@ private:
   std::atomic<std::uint64_t> seg_skipped_{0}, field_skipped_{0};
 
   StageGate stage_;
+  // 只保护 NvBufSurface 的取用和释放。不要在持有 StageGate 的锁时再拿这把锁。
+  std::mutex nvmm_mutex_;
   WorkerGroup workers_;
   FrameRateLimiter raw_limiter_;
 };

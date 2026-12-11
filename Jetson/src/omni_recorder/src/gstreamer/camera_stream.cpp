@@ -100,11 +100,17 @@ int CameraStream::sample(GstElement* sink, void* data) noexcept {
     }
     self.changed_.notify_all();
   } catch (const std::exception& e) {
-    std::lock_guard<std::mutex> lock(self.mutex_);
-    if (self.error_.empty()) self.error_ = e.what();
+    {
+      std::lock_guard<std::mutex> lock(self.mutex_);
+      if (self.error_.empty()) self.error_ = e.what();
+    }
+    self.changed_.notify_all();
   } catch (...) {
-    std::lock_guard<std::mutex> lock(self.mutex_);
-    if (self.error_.empty()) self.error_ = "camera frame callback failed";
+    {
+      std::lock_guard<std::mutex> lock(self.mutex_);
+      if (self.error_.empty()) self.error_ = "camera frame callback failed";
+    }
+    self.changed_.notify_all();
   }
   if (mapped) gst_buffer_unmap(buffer, &map);
   gst_sample_unref(sample);

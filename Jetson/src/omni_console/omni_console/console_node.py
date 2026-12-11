@@ -8,6 +8,18 @@ import time
 from omni_console.teleop_state import TeleopState
 from omni_console.web_server import ConsoleWebServer
 
+
+def _resolve_web_root() -> Path:
+    """安装后的 share/web 优先，源码树回退到包目录旁的 web。"""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        installed = Path(get_package_share_directory('omni_console')) / 'web'
+        if installed.is_dir():
+            return installed
+    except Exception:
+        pass
+    return Path(__file__).resolve().parent.parent / 'web'
+
 try:
     import rclpy
     from rclpy.node import Node
@@ -37,22 +49,28 @@ class OmniConsoleNode(Node):
         self.clear_wd_client = self.create_client(Trigger, '/chassis/clear_watchdog')
         self.mission_client = self.create_client(MissionControl, '/mission/control')
 
-        web_root = Path(__file__).resolve().parent.parent / 'web'
         self.web = ConsoleWebServer(
             self.teleop,
-            web_root=web_root,
+            web_root=_resolve_web_root(),
             host=host,
             port=port,
-            on_drive_mode=self._call_drive_mode,
-            on_gripper=self._call_gripper,
-            on_clear_watchdog=self._call_clear_wd,
-            on_mission_control=self._call_mission,
         )
 
         self.create_subscription(ChassisTelemetry, '/chassis/telemetry', self._on_telemetry, 10)
-        self.create_subscription(MissionStatus, '/mission/status', self._on_mission, 10)
-        if CompressedImage is not None:
-            self.create_subscription(CompressedImage, '/detect_node/preview', self._on_preview, 1)
+        mission_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(MissionStatus, '/mission/status', self._on_mission, mission_qos)
+        if CompressedImage is not None and QoSProfile is not None:
+            preview_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
+            self.create_subscription(
+                CompressedImage, '/detect_node/preview', self._on_preview, preview_qos)
         if VisionTaskState is not None and QoSProfile is not None:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -62,7 +80,7 @@ class OmniConsoleNode(Node):
         self.create_timer(0.05, self._on_tick)
 
     def _on_telemetry(self, msg) -> None:
-        self.web.telemetry.update({
+        self.web.update_telemetry({
             'link_online': bool(msg.link_online),
             'battery_v': round(float(msg.battery_v), 2),
             'gripper_pos_deg': round(float(msg.gripper_pos_deg), 1),
@@ -74,13 +92,24 @@ class OmniConsoleNode(Node):
         })
 
     def _on_mission(self, msg) -> None:
-        self.web.telemetry.update({
+        self.web.update_telemetry({
             'mission_state': str(msg.state_name),
+            'mission_detail': str(msg.detail),
+            'departure_zone': str(msg.departure_zone),
+            'holding_cargo': bool(msg.holding_cargo),
+            'delivered_supply': int(msg.delivered_supply_count),
             'delivered': int(msg.delivered_total_count),
+            'left_half_visits': int(msg.left_half_visits),
+            'right_half_visits': int(msg.right_half_visits),
+            'arena_pose': {
+                'x': round(float(msg.arena_x_m), 3),
+                'y': round(float(msg.arena_y_m), 3),
+                'yaw': round(float(msg.arena_yaw_rad), 3),
+            },
         })
 
     def _on_task(self, msg) -> None:
-        self.web.telemetry['vision_task'] = str(msg.task)
+        self.web.update_telemetry({'vision_task': str(msg.task)})
 
     def _on_preview(self, msg) -> None:
         self.web.update_preview_jpeg(bytes(msg.data))
@@ -114,6 +143,16 @@ class OmniConsoleNode(Node):
         self.mission_client.call_async(req)
 
     def _on_tick(self) -> None:
+        for kind, payload in self.web.poll_actions():
+            if kind == 'drive_mode':
+                self._call_drive_mode(payload)
+            elif kind == 'gripper':
+                action, target_deg = payload
+                self._call_gripper(action, target_deg)
+            elif kind == 'clear_watchdog':
+                self._call_clear_wd()
+            elif kind == 'mission':
+                self._call_mission(payload)
         cmd = self.teleop.sample_to_publish(time.monotonic())
         if cmd is None:
             return

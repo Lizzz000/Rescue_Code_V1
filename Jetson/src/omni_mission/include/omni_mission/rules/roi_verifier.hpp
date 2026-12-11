@@ -1,0 +1,133 @@
+#pragma once
+
+// 夹爪 ROI 确认。只看本帧归一化检测，不访问 ROS，也不推进任务状态。
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "omni_interfaces/common/core/cargo.hpp"
+#include "omni_interfaces/common/core/recognition.hpp"
+#include "omni_mission/rules/cargo_policy.hpp"
+
+namespace omni_mission
+{
+
+struct NormDetection
+{
+  double cx{0.0};
+  double cy{0.0};
+  double w{0.0};
+  double h{0.0};
+  std::string class_id;
+  double score{0.0};
+};
+
+struct RoiVerdict
+{
+  bool passed{false};
+  DropSide drop_side{DropSide::None};
+  std::uint32_t supply_count{0U};
+  const char * reason{nullptr};
+};
+
+struct RoiVerifier
+{
+  // 目标类（绿/黑/橙）只看框中心是否落在窗口内。
+  // 蓝块和未知类只要中心在窗口内，或与窗口的交集占自身面积达到 25%，就算进爪。
+  static RoiVerdict verifyGripperRoi(
+    const std::vector<NormDetection> & detections,
+    const NormalizedRoi & roi,
+    double min_confidence,
+    const CargoIds & ids,
+    TripPhase trip_phase,
+    bool first_trip_single_green,
+    std::uint32_t delivered_supply_count,
+    std::uint32_t max_supply_count)
+  {
+    cargo::Counts counts;
+    for (const auto & det : detections) {
+      if (!std::isfinite(det.score) || det.score < min_confidence) {
+        continue;
+      }
+      const bool center_inside = det.cx >= roi.x && det.cx <= roi.x + roi.width &&
+        det.cy >= roi.y && det.cy <= roi.y + roi.height;
+      const bool target_class = det.class_id == ids.green || det.class_id == ids.black ||
+        det.class_id == ids.orange;
+      bool inside = false;
+      if (target_class) {
+        inside = center_inside;
+      } else if (center_inside || overlapRatio(det, roi) >= 0.25) {
+        inside = true;
+      }
+      if (!inside) {
+        continue;
+      }
+      if (det.class_id == ids.green) {
+        ++counts.green;
+      } else if (det.class_id == ids.blue) {
+        ++counts.blue;
+      } else if (det.class_id == ids.black) {
+        ++counts.black;
+      } else if (det.class_id == ids.orange) {
+        ++counts.orange;
+      } else {
+        ++counts.other;
+      }
+    }
+
+    if (const char * rejection = cargo::combinationRejection(counts)) {
+      return {false, DropSide::None, 0U, rejection};
+    }
+
+    const std::uint32_t supply = counts.green + counts.black;
+    if (trip_phase == TripPhase::First) {
+      if (counts.orange != 0U || counts.black != 0U) {
+        return {false, DropSide::None, 0U, "first trip only green"};
+      }
+      if (first_trip_single_green) {
+        if (counts.green != 1U) {
+          return {false, DropSide::None, 0U, "first trip requires one green"};
+        }
+      } else if (counts.green < 1U) {
+        return {false, DropSide::None, 0U, "first trip requires green"};
+      }
+      return {true, DropSide::Left, counts.green, nullptr};
+    }
+
+    if (counts.orange == 0U) {
+      if (delivered_supply_count > max_supply_count ||
+        supply > max_supply_count - delivered_supply_count)
+      {
+        return {false, DropSide::None, 0U, "supply quota exceeded"};
+      }
+      return {true, DropSide::Left, supply, nullptr};
+    }
+    return {true, DropSide::Right, 0U, nullptr};
+  }
+
+private:
+  static double overlapRatio(const NormDetection & det, const NormalizedRoi & roi)
+  {
+    if (!(det.w > 0.0) || !(det.h > 0.0)) {
+      return 0.0;
+    }
+    const double box_x0 = det.cx - det.w * 0.5;
+    const double box_x1 = det.cx + det.w * 0.5;
+    const double box_y0 = det.cy - det.h * 0.5;
+    const double box_y1 = det.cy + det.h * 0.5;
+    const double ix0 = box_x0 > roi.x ? box_x0 : roi.x;
+    const double iy0 = box_y0 > roi.y ? box_y0 : roi.y;
+    const double roi_x1 = roi.x + roi.width;
+    const double roi_y1 = roi.y + roi.height;
+    const double ix1 = box_x1 < roi_x1 ? box_x1 : roi_x1;
+    const double iy1 = box_y1 < roi_y1 ? box_y1 : roi_y1;
+    if (ix1 <= ix0 || iy1 <= iy0) {
+      return 0.0;
+    }
+    return ((ix1 - ix0) * (iy1 - iy0)) / (det.w * det.h);
+  }
+};
+
+}  // namespace omni_mission

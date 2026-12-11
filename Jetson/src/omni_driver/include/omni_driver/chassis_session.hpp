@@ -80,6 +80,8 @@ private:
   std::uint32_t next_req_id_{1U};
   std::optional<GripperCmd> pending_gripper_;
   Clock::time_point last_gripper_tx_{};
+  Clock::time_point gripper_req_start_{};
+  std::chrono::milliseconds gripper_timeout_{0};
   int gripper_retries_{0};
 
   int unlock_burst_remaining_{0};

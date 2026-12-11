@@ -45,6 +45,8 @@ private:
     std::vector<std::int64_t> candidate_classes;
     std::vector<double> candidate_class_points;
     std::int64_t blue_class, first_class;
+    std::vector<std::int64_t> supply_classes;
+    std::int64_t max_supply_count;
     double reset_timeout_s;
   };
   /**

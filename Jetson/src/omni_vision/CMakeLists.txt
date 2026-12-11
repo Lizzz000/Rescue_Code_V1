@@ -46,7 +46,7 @@ endfunction()
 include(cmake/libraries.cmake)
 
 # 组件登记在节点源文件里，main 在 app/；可执行文件与插件库共用 vision_nodes 目标文件，组件库不含 main。
-add_executable(vision_node app/vision_node.cpp)
+add_executable(vision_node app/vision_runtime.cpp)
 vision_ros_target(vision_node)
 target_link_libraries(vision_node PRIVATE vision_nodes)
 add_library(vision_components SHARED)

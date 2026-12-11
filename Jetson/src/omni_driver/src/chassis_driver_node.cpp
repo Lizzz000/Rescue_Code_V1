@@ -132,7 +132,7 @@ void ChassisDriverNode::publishTelemetry(const Stm32Telemetry & st)
   nav_msgs::msg::Odometry odom;
   odom.header.stamp = stamp;
   odom.header.frame_id = "odom";
-  odom.child_frame_id = "base_link";
+  odom.child_frame_id = "base_footprint";
   odom.pose.pose.position.x = st.odom_x_m;
   odom.pose.pose.position.y = st.odom_y_m;
   odom.pose.pose.orientation.z = qz;
@@ -157,7 +157,7 @@ void ChassisDriverNode::publishTelemetry(const Stm32Telemetry & st)
   if (publish_odom_tf_ && tf_broadcaster_) {
     geometry_msgs::msg::TransformStamped tf_msg;
     tf_msg.header = odom.header;
-    tf_msg.child_frame_id = "base_link";
+    tf_msg.child_frame_id = "base_footprint";
     tf_msg.transform.translation.x = st.odom_x_m;
     tf_msg.transform.translation.y = st.odom_y_m;
     tf_msg.transform.rotation = odom.pose.pose.orientation;

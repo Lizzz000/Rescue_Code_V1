@@ -198,7 +198,11 @@ void DetectRuntime::captureLoop()
         stage_.resetCamera([this] {
             clearPendingFrames();
           });
-        camera_->close();
+        // 等推理线程放开旧表面之后，再把管线拉到 NULL。
+        {
+          std::lock_guard<std::mutex> nvmm_lock(nvmm_mutex_);
+          camera_->close();
+        }
         camera_reopens_.fetch_add(1);
         consecutive_failures = 0;
         workers_.waitFor(std::chrono::seconds(1));
@@ -271,10 +275,19 @@ void DetectRuntime::inferenceLoop()
     CompletedFrame completed{frame, SegRun{}};
     try {
       if (segmentation) {
+        std::unique_lock<std::mutex> nvmm_lock(nvmm_mutex_);
         auto nvmm = std::move(frame->nvmm);
+        if (!frameIsCurrent(*frame, active)) {
+          nvmm.reset();
+          continue;
+        }
         completed.result = detector_->segment(frame->image, ports_.wants_mask(), nvmm.get());
+        nvmm.reset();
       } else {
-        frame->nvmm.reset();
+        {
+          std::lock_guard<std::mutex> nvmm_lock(nvmm_mutex_);
+          frame->nvmm.reset();
+        }
         if (field_frame_size != frame->image.size()) {
           detector_->resetField();
           field_frame_size = frame->image.size();

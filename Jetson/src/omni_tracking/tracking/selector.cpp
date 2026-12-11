@@ -103,6 +103,22 @@ bool TargetSelector::setLaterTransports(bool later)
 
 void TargetSelector::setFirstClass(const std::string & class_id) {first_class_ = class_id;}
 
+void TargetSelector::setSupplyClasses(const std::vector<std::int64_t> & class_ids)
+{
+  supply_classes_.clear();
+  supply_classes_.reserve(class_ids.size());
+  for (const auto class_id : class_ids) {
+    supply_classes_.push_back(std::to_string(class_id));
+  }
+}
+
+bool TargetSelector::setSupplyQuotaReached(bool reached)
+{
+  if (reached == supply_quota_reached_) {return false;}
+  supply_quota_reached_ = reached;
+  return true;
+}
+
 namespace
 {
 
@@ -231,7 +247,14 @@ void TargetSelector::acceptDetection(
     return;
   }
   entry->class_points = cargo_class->points;
-  entry->selectable = later_transports_ || class_id == first_class_;
+  const bool supply_blocked = supply_quota_reached_ &&
+    std::find(supply_classes_.begin(), supply_classes_.end(), class_id) != supply_classes_.end();
+  if (!later_transports_) {
+    entry->selectable = class_id == first_class_ && !supply_blocked;
+  } else {
+    entry->selectable = !supply_blocked;
+  }
+  // 不可选的货物仍要进入候选，后面的拥挤度要算上它们。
   accepted.cargo.push_back(*entry);
 }
 

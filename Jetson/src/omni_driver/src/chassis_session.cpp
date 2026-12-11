@@ -38,6 +38,9 @@ std::uint32_t ChassisSession::requestGripper(
   last_gripper_req_id_ = cmd.req_id;
   last_gripper_ack_status_ = GripperState::Moving;
   last_gripper_tx_ = now - std::chrono::milliseconds(100);
+  gripper_req_start_ = now;
+  // 串口丢了即时 ACK 时，在命令超时后再留 500 ms，避免状态永远停在 Moving。
+  gripper_timeout_ = std::chrono::milliseconds(timeout_ms) + std::chrono::milliseconds(500);
   gripper_retries_ = 3;
   return cmd.req_id;
 }
@@ -125,6 +128,16 @@ void ChassisSession::step(
           }
           prev_watchdog_latched_ = st.watchdog_latched;
           latest_telemetry_ = st;
+          // 下位机可能只回一帧即时 Moving，终态写在 0x10 里。
+          if (last_gripper_req_id_ != 0U && !pending_gripper_.has_value() &&
+            last_gripper_ack_status_ == GripperState::Moving &&
+            (st.gripper_state == GripperState::Reached ||
+            st.gripper_state == GripperState::Stalled ||
+            st.gripper_state == GripperState::Timeout ||
+            st.gripper_state == GripperState::Rejected))
+          {
+            last_gripper_ack_status_ = st.gripper_state;
+          }
           if (on_telemetry) {
             on_telemetry(st);
           }
@@ -134,8 +147,9 @@ void ChassisSession::step(
         if (ChassisProtocol::decodeGripperAck(frame, ack)) {
           last_gripper_req_id_ = ack.req_id;
           last_gripper_ack_status_ = ack.status;
+          // Idle 不算受理。Moving 和任何终态都说明 STM32 已经收到这一帧 0x02。
           if (pending_gripper_.has_value() && pending_gripper_->req_id == ack.req_id &&
-            ack.status != GripperState::Moving)
+            ack.status != GripperState::Idle)
           {
             pending_gripper_.reset();
             gripper_retries_ = 0;
@@ -158,6 +172,14 @@ void ChassisSession::step(
     --unlock_burst_remaining_;
   }
   sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
+
+  if (last_gripper_ack_status_ == GripperState::Moving && gripper_timeout_.count() > 0 &&
+    (now - gripper_req_start_) >= gripper_timeout_)
+  {
+    pending_gripper_.reset();
+    gripper_retries_ = 0;
+    last_gripper_ack_status_ = GripperState::Timeout;
+  }
 
   if (pending_gripper_.has_value() && gripper_retries_ > 0 &&
     (now - last_gripper_tx_) >= std::chrono::milliseconds(50))

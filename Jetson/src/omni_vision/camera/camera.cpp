@@ -137,7 +137,11 @@ std::string vision_camera::gstreamerPipeline(const CameraConfig & config)
              << " ! videoconvert n-threads=4 ! video/x-raw,format=BGR";
 #endif
   }
-  pipeline << " ! appsink sync=false";
+  if (config.buffer_size > 0) {
+    pipeline << " ! appsink max-buffers=" << config.buffer_size << " drop=true sync=false";
+  } else {
+    pipeline << " ! appsink sync=false";
+  }
   return pipeline.str();
 }
 

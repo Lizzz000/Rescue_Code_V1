@@ -66,6 +66,10 @@ public:
   std::optional<std::size_t> select(const RecognitionDetections & input);
   // 首次运输只保留 first_class。返回资格是否改变，供调用方清理旧帧。
   bool setLaterTransports(bool later);
+  // 物资类别用规范数字字符串保存。配额到顶后这些类别不再被选，但仍计入拥挤度。
+  void setSupplyClasses(const std::vector<std::int64_t> & class_ids);
+  // 配额状态变化时返回 true，供调用方清掉旧目标。
+  bool setSupplyQuotaReached(bool reached);
   // 首趟类别由节点启动校验后传入，须为候选中的规范数字类别串。
   void setFirstClass(const std::string & class_id);
   // 清空上一帧选中 ID（并列取舍用），不改变参数。
@@ -90,8 +94,10 @@ private:
   };
   std::vector<CargoClass> candidate_classes_;
   std::string blue_class_, first_class_{"0"}, previous_id_;
+  std::vector<std::string> supply_classes_;
   SelectionPolicy policy_{};
   bool later_transports_{true};
+  bool supply_quota_reached_{false};
 };
 
 // ---- 分割跟踪 ----
