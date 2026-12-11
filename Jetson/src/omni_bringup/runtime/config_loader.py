@@ -1,4 +1,4 @@
-"""Configuration loader & ROS parameter compiler for rescue_omni_jetson."""
+"""Configuration loader & ROS parameter compiler for Rescue_omni."""
 from __future__ import annotations
 
 import json

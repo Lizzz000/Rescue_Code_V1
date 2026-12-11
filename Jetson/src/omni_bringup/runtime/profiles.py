@@ -1,4 +1,4 @@
-"""Role and profile definitions for rescue_omni_jetson."""
+"""Role and profile definitions for Rescue_omni."""
 
 PROFILES = {
     'observe': ('vision', 'track', 'select'),

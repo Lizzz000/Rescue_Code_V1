@@ -2,7 +2,7 @@
 <package format="3">
   <name>omni_bringup</name>
   <version>2.0.0</version>
-  <description>Unified configuration validation and profile/composable launch for rescue_omni_jetson.</description>
+  <description>Unified configuration validation and profile/composable launch for Rescue_omni.</description>
   <maintainer email="dev@gc-rescue.local">GC Rescue</maintainer>
   <license>Apache-2.0</license>
 

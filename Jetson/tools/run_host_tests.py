@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side C99, C++17, zero-legacy-scan, and Python sanity verification for rescue_omni_jetson."""
+"""Host-side C99 (STM32/Interface), C++17, zero-legacy-scan, and Python verification for Rescue_omni."""
 from __future__ import annotations
 
 import ast
@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+JETSON_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = JETSON_ROOT.parent
 
 LEGACY_TOKENS = (
     'interface_pkg',
@@ -23,6 +24,8 @@ LEGACY_TOKENS = (
     'record_pkg',
     'RegisterPickupRoute',
     'CheckRoi',
+    'rescue_diff_jetson',
+    'rescue_omni_jetson',
 )
 
 
@@ -36,15 +39,16 @@ def _env_with_ucrt64() -> dict[str, str]:
 
 def _run(cmd: list[str], env: dict[str, str]) -> None:
     print(f'[RUN] {" ".join(cmd)}', flush=True)
-    subprocess.run(cmd, cwd=str(ROOT), env=env, check=True)
+    subprocess.run(cmd, cwd=str(JETSON_ROOT), env=env, check=True)
 
 
 def _check_zero_legacy() -> None:
     hits: list[str] = []
-    for p in ROOT.rglob('*'):
+    self_path = Path(__file__).resolve()
+    for p in REPO_ROOT.rglob('*'):
         if not p.is_file() or p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.trt', '.engine'):
             continue
-        if '.git' in p.parts or p == Path(__file__).resolve():
+        if '.git' in p.parts or p.resolve() == self_path:
             continue
         try:
             text = p.read_text(encoding='utf-8')
@@ -52,7 +56,7 @@ def _check_zero_legacy() -> None:
             continue
         for tok in LEGACY_TOKENS:
             if tok in text:
-                hits.append(f'{p.relative_to(ROOT)}: {tok}')
+                hits.append(f'{p.relative_to(REPO_ROOT)}: {tok}')
     if hits:
         raise AssertionError('Legacy references found:\n' + '\n'.join(hits[:20]))
     print('[OK] Zero legacy package/service references verified')
@@ -66,13 +70,22 @@ def main() -> int:
         print('gcc/g++ not found in PATH', file=sys.stderr)
         return 1
 
+    # 0. Verify STM32/ contains zero .c implementation files
+    stm32_c_files = list((REPO_ROOT / 'STM32').rglob('*.c'))
+    assert not stm32_c_files, f'Unexpected .c files in STM32/: {stm32_c_files}'
+    print('[OK] STM32/ contains 0 .c files (interface contract only)')
+
     with tempfile.TemporaryDirectory(prefix='omni_host_tests_') as tmp:
         tmp_dir = Path(tmp)
 
-        # 1. C99 STM32 protocol header check
+        # 1. C99 STM32 interface headers check
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
-            '-fsyntax-only', 'docs/protocol/chassis_protocol.h',
+            '-fsyntax-only', '../STM32/Interface/chassis_protocol.h',
+        ], env)
+        _run([
+            gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
+            '-fsyntax-only', '../STM32/Interface/chassis_hal_hooks.h',
         ], env)
 
         # 2. omni_driver host tests
@@ -100,11 +113,13 @@ def main() -> int:
         ], env)
         _run([str(mis_exe)], env)
 
-    # 4. Zero-legacy scan
+    # 4. Zero-legacy scan across entire repository
     _check_zero_legacy()
 
-    # 5. Python AST check
-    for py_file in ROOT.rglob('*.py'):
+    # 5. Python AST check across entire repository
+    for py_file in REPO_ROOT.rglob('*.py'):
+        if '.git' in py_file.parts:
+            continue
         ast.parse(py_file.read_text(encoding='utf-8'), str(py_file))
     print('[OK] Python AST check passed')
 
@@ -112,7 +127,7 @@ def main() -> int:
     _run([sys.executable, 'tools/serial_codec_cli.py', 'self-test'], env)
     _run([sys.executable, 'src/omni_bringup/test/test_bringup_config.py'], env)
     _run([sys.executable, 'src/omni_console/test/test_omni_console.py'], env)
-    print('ALL rescue_omni_jetson HOST TESTS PASSED.')
+    print('ALL Rescue_omni HOST TESTS PASSED.')
     return 0
 
 

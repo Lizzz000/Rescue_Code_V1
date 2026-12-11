@@ -1,15 +1,29 @@
-build/
-install/
-log/
+# Jetson ROS 2 / CMake / Python artifacts
+Jetson/build/
+Jetson/install/
+Jetson/log/
 .cache/
 __pycache__/
 *.py[cod]
+*.trt
+*.engine
+
+# STM32 firmware build artifacts (for future STM32 development)
+STM32/build/
+STM32/Debug/
+STM32/Release/
+STM32/MDK-ARM/*/*.uvguix.*
+*.elf
+*.bin
+*.hex
+*.map
 *.o
 *.obj
 *.exe
 *.so
 *.a
-*.trt
-*.engine
+*.d
+
+# IDE
 .vscode/
 .idea/
