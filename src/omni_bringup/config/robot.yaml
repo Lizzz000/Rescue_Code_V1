@@ -28,9 +28,14 @@ camera:
   height: 1080
   fps: 120
   fourcc: MJPG
+  backend: gstreamer
+  buffer_size: 2
+  pipeline: ""
 
 vision:
   seg_model_path: Models/seg.fp16.trt
+  seg_labels_path: ""
+  conf_threshold_seg: 0.25
   field_w_m: 0.66
   field_h_m: 0.36
   black_width_m: 0.020

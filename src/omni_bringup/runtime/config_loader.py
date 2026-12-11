@@ -101,14 +101,179 @@ def load_and_validate(config_path: Path, schema_path: Path | None = None) -> dic
     return merged
 
 
-def compile_node_params(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _resolve_abs(path_value: str, base_dir: Path) -> str:
+    s = str(path_value).strip()
+    if not s:
+        return ''
+    p = Path(s)
+    if not p.is_absolute():
+        p = base_dir / p
+    return str(p.resolve())
+
+
+def _compile_field_params(vision: dict[str, Any]) -> dict[str, Any]:
+    f = vision.get('field', {})
+
+    def pair(key: str, default_lo: float, default_hi: float) -> tuple[float, float]:
+        val = f.get(key, [default_lo, default_hi])
+        return float(val[0]), float(val[1])
+
+    p_lo, p_hi = pair('purple_hue_range_deg', -80.0, -15.0)
+    pl_min, pl_max = pair('purple_L_range', 8.0, 96.0)
+    mr_lo, mr_hi = pair('min_rect_ratio_range', 1.2, 12.0)
+    qs_lo, qs_hi = pair('quad_side_ratio_range', 0.2, 6.0)
+    bs_lo, bs_hi = pair('black_search_range', 0.14, 0.86)
+    br_lo, br_hi = pair('black_row_range', 0.12, 0.88)
+    rh_lo, rh_hi = pair('red_hue_range_deg', -12.0, 46.0)
+    bh_lo, bh_hi = pair('blue_hue_range_deg', -140.0, -80.0)
+
+    return {
+        'field.proc_width': int(f.get('proc_width', 1280)),
+        'field.neutral_reference_luma': int(f.get('neutral_reference_luma', 0)),
+        'field.proc_height': int(f.get('proc_height', 720)),
+        'field.field_w_m': float(vision.get('field_w_m', 0.66)),
+        'field.field_h_m': float(vision.get('field_h_m', 0.36)),
+        'field.bev_px_per_m': float(f.get('bev_px_per_m', 400.0)),
+        'field.bev_width': int(f.get('bev_width', 0)),
+        'field.bev_height': int(f.get('bev_height', 0)),
+        'field.wall_thickness_m': float(f.get('wall_thickness_m', 0.030)),
+        'field.purple_hue_lo_deg': p_lo,
+        'field.purple_hue_hi_deg': p_hi,
+        'field.purple_chroma_ratio_min': float(f.get('purple_chroma_ratio_min', 0.5)),
+        'field.purple_L_min': pl_min,
+        'field.purple_L_max': pl_max,
+        'field.morph_close_ksize': int(f.get('morph_close_ksize', 5)),
+        'field.morph_close_iter': int(f.get('morph_close_iter', 2)),
+        'field.morph_dilate_ksize': int(f.get('morph_dilate_ksize', 3)),
+        'field.morph_dilate_iter': int(f.get('morph_dilate_iter', 2)),
+        'field.min_area_frac': float(f.get('min_area_frac', 0.004)),
+        'field.min_rect_ratio_lo': mr_lo,
+        'field.min_rect_ratio_hi': mr_hi,
+        'field.max_border_touch': int(f.get('max_border_touch', 2)),
+        'field.min_fill_ratio': float(f.get('min_fill_ratio', 0.45)),
+        'field.max_candidates_try': int(f.get('max_candidates_try', 4)),
+        'field.corner_exclude_frac': float(f.get('corner_exclude_frac', 0.06)),
+        'field.edge_bins': int(f.get('edge_bins', 32)),
+        'field.edge_band_frac': float(f.get('edge_band_frac', 0.18)),
+        'field.fit_outlier_px': float(f.get('fit_outlier_px', 2.0)),
+        'field.fit_iterations': int(f.get('fit_iterations', 4)),
+        'field.min_side_points': int(f.get('min_side_points', 8)),
+        'field.min_side_inliers': int(f.get('min_side_inliers', 6)),
+        'field.prior_corner_tol_frac': float(f.get('prior_corner_tol_frac', 0.12)),
+        'field.quad_min_area_frac': float(f.get('quad_min_area_frac', 0.004)),
+        'field.quad_side_ratio_lo': qs_lo,
+        'field.quad_side_ratio_hi': qs_hi,
+        'field.use_aspect_check': bool(f.get('use_aspect_check', False)),
+        'field.quad_max_aspect_err': float(f.get('quad_max_aspect_err', 2.0)),
+        'field.black_width_m': float(vision.get('black_width_m', 0.020)),
+        'field.black_search_lo': bs_lo,
+        'field.black_search_hi': bs_hi,
+        'field.black_row_lo': br_lo,
+        'field.black_row_hi': br_hi,
+        'field.black_min_depth': float(f.get('black_min_depth', 0.35)),
+        'field.black_conf_depth': float(f.get('black_conf_depth', 0.7)),
+        'field.black_score_frac': float(f.get('black_score_frac', 0.6)),
+        'field.black_max_width_frac': float(f.get('black_max_width_frac', 0.06)),
+        'field.black_max_lift': float(f.get('black_max_lift', 0.25)),
+        'field.black_max_offset_frac': float(f.get('black_max_offset_frac', 0.04)),
+        'field.red_hue_lo_deg': rh_lo,
+        'field.red_hue_hi_deg': rh_hi,
+        'field.red_chroma_ratio_min': float(f.get('red_chroma_ratio_min', 0.6)),
+        'field.red_L_min': float(f.get('red_L_min', 15.0)),
+        'field.use_blue_interior': bool(f.get('use_blue_interior', False)),
+        'field.blue_hue_lo_deg': bh_lo,
+        'field.blue_hue_hi_deg': bh_hi,
+        'field.blue_chroma_ratio_min': float(f.get('blue_chroma_ratio_min', 0.6)),
+        'field.blue_L_min': float(f.get('blue_L_min', 12.0)),
+        'field.interior_open_ksize': int(f.get('interior_open_ksize', 3)),
+        'field.bev_border_margin_frac': float(f.get('bev_border_margin_frac', 0.04)),
+        'field.locate_hits_needed': int(f.get('locate_hits_needed', 2)),
+        'field.lost_frames_to_search': int(f.get('lost_frames_to_search', 6)),
+        'field.refit_every': int(f.get('refit_every', 10)),
+        'field.track_window_scale': float(f.get('track_window_scale', 1.35)),
+        'field.edge_samples': int(f.get('edge_samples', 40)),
+        'field.edge_probe_radius': int(f.get('edge_probe_radius', 3)),
+        'field.edge_support_min': float(f.get('edge_support_min', 0.25)),
+        'field.edge_support_strong': float(f.get('edge_support_strong', 0.35)),
+        'field.w_purple': float(f.get('w_purple', 0.3)),
+        'field.w_temporal': float(f.get('w_temporal', 0.3)),
+        'field.w_red_inside': float(f.get('w_red_inside', 0.2)),
+        'field.w_red_outside': float(f.get('w_red_outside', 0.15)),
+        'field.w_geometry': float(f.get('w_geometry', 0.05)),
+        'field.min_total_score': float(f.get('min_total_score', 0.45)),
+        'field.min_purple_score': float(f.get('min_purple_score', 0.28)),
+        'field.purple_lost_threshold': float(f.get('purple_lost_threshold', 0.15)),
+        'field.red_inside_min': float(f.get('red_inside_min', 0.15)),
+        'field.red_cells_min': int(f.get('red_cells_min', 4)),
+        'field.red_outside_max': float(f.get('red_outside_max', 0.25)),
+        'field.expand_frac': float(f.get('expand_frac', 0.08)),
+        'field.red_grid_cols': int(f.get('red_grid_cols', 4)),
+        'field.red_grid_rows': int(f.get('red_grid_rows', 2)),
+        'field.red_cell_min': float(f.get('red_cell_min', 0.1)),
+        'field.pred_velocity_gain': float(f.get('pred_velocity_gain', 0.7)),
+        'field.max_jump_frac': float(f.get('max_jump_frac', 0.35)),
+        'field.jump_accept_frac': float(f.get('jump_accept_frac', 0.35)),
+        'field.switch_confirm_frames': int(f.get('switch_confirm_frames', 2)),
+        'field.fast_switch_purple': float(f.get('fast_switch_purple', 0.45)),
+        'field.fast_switch_red_inside': float(f.get('fast_switch_red_inside', 0.45)),
+        'field.fast_switch_red_outside': float(f.get('fast_switch_red_outside', 0.12)),
+        'field.max_hold_frames': int(f.get('max_hold_frames', 5)),
+    }
+
+
+def compile_node_params(
+    cfg: dict[str, Any],
+    workspace_root: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    base_dir = workspace_root or Path(__file__).resolve().parents[3]
     serial = cfg.get('serial', {})
     chassis = cfg.get('chassis', {})
+    camera = cfg.get('camera', {})
     shared = cfg.get('shared', {})
     img = shared.get('image', {})
     classes = shared.get('classes', {})
+    vision = cfg.get('vision', {})
+    det = vision.get('detect', {})
+    tracking = cfg.get('tracking', {})
+    trk = tracking.get('track', {})
+    sel = tracking.get('select', {})
     mission = cfg.get('mission', {})
     console = cfg.get('console', {})
+
+    detect_params: dict[str, Any] = {
+        'task': str(det.get('task', 'both')),
+        'seg_model_path': _resolve_abs(str(vision.get('seg_model_path', 'Models/seg.fp16.trt')), base_dir),
+        'seg_labels_path': _resolve_abs(str(vision.get('seg_labels_path', '')), base_dir),
+        'dla_core': int(det.get('dla_core', -1)),
+        'conf_threshold_seg': float(vision.get('conf_threshold_seg', 0.25)),
+        'nms_threshold': float(det.get('nms_threshold', 0.7)),
+        'max_detections': int(det.get('max_detections', 300)),
+        'mask_scale': int(det.get('mask_scale', 2)),
+        'mask_label_offset': int(det.get('mask_label_offset', 1)),
+        'max_masks': int(det.get('max_masks', 32)),
+        'publish_masks': bool(det.get('publish_masks', False)),
+        'publish_field_results': bool(det.get('publish_field_results', True)),
+        'publish_raw': bool(det.get('publish_raw', False)),
+        'publish_processed': bool(det.get('publish_processed', False)),
+        'raw_max_fps': float(det.get('raw_max_fps', 100.0)),
+        'camera_device': str(camera.get('device', '/dev/video0')),
+        'camera_width': int(camera.get('width', 1920)),
+        'camera_height': int(camera.get('height', 1080)),
+        'camera_fps': int(camera.get('fps', 120)),
+        'camera_brightness': int(det.get('camera_brightness', 175)),
+        'camera_fourcc': str(camera.get('fourcc', 'MJPG')),
+        'camera_buffer_size': int(camera.get('buffer_size', 2)),
+        'camera_backend': str(camera.get('backend', 'gstreamer')),
+        'camera_pipeline': str(camera.get('pipeline', '')),
+        'publish_timing': bool(det.get('publish_timing', True)),
+        'seg_max_fps': float(det.get('seg_max_fps', 100.0)),
+        'field_max_fps': float(det.get('field_max_fps', 100.0)),
+        'active_task': str(det.get('active_task', 'seg')),
+        'publish_status': bool(det.get('publish_status', True)),
+        'frame_id': str(det.get('frame_id', 'camera_optical_frame')),
+    }
+    detect_params.update(_compile_field_params(vision))
+
     return {
         'chassis_driver_node': {
             'serial_device': str(serial.get('device', '/dev/ttyUSB0')),
@@ -122,6 +287,32 @@ def compile_node_params(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
             'max_acc_vx_mps2': float(chassis.get('max_acc_vx_mps2', 2.00)),
             'max_acc_vy_mps2': float(chassis.get('max_acc_vy_mps2', 2.00)),
             'max_acc_wz_rad_s2': float(chassis.get('max_acc_wz_rad_s2', 6.00)),
+        },
+        'detect_node': detect_params,
+        'track_node': {
+            'detections_topic': str(trk.get('detections_topic', '/detect_node/seg/detections')),
+            'active_task_topic': str(trk.get('active_task_topic', '/detect_node/active_task')),
+            'det_threshold': float(trk.get('det_threshold', 0.25)),
+            'iou_threshold': float(trk.get('iou_threshold', 0.3)),
+            'inertia': float(trk.get('inertia', 0.2)),
+            'max_age': int(trk.get('max_age', 10)),
+            'min_hits': int(trk.get('min_hits', 3)),
+            'delta_t': int(trk.get('delta_t', 3)),
+            'use_byte': bool(trk.get('use_byte', False)),
+            'reset_timeout_s': float(trk.get('reset_timeout_s', 1.0)),
+        },
+        'select_node': {
+            'tracks_topic': str(sel.get('tracks_topic', '/track_node/seg/tracks')),
+            'active_task_topic': str(sel.get('active_task_topic', '/detect_node/active_task')),
+            'mission_status_topic': str(sel.get('mission_status_topic', '/mission/status')),
+            'image_width': int(img.get('width', 1920)),
+            'image_height': int(img.get('height', 1080)),
+            'blue_min_distance_ratio': float(sel.get('blue_min_distance_ratio', 0.10)),
+            'candidate_class_ids': [int(x) for x in shared.get('candidate_ids', [0, 2, 3])],
+            'candidate_class_points': [float(x) for x in shared.get('candidate_class_points', [5.0, 10.0, 15.0])],
+            'blue_class_id': int(classes.get('blue', 1)),
+            'first_class_id': int(classes.get('green', 0)),
+            'reset_timeout_s': float(sel.get('reset_timeout_s', 1.0)),
         },
         'mission_node': {
             'auto_start': bool(mission.get('auto_start', True)),

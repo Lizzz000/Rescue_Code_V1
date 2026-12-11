@@ -27,7 +27,10 @@ def _launch_setup(context, *args, **kwargs):
     desc_share = Path(get_package_share_directory('omni_description'))
 
     cfg_path = Path(config_arg) if config_arg else (bringup_share / 'config' / 'robot.yaml')
-    compiled = compile_node_params(load_and_validate(cfg_path, bringup_share / 'config' / 'schema.json'))
+    compiled = compile_node_params(
+        load_and_validate(cfg_path, bringup_share / 'config' / 'schema.json'),
+        workspace_root=bringup_share,
+    )
 
     actions = [
         IncludeLaunchDescription(
@@ -39,12 +42,11 @@ def _launch_setup(context, *args, **kwargs):
     for role in roles:
         if use_composable and role in COMPOSABLE_PLUGINS:
             pkg, plugin, node_name = COMPOSABLE_PLUGINS[role]
-            params = [compiled['mission_node']] if role == 'mission' else []
             composable_nodes.append(ComposableNode(
                 package=pkg,
                 plugin=plugin,
                 name=node_name,
-                parameters=params,
+                parameters=[compiled[node_name]],
                 extra_arguments=[{'use_intra_process_comms': True}],
             ))
             continue
@@ -65,17 +67,20 @@ def _launch_setup(context, *args, **kwargs):
         elif role == 'vision':
             actions.append(Node(
                 package='omni_vision', executable='vision_node',
-                name='detect_node', output='screen',
+                name='detect_node', arguments=['--role', 'vision'],
+                output='screen', parameters=[compiled['detect_node']],
             ))
         elif role == 'track':
             actions.append(Node(
                 package='omni_tracking', executable='tracking_node',
-                name='track_node', arguments=['--role', 'track'], output='screen',
+                name='track_node', arguments=['--role', 'track'],
+                output='screen', parameters=[compiled['track_node']],
             ))
         elif role == 'select':
             actions.append(Node(
                 package='omni_tracking', executable='tracking_node',
-                name='select_node', arguments=['--role', 'select'], output='screen',
+                name='select_node', arguments=['--role', 'select'],
+                output='screen', parameters=[compiled['select_node']],
             ))
         elif role == 'mission':
             actions.append(Node(
