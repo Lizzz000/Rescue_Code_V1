@@ -1,0 +1,5 @@
+uint8 mode
+---
+bool accepted
+uint8 active_mode
+string message

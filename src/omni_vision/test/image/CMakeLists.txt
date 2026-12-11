@@ -1,0 +1,35 @@
+# ROS 图像消息的像素打包，无需相机或 GPU。
+add_executable(test_image_view test_image_view.cpp)
+target_include_directories(test_image_view PRIVATE ../host ../.. ${OpenCV_INCLUDE_DIRS})
+target_compile_features(test_image_view PRIVATE cxx_std_17)
+ament_target_dependencies(test_image_view sensor_msgs std_msgs)
+target_link_libraries(test_image_view ${OpenCV_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_image_view PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+find_package(ament_cmake_test REQUIRED)
+ament_add_test(test_image_view COMMAND $<TARGET_FILE:test_image_view>
+  GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 30)
+
+add_executable(test_field_observation test_field_observation.cpp)
+target_include_directories(test_field_observation PRIVATE ../host ../.. ${OpenCV_INCLUDE_DIRS})
+target_compile_features(test_field_observation PRIVATE cxx_std_17)
+find_package(geometry_msgs REQUIRED)
+ament_target_dependencies(test_field_observation geometry_msgs omni_interfaces std_msgs)
+target_link_libraries(test_field_observation ${OpenCV_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_field_observation PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+ament_add_test(test_field_observation COMMAND $<TARGET_FILE:test_field_observation>
+  GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 30)
+
+add_executable(test_preview_overlay test_preview_overlay.cpp)
+target_include_directories(test_preview_overlay PRIVATE ../host ../.. ${OpenCV_INCLUDE_DIRS})
+target_compile_features(test_preview_overlay PRIVATE cxx_std_17)
+ament_target_dependencies(test_preview_overlay geometry_msgs omni_interfaces std_msgs)
+target_link_libraries(test_preview_overlay ${OpenCV_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_preview_overlay PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+ament_add_test(test_preview_overlay COMMAND $<TARGET_FILE:test_preview_overlay>
+  GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 30)

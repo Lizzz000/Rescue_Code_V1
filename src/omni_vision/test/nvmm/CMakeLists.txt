@@ -1,0 +1,22 @@
+# Standalone PC regression: real production map/validation helper, SDK calls replaced at the boundary.
+cmake_minimum_required(VERSION 3.18)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(vision_nvmm_tests LANGUAGES CXX)
+  enable_testing()
+endif()
+
+foreach(test_name IN ITEMS test_nvmm_pixels test_nvmm_replay)
+  add_executable(${test_name} ${test_name}.cpp)
+  target_compile_features(${test_name} PRIVATE cxx_std_17)
+  target_include_directories(${test_name} PRIVATE stubs ../..)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
+  endif()
+  if(COMMAND ament_add_test)
+    ament_add_test(${test_name} COMMAND $<TARGET_FILE:${test_name}>
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 10)
+  else()
+    add_test(NAME ${test_name} COMMAND ${test_name})
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)
+  endif()
+endforeach()

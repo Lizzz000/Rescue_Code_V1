@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>GC Rescue Omni Console</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111827; color: #e5e7eb; margin: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card { background: #1f2937; border-radius: 10px; padding: 16px; }
+    button { margin: 4px; padding: 8px 12px; border-radius: 6px; border: none; cursor: pointer; background: #2563eb; color: #fff; }
+    button.danger { background: #dc2626; }
+    pre { background: #0f172a; padding: 12px; border-radius: 6px; overflow: auto; }
+    img { width: 100%; border-radius: 8px; background: #0f172a; }
+  </style>
+</head>
+<body>
+  <h2>GC Rescue 三轮全向控制台</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>底盘模式 &amp; 夹爪</h3>
+      <button onclick="post('/api/drive_mode', {mode: 2})">AUTO</button>
+      <button onclick="post('/api/drive_mode', {mode: 1})">TELEOP_ONLY</button>
+      <button onclick="post('/api/drive_mode', {mode: 0})">DISABLE</button>
+      <button class="danger" onclick="post('/api/drive_mode', {mode: 3})">ESTOP</button><br>
+      <button onclick="post('/api/gripper', {action: 1, target_deg: 0})">张开夹爪</button>
+      <button onclick="post('/api/gripper', {action: 2, target_deg: -50})">闭合夹爪</button>
+      <button onclick="post('/api/clear_watchdog', {})">解除看门狗</button>
+    </div>
+    <div class="card">
+      <h3>任务控制 (WASD 平移, Q/E 旋转)</h3>
+      <button onclick="post('/api/mission', {command: 1})">START</button>
+      <button onclick="post('/api/mission', {command: 2})">PAUSE</button>
+      <button onclick="post('/api/mission', {command: 3})">RESET</button>
+      <button onclick="post('/api/mission', {command: 4})">CLEAR_FAULT</button>
+    </div>
+    <div class="card">
+      <h3>实时遥测</h3>
+      <pre id="status">loading...</pre>
+    </div>
+    <div class="card">
+      <h3>视觉预览</h3>
+      <img id="preview" alt="preview">
+    </div>
+  </div>
+  <script>
+    async function post(url, body) {
+      await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+    }
+    const keyMap = {
+      KeyW: [0.40, 0, 0], KeyS: [-0.40, 0, 0],
+      KeyA: [0, 0.40, 0], KeyD: [0, -0.40, 0],
+      KeyQ: [0, 0, 1.4], KeyE: [0, 0, -1.4]
+    };
+    let activeKey = null;
+    window.addEventListener('keydown', (e) => {
+      if (keyMap[e.code]) { activeKey = e.code; const [vx, vy, wz] = keyMap[e.code]; post('/api/teleop', {vx, vy, wz}); }
+    });
+    window.addEventListener('keyup', (e) => {
+      if (e.code === activeKey) { activeKey = null; post('/api/release', {}); }
+    });
+    setInterval(async () => {
+      const res = await fetch('/api/status');
+      document.getElementById('status').textContent = JSON.stringify(await res.json(), null, 2);
+      document.getElementById('preview').src = '/api/preview.jpg?t=' + Date.now();
+    }, 250);
+  </script>
+</body>
+</html>

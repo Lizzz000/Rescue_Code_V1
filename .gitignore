@@ -1,0 +1,15 @@
+build/
+install/
+log/
+.cache/
+__pycache__/
+*.py[cod]
+*.o
+*.obj
+*.exe
+*.so
+*.a
+*.trt
+*.engine
+.vscode/
+.idea/

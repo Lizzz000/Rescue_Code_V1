@@ -1,0 +1,170 @@
+#include "check.hpp"
+#include "harness.hpp"
+
+#include "../../../omni_interfaces/common/core/projective_center.hpp"
+
+#include <opencv2/imgcodecs.hpp>
+
+namespace {
+
+using field_scene::Scene;
+using field_scene::Truth;
+
+cv::Mat cropHalf(const cv::Mat & image, const Truth & truth, bool left)
+{
+  const auto minimum = std::min(truth.split_far.x, truth.split_near.x);
+  const auto maximum = std::max(truth.split_far.x, truth.split_near.x);
+  const int cut = cvRound(left ? maximum + 0.09 * image.cols : minimum - 0.09 * image.cols);
+  const int x = left ? 0 : cut;
+  const int width = left ? cut : image.cols - cut;
+  return image(cv::Rect(x, 0, width, image.rows));
+}
+
+void coverFloorStrip(cv::Mat & image, const Scene & scene, bool left)
+{
+  // 局部反光褪色只影响近黑带的一条红底，黑带、紫墙和其余地面仍可见。
+  const double low_x = left ? -0.070 : 0.042;
+  const double high_x = left ? -0.042 : 0.070;
+  field_scene::fill(image, field_scene::Camera(scene, image.size()),
+    {{low_x, 0.07, 0}, {high_x, 0.07, 0}, {high_x, 0.26, 0}, {low_x, 0.26, 0}},
+    {95, 101, 108});
+}
+
+void checkHalf(const FieldResult & result, bool left)
+{
+  if (!result.split_valid || !result.corners.empty()) {
+    std::fprintf(stderr, "%s half, full=%zu, inner=%d, measured=%d, quality=%s, reason=%s\n",
+      left ? "left" : "right", result.corners.size(), result.inner_measured_edges,
+      result.measured_edges, result.quality.c_str(), result.reason.c_str());
+  }
+  CHECK(result.ok && result.committed && result.split_valid);
+  CHECK(result.corners.empty());
+  const auto & present = left ? result.left_region : result.right_region;
+  const auto & missing = left ? result.right_region : result.left_region;
+  CHECK(missing.empty());
+  CHECK(present.size() == 4 && result.split_line.size() == 2);
+  if (present.size() != 4 || result.split_line.size() != 2) {return;}
+  CHECK(present[left ? 1 : 0] == result.split_line[0]);
+  CHECK(present[left ? 2 : 3] == result.split_line[1]);
+}
+
+}  // namespace
+
+int main()
+{
+  const cv::Size size(1280, 720);
+  const auto config = field_test::productionConfig();
+  Scene scene;
+  scene.floor = field_scene::Floor::GRAY;
+  // 先发布完整几何，再裁去另一侧，验证不会复用旧整框或另一半。
+  for (double offset : {-0.10, 0.0, 0.10}) {
+    scene.cam_x = offset;
+    Truth truth;
+    const auto full = render(scene, size, truth);
+    for (bool left : {false, true}) {
+      FieldLocator field(config);
+      const auto whole = field.update(full);
+      CHECK(whole.corners.size() == 4 && whole.left_region.size() == 4 && whole.right_region.size() == 4);
+      const auto crop = cropHalf(full, truth, left);
+      const auto part = field.update(crop);
+      checkHalf(part, left);
+      const auto & region = left ? part.left_region : part.right_region;
+      if (region.size() != 4) {continue;}
+      auto expected = left ? std::vector<cv::Point2f>{truth.inner[0], truth.split_far,
+        truth.split_near, truth.inner[3]} : std::vector<cv::Point2f>{truth.split_far,
+        truth.inner[1], truth.inner[2], truth.split_near};
+      double x = 0, y = 0, ref_x = 0, ref_y = 0;
+      CHECK(FieldGeometry::projectiveCenter(region, x, y));
+      CHECK(FieldGeometry::projectiveCenter(expected, ref_x, ref_y));
+      const int origin = left ? 0 : size.width - crop.cols;
+      const double sx = double(config.proc_width) / crop.cols;
+      const double sy = double(config.proc_height) / crop.rows;
+      CHECK(std::hypot(x - (ref_x - origin) * sx, y - ref_y * sy) < 12.0);
+    }
+  }
+
+  scene.cam_x = 0.0;
+  Scene blue_scene = scene;
+  blue_scene.interior_bgr = cv::Scalar(170, 110, 30);
+  auto blue_config = config;
+  blue_config.use_blue_interior = true;
+  Truth blue_truth;
+  const auto blue = render(blue_scene, size, blue_truth);
+  for (bool left : {false, true}) {
+    checkHalf(FieldLocator(blue_config).update(cropHalf(blue, blue_truth, left)), left);
+  }
+
+  Truth occlusion_truth;
+  const auto red = render(scene, size, occlusion_truth);
+  for (bool left : {false, true}) {
+    auto occluded = red.clone();
+    const auto visible = cropHalf(red, occlusion_truth, left);
+    const int cut = left ? visible.cols : size.width - visible.cols;
+    const auto blocked = left ? cv::Rect(cut, 0, size.width - cut, size.height) :
+      cv::Rect(0, 0, cut, size.height);
+    occluded(blocked).setTo(cv::Scalar(130, 130, 130));
+    checkHalf(FieldLocator(config).update(occluded), left);
+
+    auto faded = red.clone();
+    coverFloorStrip(faded, scene, left);
+    const auto affected = FieldLocator(config).update(cropHalf(faded, occlusion_truth, left));
+    checkHalf(affected, left);
+    const auto clear = FieldLocator(config).update(visible);
+    CHECK(affected.split_line.size() == 2 && clear.split_line.size() == 2);
+    if (affected.split_line.size() == 2 && clear.split_line.size() == 2) {
+      CHECK(cv::norm(affected.split_line[0] - clear.split_line[0]) < 8.0);
+      CHECK(cv::norm(affected.split_line[1] - clear.split_line[1]) < 8.0);
+    }
+  }
+
+  scene.divider = false;
+  Truth truth;
+  const auto no_band = render(scene, size, truth);
+  const auto whole = FieldLocator(config).update(no_band);
+  CHECK(whole.ok && whole.committed && whole.corners.size() == 4);
+  CHECK(whole.left_region.empty() && whole.right_region.empty() && whole.split_line.empty());
+  for (bool left : {false, true}) {
+    const auto part = FieldLocator(config).update(cropHalf(no_band, truth, left));
+    CHECK(!part.ok && !part.committed && part.corners.empty());
+    CHECK(part.left_region.empty() && part.right_region.empty());
+    auto faded = no_band.clone();
+    coverFloorStrip(faded, scene, left);
+    const auto decoy = FieldLocator(config).update(cropHalf(faded, truth, left));
+    CHECK(!decoy.ok && !decoy.committed && decoy.corners.empty());
+    CHECK(decoy.left_region.empty() && decoy.right_region.empty() && decoy.split_line.empty());
+  }
+  auto wide_band = no_band.clone();
+  const field_scene::Camera camera(scene, size);
+  field_scene::fill(wide_band, camera, {{-0.045, field_scene::kWall, 0},
+    {0.045, field_scene::kWall, 0}, {0.045, field_scene::kH - field_scene::kWall, 0},
+    {-0.045, field_scene::kH - field_scene::kWall, 0}}, {25, 25, 25});
+  for (bool left : {false, true}) {
+    const auto part = FieldLocator(config).update(cropHalf(wide_band, truth, left));
+    CHECK(!part.ok && !part.committed);
+    CHECK(part.left_region.empty() && part.right_region.empty());
+  }
+
+  const auto real = cv::imread(FIELD_DATA_DIR "/site-20261123-occluded-left.jpg");
+  CHECK(!real.empty());
+  if (!real.empty()) {
+    auto site = config;
+    site.wall_thickness_m = 0.015;
+    site.neutral_reference_luma = 132;
+    site.red_inside_min = 0.15;
+    for (bool left : {false, true}) {
+      const int origin = left ? 0 : 470;
+      const int width = left ? 850 : real.cols - origin;
+      const auto part = FieldLocator(site).update(real(cv::Rect(origin, 0, width, real.rows)));
+      checkHalf(part, left);
+      if (part.split_line.size() != 2) {continue;}
+      for (const cv::Point reference : {cv::Point(649, 195), cv::Point(678, 290)}) {
+        const auto & a = part.split_line[0];
+        const auto & b = part.split_line[1];
+        const double y = double(reference.y) * site.proc_height / real.rows;
+        const double x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
+        CHECK(std::abs(origin + x * width / site.proc_width - reference.x) < 7.0);
+      }
+    }
+  }
+  return finishTests("field zone availability");
+}

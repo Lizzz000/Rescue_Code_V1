@@ -1,0 +1,36 @@
+version: 2
+advanced_config: robot_advanced.yaml
+
+shared:
+  image:
+    width: 1920
+    height: 1080
+  candidate_class_points: [5.0, 10.0, 15.0]
+
+serial:
+  device: /dev/ttyUSB0
+  baudrate: 921600
+  cmd_timeout_ms: 300
+  teleop_timeout_ms: 250
+
+chassis:
+  chassis_radius_m: 0.160
+  wheel_radius_m: 0.038
+  max_linear_mps: 0.80
+  max_wz_rad_s: 3.50
+  max_acc_vx_mps2: 2.00
+  max_acc_vy_mps2: 2.00
+  max_acc_wz_rad_s2: 6.00
+
+camera:
+  device: /dev/video0
+  width: 1920
+  height: 1080
+  fps: 120
+  fourcc: MJPG
+
+vision:
+  seg_model_path: Models/seg.fp16.trt
+  field_w_m: 0.66
+  field_h_m: 0.36
+  black_width_m: 0.020

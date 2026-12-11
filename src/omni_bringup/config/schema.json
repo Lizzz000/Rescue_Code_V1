@@ -1,0 +1,17 @@
+{
+  "required": [
+    "version",
+    "serial.device",
+    "serial.baudrate",
+    "chassis.chassis_radius_m",
+    "chassis.wheel_radius_m",
+    "chassis.max_linear_mps",
+    "chassis.max_wz_rad_s",
+    "shared.image.width",
+    "shared.image.height",
+    "vision.seg_model_path",
+    "mission.max_supply_count",
+    "mission.max_total_deliveries",
+    "console.web_port"
+  ]
+}
