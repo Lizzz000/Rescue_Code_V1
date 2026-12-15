@@ -18,6 +18,10 @@ C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[cha
 | `0x10` | STM32 → Jetson | 28 B | `<IiihhhhhhhBB` | `stamp_ms`, `odom_x_mm`, `odom_y_mm`, `yaw_mrad`, `vx_mmps`, `vy_mmps`, `wz_mradps`, `gyro_z_mradps`, `battery_mv`, `gripper_pos_01deg`, `flags`, `gripper_state` |
 | `0x11` | STM32 → Jetson | 7 B | `<IBh` | `req_id`, `status(0=IDLE,1=MOVING,2=REACHED,3=STALLED,4=TIMEOUT,5=REJECTED)`, `gripper_pos_01deg` |
 
+本次连接收到有效 `0x10` 后驱动才报告 `link_online`。串口断开或连续 250 ms 没有有效遥测时离线。夹爪回执不延长在线时间。IMU 未就绪时清除就绪标志，底盘改用轮速积分，驱动暂停发布 IMU 消息。
+
+同一夹爪请求在首次执行后 200 ms 内重传，且编号、动作、目标角和有效超时相同，STM32 只补发当前回执，不重启动作和计时。
+
 ## 3. Golden Hex Vectors
 
 - `0x01`: `A50201090100012C016AFFDC05DB01`

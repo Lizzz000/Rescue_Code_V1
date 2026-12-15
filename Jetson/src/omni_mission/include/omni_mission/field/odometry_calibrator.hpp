@@ -27,7 +27,7 @@ public:
 
   bool anchored() const noexcept { return anchored_; }
 
-  // 开局或需要连航向一起校准时，用已知场地位姿求完整刚体变换。
+  // 首次视觉对准半区或需要连航向一起校准时，用已知场地位姿求完整刚体变换。
   void anchorFullPose(const Pose2D & raw, const Pose2D & known_arena)
   {
     dpsi_ = wrapAngle(known_arena.yaw_rad - raw.yaw_rad);

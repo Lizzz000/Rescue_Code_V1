@@ -9,7 +9,7 @@
 | `omni_driver` | `ChassisSession` + 3-DOF `VelocityArbiter`（矢量限幅与三轮逆解） |
 | `omni_vision` | GStreamer NVMM 零拷贝采集 + TensorRT YOLO Seg + CUDA/OpenCV Lab 场地识别 |
 | `omni_tracking` | OC-SORT 多目标跟踪与安全目标选择 |
-| `omni_mission` | 12 状态全向自主搬运状态机（含 `RELOCALIZE_HOME` 漂移清零） |
+| `omni_mission` | 15 状态全向自主搬运状态机（定时出发，首次视觉对准后启用场地里程计） |
 | `omni_console` | 非抢串口 Web 控制台（`http://127.0.0.1:8092/`，支持 WASD+QE 与 MJPEG 预览） |
 | `omni_recorder` | 独立相机录制与回放工具 |
 | `omni_bringup` | 全量必选参数编译与 `observe / teleop / autonomy` 启动入口 |

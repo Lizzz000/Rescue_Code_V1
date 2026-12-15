@@ -1,9 +1,20 @@
 #pragma once
 
+#include <cmath>
 #include <omni_interfaces/common/core/polygon.hpp>
 
 namespace omni_mission::field_geometry
 {
+
+// 远边端点按图像宽高分别归一化。还原成像素后再求夹角，保留图像 y 向下的符号。
+template<class Point>
+double farEdgeYawErrorRad(
+  const Point & top_left, const Point & top_right, double image_width, double image_height)
+{
+  return std::atan2(
+    (static_cast<double>(top_left.y) - static_cast<double>(top_right.y)) * image_height,
+    (static_cast<double>(top_right.x) - static_cast<double>(top_left.x)) * image_width);
+}
 
 template<class Points>
 bool inImagePlane(const Points & points)

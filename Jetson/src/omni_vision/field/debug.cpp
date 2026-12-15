@@ -41,6 +41,9 @@ std::string asciiReason(const std::string & r)
     {"内部红色不足", "red-inside-low"},
     {"内部红色格数不足", "red-cells-low"},
     {"四边形外部也是红色", "red-outside-high"},
+    {"内部蓝色不足", "blue-inside-low"},
+    {"内部蓝色格数不足", "blue-cells-low"},
+    {"四边形外部也是蓝色", "blue-outside-high"},
     {"紫色边支持度合格的边少于 2 条", "edges<2"},
     {"只有 2 条边有证据", "only-2-edges"},
     {"实测边少于 3 条", "measured<3"},
@@ -89,7 +92,7 @@ cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
     int n = 4;
     cv::polylines(vis, pts, &n, 1, true, cv::Scalar(0, 140, 255), 1);
     char tag[128];
-    std::snprintf(tag, sizeof(tag), "rejected: meas=%d p=%.2f ri=%.2f ro=%.2f",
+    std::snprintf(tag, sizeof(tag), "rejected: meas=%d p=%.2f in=%.2f out=%.2f",
                           res.measured_edges, res.score.purple, res.score.red_inside,
       res.score.red_outside);
     cv::putText(vis, tag, {6, 44}, cv::FONT_HERSHEY_SIMPLEX, 0.4,
@@ -124,7 +127,7 @@ cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
   draw_region(res.left_region, {255, 200, 0});
   draw_region(res.right_region, {0, 165, 255});
   char buf[256];
-  std::snprintf(buf, sizeof(buf), "%s ok=%d q=%s split=%.0f conf=%.2f red=%.2f h=%.0fpx",
+  std::snprintf(buf, sizeof(buf), "%s ok=%d q=%s split=%.0f conf=%.2f floor=%.2f h=%.0fpx",
                   res.state.c_str(), int(res.ok), res.quality.c_str(), res.split_x,
                   res.split_conf, res.red_ratio, res.approx_field_h_px);
   cv::putText(vis, buf, {6, 16}, cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(255, 255, 255), 1,

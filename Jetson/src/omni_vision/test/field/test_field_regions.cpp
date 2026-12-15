@@ -48,12 +48,50 @@ void checkHalf(const FieldResult & result, bool left)
   CHECK(present[left ? 2 : 3] == result.split_line[1]);
 }
 
+void checkApproach(FieldConfig config, bool blue, double yaw)
+{
+  config.use_blue_interior = blue;
+  FieldLocator field(config);
+  Scene scene;
+  scene.floor = field_scene::Floor::GRAY;
+  scene.cam_h = 0.25;
+  scene.yaw_deg = yaw;
+  if (blue) {scene.interior_bgr = cv::Scalar(170, 110, 30);}
+  scene.blocks = {{-0.15, 0.165, 0.05, 0.05, {20, 210, 40}},
+                  {0.15, 0.175, 0.05, 0.05, {12, 130, 220}}};
+  const cv::Size size(config.proc_width, config.proc_height);
+  Truth truth;
+  // 40 mm 高围边在远处遮住大部分地面。首次搜索尚无可保持的几何。
+  scene.cam_d = 1.14;
+  const auto distant = field.update(render(scene, size, truth));
+  CHECK(!distant.committed && distant.quality != "hold");
+  CHECK(distant.reason.find(blue ? "内部蓝色不足" : "内部红色不足") != std::string::npos);
+
+  scene.cam_d = 1.0;
+  const auto frame = render(scene, size, truth);
+  const auto result = field.update(frame);
+  CHECK(result.committed && result.split_valid && result.edge_state[0] == EdgeState::MEASURED);
+  const field_scene::Camera camera(scene, size);
+  for (bool left : {false, true}) {
+    const auto & region = left ? result.left_region : result.right_region;
+    double x = 0, y = 0;
+    CHECK(FieldGeometry::projectiveCenter(region, x, y));
+    const auto center = camera.project({left ? -0.15 : 0.15, field_scene::kH / 2, 0});
+    CHECK(std::hypot(x - center.x, y - center.y) <= field_test::kCenterTolPx);
+  }
+  config.use_blue_interior = !blue;
+  CHECK(!FieldLocator(config).update(frame).committed);
+}
+
 }  // namespace
 
 int main()
 {
   const cv::Size size(1280, 720);
   const auto config = field_test::productionConfig();
+  for (bool blue : {false, true}) {
+    for (double yaw : {-12.0, 12.0}) {checkApproach(config, blue, yaw);}
+  }
   Scene scene;
   scene.floor = field_scene::Floor::GRAY;
   // 先发布完整几何，再裁去另一侧，验证不会复用旧整框或另一半。

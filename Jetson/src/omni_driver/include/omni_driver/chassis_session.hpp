@@ -20,6 +20,7 @@ struct SessionConfig
   std::uint32_t baudrate{921600U};
   ArbiterLimits arbiter_limits{};
   std::chrono::milliseconds reconnect_interval{500};
+  std::chrono::milliseconds telemetry_timeout{250};
 };
 
 struct SessionStats
@@ -59,6 +60,7 @@ public:
     const GripperAckCallback & on_gripper_ack);
 
   SessionStats stats() const;
+  bool linkOnline() const { return port_ && port_->isOpen() && last_telemetry_rx_.has_value(); }
   const Stm32Telemetry & latestTelemetry() const noexcept { return latest_telemetry_; }
 
   /// 3-wheel 120-degree omni inverse kinematics: returns [front, left, right] wheel rad/s.
@@ -88,6 +90,7 @@ private:
   bool prev_watchdog_latched_{false};
 
   Stm32Telemetry latest_telemetry_{};
+  std::optional<Clock::time_point> last_telemetry_rx_;
   std::uint32_t last_gripper_req_id_{0U};
   GripperState last_gripper_ack_status_{GripperState::Idle};
   CommandSource active_source_{CommandSource::None};

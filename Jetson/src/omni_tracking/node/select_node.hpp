@@ -1,7 +1,7 @@
 #pragma once
 // 运输资格和单目标选择。轨迹关联在 track_node.hpp。
 
-#include "tracking/tracking.hpp"
+#include "tracking/selector.hpp"
 
 // ---- 跟踪节点 ----
 // 职责：帧准入、轨迹关联和选择的 ROS 装配。

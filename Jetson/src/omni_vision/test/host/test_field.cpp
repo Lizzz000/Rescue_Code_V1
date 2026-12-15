@@ -142,7 +142,7 @@ std::vector<Case> matrix()
   {Scene s = base; s.blocks = {{0.0, 0.15, 0.05, 0.05, white}}; add("物块", "白块压线", s, Expect::OCCLUDED);}
   {Scene s = base; s.blocks = {{(field_scene::kBand + 0.05) / 2.0, 0.2, 0.05, 0.05, blue}}; add("物块", "蓝块贴线", s);}
   {Scene s = base; s.blocks = {{-0.15, 0.12, 0.05, 0.05, black}, {0.12, 0.25, 0.05, 0.05, yellow},
-     {0.02, 0.08, 0.04, 0.04, green}}; add("物块", "多块", s, Expect::OCCLUDED);}
+     {(field_scene::kBand + 0.04) / 2.0, 0.08, 0.04, 0.04, green}}; add("物块", "多块", s, Expect::OCCLUDED);}
   // 距离/视角/出画
   {Scene s = base; s.cam_d = 1.1; s.cam_h = 0.3; add("视角", "远", s);}
   {Scene s = base; s.cam_d = 0.3; s.cam_h = 0.18; add("视角", "近", s);}

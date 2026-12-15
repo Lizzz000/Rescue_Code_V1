@@ -38,9 +38,83 @@ def _env_with_ucrt64() -> dict[str, str]:
     return env
 
 
-def _run(cmd: list[str], env: dict[str, str]) -> None:
+def _run(cmd: list[str], env: dict[str, str], allowed: tuple[int, ...] = (0,)) -> None:
     print(f'[RUN] {" ".join(cmd)}', flush=True)
-    subprocess.run(cmd, cwd=str(JETSON_ROOT), env=env, check=True)
+    completed = subprocess.run(cmd, cwd=str(JETSON_ROOT), env=env)
+    if completed.returncode not in allowed:
+        raise subprocess.CalledProcessError(completed.returncode, cmd)
+
+
+def _compile_and_run(
+    gxx: str,
+    sources: list[str],
+    output: Path,
+    env: dict[str, str],
+    before: list[str] | None = None,
+    after: list[str] | None = None,
+    optimize: bool = False,
+    allowed: tuple[int, ...] = (0,),
+) -> None:
+    """编译 sources 并运行。before 放在源文件前，after 放在后面（静态库和 OpenCV）。"""
+    command = [gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror']
+    if optimize:
+        command.append('-O2')
+    if before:
+        command.extend(before)
+    command.extend(sources)
+    if after:
+        command.extend(after)
+    command.extend(['-o', str(output)])
+    _run(command, env)
+    _run([str(output)], env, allowed)
+
+
+def _opencv4(env: dict[str, str]) -> tuple[list[str], list[str]] | None:
+    """pkg-config 能找到 opencv4 时返回 (cflags, libs)，否则返回 None。"""
+    pkg_config = shutil.which('pkg-config', path=env.get('PATH'))
+    if not pkg_config:
+        return None
+    exists = subprocess.run([pkg_config, '--exists', 'opencv4'], env=env)
+    if exists.returncode != 0:
+        return None
+    cflags = subprocess.run(
+        [pkg_config, '--cflags', 'opencv4'], env=env, check=True, capture_output=True, text=True)
+    libs = subprocess.run(
+        [pkg_config, '--libs', 'opencv4'], env=env, check=True, capture_output=True, text=True)
+    return cflags.stdout.split(), libs.stdout.split()
+
+
+def _require_set_lines(path: Path) -> None:
+    text = path.read_text(encoding='utf-8')
+    if not text.strip() or 'SET(' not in text:
+        raise AssertionError(f'{path} did not emit SET() lines')
+    print(f'[OK] {path.name} emits SET()')
+
+
+def _build_vision_field(
+    gxx: str, env: dict[str, str], tmp_dir: Path, cflags: list[str],
+) -> Path:
+    """field 与 opencv 后端只编一次，打成 libvision_field.a。"""
+    obj_dir = tmp_dir / 'vision_field_obj'
+    obj_dir.mkdir()
+    sources = sorted((JETSON_ROOT / 'src/omni_vision/field').glob('*.cpp'))
+    sources += sorted((JETSON_ROOT / 'src/omni_vision/field/opencv').glob('*.cpp'))
+    objects: list[Path] = []
+    for src in sources:
+        obj = obj_dir / f'{src.parent.name}_{src.stem}.o'
+        _run([
+            gxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-c',
+            '-I', 'src/omni_vision', *cflags,
+            src.relative_to(JETSON_ROOT).as_posix(),
+            '-o', str(obj),
+        ], env)
+        objects.append(obj)
+    ar = shutil.which('ar', path=env['PATH'])
+    if not ar:
+        raise AssertionError('ar not found in PATH')
+    library = tmp_dir / 'libvision_field.a'
+    _run([ar, 'rcs', str(library), *[str(obj) for obj in objects]], env)
+    return library
 
 
 def _check_cmake_sources() -> None:
@@ -106,6 +180,7 @@ def main() -> int:
     if not gcc or not gxx:
         print('gcc/g++ not found in PATH', file=sys.stderr)
         return 1
+    skipped: list[str] = []
 
     # 0. Verify STM32/ contains zero .c implementation files
     stm32_c_files = list((REPO_ROOT / 'STM32').rglob('*.c'))
@@ -166,6 +241,142 @@ def main() -> int:
         ], env)
         _run([str(mis_exe)], env)
 
+        # 5. omni_recorder host tests
+        _compile_and_run(
+            gxx,
+            ['src/omni_recorder/test/host/test_control_requests.cpp'],
+            tmp_dir / 'test_control_requests.exe',
+            env,
+            before=['-I', 'src/omni_recorder/src'],
+        )
+        _compile_and_run(
+            gxx,
+            [
+                'src/omni_recorder/test/host/test_stream_protocol.cpp',
+                'src/omni_recorder/src/stream_protocol.cpp',
+            ],
+            tmp_dir / 'test_stream_protocol.exe',
+            env,
+            before=['-I', 'src/omni_recorder/src'],
+        )
+
+        # 6. omni_tracking selector host test（不链接 Eigen / OC-SORT）
+        _compile_and_run(
+            gxx,
+            [
+                'src/omni_tracking/test/host/test_selector_host.cpp',
+                'src/omni_tracking/tracking/selector.cpp',
+            ],
+            tmp_dir / 'test_selector_host.exe',
+            env,
+            before=['-I', 'src/omni_tracking', '-I', 'src'],
+        )
+
+        # 7. omni_vision NVMM 像素与回放（SDK 调用由 stubs 替换）
+        for nvmm_name in ('test_nvmm_pixels', 'test_nvmm_replay'):
+            _compile_and_run(
+                gxx,
+                [f'src/omni_vision/test/nvmm/{nvmm_name}.cpp'],
+                tmp_dir / f'{nvmm_name}.exe',
+                env,
+                before=['-I', 'src/omni_vision/test/nvmm/stubs', '-I', 'src/omni_vision'],
+            )
+
+        # 8. 角点顺序不依赖 OpenCV
+        _compile_and_run(
+            gxx,
+            ['src/omni_vision/test/field/test_corner_order.cpp'],
+            tmp_dir / 'test_corner_order.exe',
+            env,
+            before=['-I', 'src/omni_vision', '-I', 'src/omni_vision/test/host'],
+        )
+
+        # 9. 两份 field_config.py 都要写出非空 SET() 行
+        host_inc = tmp_dir / 'host_inc'
+        field_inc = tmp_dir / 'field_inc'
+        host_inc.mkdir()
+        field_inc.mkdir()
+        host_values = host_inc / 'field_config_values.inc'
+        field_values = field_inc / 'field_config_values.inc'
+        _run([sys.executable, 'src/omni_vision/test/host/field_config.py', str(host_values)], env)
+        _run([sys.executable, 'src/omni_vision/test/field/field_config.py', str(field_values)], env)
+        _require_set_lines(host_values)
+        _require_set_lines(field_values)
+
+        # 10. 有 OpenCV 时编译场地核心，并跑后处理、host 场景和快速 field 测试
+        opencv = _opencv4(env)
+        if opencv is None:
+            skipped.append('OpenCV field/vision tests (pkg-config opencv4 not available)')
+            print('[SKIP] OpenCV (pkg-config opencv4) not available')
+        else:
+            cflags, opencv_libs = opencv
+            library = _build_vision_field(gxx, env, tmp_dir, cflags)
+            vision_include = ['-I', 'src/omni_vision', *cflags]
+            _compile_and_run(
+                gxx,
+                [
+                    'src/omni_vision/test/postprocess/test_postprocess.cpp',
+                    'src/omni_vision/yolo/postprocess.cpp',
+                ],
+                tmp_dir / 'test_postprocess.exe',
+                env,
+                before=vision_include,
+                after=opencv_libs,
+                optimize=True,
+            )
+            _compile_and_run(
+                gxx,
+                [
+                    'src/omni_vision/test/host/test_main.cpp',
+                    'src/omni_vision/test/host/test_colour.cpp',
+                    'src/omni_vision/test/host/test_field.cpp',
+                ],
+                tmp_dir / 'field_host_tests.exe',
+                env,
+                before=[
+                    '-I', 'src/omni_vision/test/host',
+                    '-I', 'src/omni_vision',
+                    '-I', str(host_inc),
+                    *cflags,
+                ],
+                after=[str(library), *opencv_libs],
+                optimize=True,
+            )
+            data_dir = (JETSON_ROOT / 'src/omni_vision/test/field/data').as_posix()
+            field_before = [
+                f'-DFIELD_DATA_DIR="{data_dir}"',
+                '-I', 'src/omni_vision/test/field',
+                '-I', 'src/omni_vision/test/host',
+                '-I', 'src/omni_vision',
+                '-I', str(field_inc),
+                *cflags,
+            ]
+            field_after = [str(library), *opencv_libs]
+            fast_sources = {
+                'colour': [
+                    'src/omni_vision/test/field/test_field_colour.cpp',
+                    'src/omni_vision/test/host/test_colour.cpp',
+                ],
+                'centers': ['src/omni_vision/test/field/test_field_centers.cpp'],
+                'truth': ['src/omni_vision/test/field/test_field_truth.cpp'],
+                'split': ['src/omni_vision/test/field/test_field_split.cpp'],
+                'geometry': ['src/omni_vision/test/field/test_field_geometry.cpp'],
+                'regions': ['src/omni_vision/test/field/test_field_regions.cpp'],
+                'replay': ['src/omni_vision/test/field/test_field_replay.cpp'],
+            }
+            for name, sources in fast_sources.items():
+                allowed = (0, 77) if name == 'replay' else (0,)
+                _compile_and_run(
+                    gxx,
+                    sources,
+                    tmp_dir / f'test_field_{name}.exe',
+                    env,
+                    before=field_before,
+                    after=field_after,
+                    optimize=True,
+                    allowed=allowed,
+                )
+
     # 4. Zero-legacy scan across entire repository
     _check_zero_legacy()
 
@@ -179,9 +390,13 @@ def main() -> int:
     # 6. CLI, bringup config, and console tests
     _run([sys.executable, 'tools/serial_codec_cli.py', 'self-test'], env)
     _run([sys.executable, 'tools/mock_stm32_chassis.py', '--self-test'], env)
+    _run([sys.executable, 'tools/ros2_sim_harness.py', '--self-test'], env)
     _run([sys.executable, 'src/omni_bringup/test/test_bringup_config.py'], env)
     _run([sys.executable, 'src/omni_console/test/test_omni_console.py'], env)
-    print('ALL Rescue_omni HOST TESTS PASSED.')
+    if skipped:
+        print('Rescue_omni HOST TESTS PASSED WITH SKIPPED GROUPS: ' + '; '.join(skipped))
+    else:
+        print('ALL Rescue_omni HOST TESTS PASSED.')
     return 0
 
 

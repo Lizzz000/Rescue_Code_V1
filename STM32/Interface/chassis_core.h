@@ -13,6 +13,7 @@ extern "C" {
 
 #define CHASSIS_CORE_WATCHDOG_MS 250U
 #define CHASSIS_CORE_UNLOCK_FRAMES 3U
+#define CHASSIS_CORE_GRIPPER_RETRY_MS 200U
 #define CHASSIS_CORE_PI 3.14159265358979323846f
 #define CHASSIS_CORE_TWO_PI 6.28318530717958647692f
 #define CHASSIS_CORE_TX_BUF_BYTES (SERIAL_FRAME_MAX_BYTES * 4U)
@@ -44,6 +45,8 @@ typedef struct ChassisCoreState
     int16_t gripper_pos_01deg;
     uint8_t gripper_state;
     uint32_t gripper_req_id;
+    uint8_t gripper_action;
+    int16_t gripper_target_01deg;
     uint32_t gripper_start_ms;
     uint32_t gripper_timeout_ms;
     uint8_t gripper_busy;
@@ -192,6 +195,10 @@ static inline void ChassisCore_IntegrateOdometry(
     {
         st->flags = (uint8_t)(st->flags | CHASSIS_FLAG_IMU_READY);
     }
+    else
+    {
+        st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_IMU_READY);
+    }
 }
 
 static inline void ChassisCore_QueueFrame(ChassisCoreState *st, const uint8_t *frame, size_t len)
@@ -292,12 +299,28 @@ static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisG
 {
     uint8_t status = CHASSIS_GRIPPER_REJECTED;
     int16_t pos = 0;
+    uint32_t timeout_ms;
     if ((st == NULL) || (cmd == NULL))
     {
         return;
     }
+    /* 上位机每 50 ms 最多重发两次。短窗口内只补回执，重启后允许复用序号。 */
+    timeout_ms = cmd->timeout_ms > 0U ? (uint32_t)cmd->timeout_ms : 1500U;
+    if ((st->gripper_req_id == cmd->req_id) &&
+        (st->gripper_action == cmd->action) &&
+        (st->gripper_target_01deg == cmd->target_01deg) &&
+        (st->gripper_timeout_ms == timeout_ms) &&
+        ((now_ms - st->gripper_start_ms) <= CHASSIS_CORE_GRIPPER_RETRY_MS))
+    {
+        ChassisCore_QueueGripperAck(st, st->gripper_state);
+        return;
+    }
     pos = st->gripper_pos_01deg;
     st->gripper_req_id = cmd->req_id;
+    st->gripper_action = cmd->action;
+    st->gripper_target_01deg = cmd->target_01deg;
+    st->gripper_start_ms = now_ms;
+    st->gripper_timeout_ms = timeout_ms;
     if (cmd->action <= CHASSIS_GRIPPER_RESET)
     {
         status = CHASSIS_GRIPPER_MOVING;
@@ -308,17 +331,7 @@ static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisG
     }
     st->gripper_pos_01deg = pos;
     st->gripper_state = status;
-    if (status == CHASSIS_GRIPPER_MOVING)
-    {
-        st->gripper_busy = 1U;
-        st->gripper_start_ms = now_ms;
-        st->gripper_timeout_ms = (cmd->timeout_ms > 0U) ? (uint32_t)cmd->timeout_ms : 1500U;
-    }
-    else
-    {
-        st->gripper_busy = 0U;
-        st->gripper_timeout_ms = 0U;
-    }
+    st->gripper_busy = (status == CHASSIS_GRIPPER_MOVING) ? 1U : 0U;
     ChassisCore_QueueGripperAck(st, status);
 }
 

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -65,6 +67,7 @@ struct MissionInput
   Pose2D raw_robot_pose{};
 
   bool link_online{false};
+  bool imu_ready{false};
   bool watchdog_latched{false};
   bool motor_fault{false};
   GripperFeedback gripper_state{GripperFeedback::Idle};
@@ -73,11 +76,14 @@ struct MissionInput
 
   std::string active_vision_task{"seg"};
 
+  std::uint64_t target_seq{0U};
   bool target_valid{false};
   std::string target_class_id;
   double target_norm_x{0.5};
   double target_norm_y{0.5};
 
+  std::uint64_t field_seq{0U};
+  double field_yaw_error_rad{0.0};
   bool whole_valid{false};
   double whole_norm_x{0.5};
   double whole_norm_y{0.5};
@@ -118,11 +124,22 @@ struct MissionConfig
   CargoIds cargo_ids{};
   std::uint32_t max_supply_count{2U};
   std::uint32_t max_total_deliveries{4U};
+  // 单趟绿+黑上限。0 表示不限制。比赛用的 12/16 放在 robot.yaml，这里保持旧测试默认。
+  std::uint32_t max_targets_per_trip{3U};
   bool first_trip_single_green{true};
+  // 软件故障是否必须等操作员清除。默认 true，避免放宽已有故障锁存测试。
+  bool operator_clear_required{true};
   double fault_clear_hold_s{0.50};
+  // 0 表示只信夹爪回执，不另加软件超时。
+  double gripper_wait_timeout_s{0.0};
+  // 0 表示不启用比赛倒计时。
+  double match_duration_s{0.0};
+  double arena_half_extent_m{1.35};
+  bool avoid_opponent_safe_zone{true};
 
   Pose2D start_pose{-1.20, 0.85, -35.0 * kPi / 180.0, true};
-  std::vector<Pose2D> transit_waypoints{};
+  double initial_speed_mps{0.50};
+  double initial_duration_s{3.80};
   double pile_x_m{0.0};
   double pile_y_m{0.0};
   double center_search_standoff_m{0.20};
@@ -154,7 +171,7 @@ struct MissionConfig
   double roi_timeout_s{0.65};
   double roi_fail_retreat_speed_mps{0.22};
   double roi_fail_retreat_duration_s{0.70};
-  double roi_fail_turn_away_rad{18.0 * kPi / 180.0};
+  double roi_fail_turn_away_rad{45.0 * kPi / 180.0};
   double roi_fail_strafe_speed_mps{0.18};
 
   double whole_target_x{0.5077};
@@ -164,11 +181,11 @@ struct MissionConfig
   double right_half_target_x{0.50};
   double right_half_target_y{0.34};
   double zone_align_tol_x{0.020};
-  double zone_align_tol_y{0.020};
+  double zone_align_tol_y{0.012};
   std::uint32_t zone_align_confirm_frames{2U};
   double zone_align_timeout_s{4.0};
   double blind_push_speed_mps{0.25};
-  double blind_push_duration_s{1.10};
+  double blind_push_duration_s{1.00};
   double retreat_speed_mps{0.25};
   double retreat_duration_s{1.15};
   bool realign_update_yaw{false};
@@ -192,6 +209,8 @@ struct MissionConfig
   double servo_kp_cargo_x{0.65};
   double servo_kp_cargo_y{0.60};
   double servo_max_cargo_mps{0.35};
+  double safe_search_half_angle_rad{45.0 * kPi / 180.0};
+  double safe_search_wz_rad_s{1.50};
   double scan_wz_rad_s{0.45};
   double scan_half_sector_rad{75.0 * kPi / 180.0};
 };
@@ -202,7 +221,7 @@ public:
   explicit OmniMissionStateMachine(MissionConfig cfg = {});
 
   MissionOutput step(const MissionInput & in);
-  bool handleControl(MissionControlCmd cmd);
+  bool handleControl(MissionControlCmd cmd, double now_s);
 
   MissionState state() const noexcept { return state_; }
   const char * stateName() const noexcept;
@@ -216,6 +235,7 @@ public:
   const Pose2D & arenaPose() const noexcept { return arena_pose_; }
   std::uint32_t leftHalfVisits() const noexcept { return left_half_visits_; }
   std::uint32_t rightHalfVisits() const noexcept { return right_half_visits_; }
+  void clampArenaGoal(double & x, double & y) const;
 
 private:
   enum class GraspStep : std::uint8_t
@@ -252,12 +272,13 @@ private:
   Pose2D resolvedRaw(const MissionInput & in) const;
   Twist2D holonomic(double dx, double dy, double yaw, double dyaw) const;
   bool driveTo(MissionOutput & out, const Pose2D & pose, double x, double y, double yaw, bool require_yaw) const;
-  void beginGripper(bool open);
+  void beginGripper(bool open, double now_s);
   void publishGripper(MissionOutput & out) const;
   void clearGripper(MissionOutput & out) const;
   GripperWait runGripper(MissionOutput & out, const MissionInput & in, bool open);
   void latchFault(MissionOutput & out, const char * why);
   void enterState(MissionState next, double now_s);
+  void shiftActiveTimers(double paused_s);
   void acceptCargo(DropSide side, std::uint32_t supply_delta, double now_s);
   void finishRecoveryToSearch(double now_s);
   double arenaFacingYaw() const;
@@ -267,6 +288,7 @@ private:
   double holdYaw(const Pose2D & pose) const;
   void halfGoal(double & x, double & y, double & yaw) const;
   void centerGoal(double & x, double & y, double & yaw) const;
+  bool confirmAlignment(std::uint64_t seq, std::uint32_t required);
   bool alignedNorm(double ex, double ey) const;
 
   MissionConfig cfg_;
@@ -282,28 +304,35 @@ private:
   std::uint32_t right_half_visits_{0U};
   bool holding_cargo_{false};
   bool gripper_is_closed_{false};
+  // 启动夹爪失败降级后，夹爪状态未知；第一次抓取前必须再确认张开。
+  bool gripper_requires_open_{false};
 
   Pose2D anchored_pose_{};
   Pose2D arena_pose_{};
-  Pose2D last_raw_{};
-  bool pending_anchor_{false};
-  bool start_at_pile_{false};
-  double pile_yaw_rad_{0.0};
+  // 启动段只累计实际发出直行指令的时间，暂停和故障恢复不重走整段。
+  double initial_elapsed_s_{0.0};
+  double last_transit_s_{-1.0};
+  bool reached_pile_{false};
+  double departure_raw_yaw_{0.0};
+  int safe_scan_dir_{0};
 
   std::uint32_t gripper_seq_{0U};
   std::uint32_t gripper_attempts_{0U};
   bool gripper_waiting_{false};
   bool gripper_wants_open_{false};
+  double gripper_cmd_start_s_{-1.0};
+  double match_start_s_{-1.0};
+  MissionState resume_state_{MissionState::Idle};
+  bool paused_{false};
+  double paused_at_s_{-1.0};
 
   GraspStep grasp_step_{GraspStep::OpenBeforeGrasp};
   RecoverStep recover_step_{RecoverStep::OpenJaws};
   ReleaseStep release_step_{ReleaseStep::BlindPush};
-  std::size_t transit_index_{0U};
   std::uint32_t align_streak_{0U};
+  std::uint64_t last_align_seq_{0U};
 
   bool scatter_inited_{false};
-  double accum_scatter_rad_{0.0};
-  double last_scatter_yaw_{0.0};
   bool turn_inited_{false};
   double accum_turn_rad_{0.0};
   double last_turn_yaw_{0.0};
@@ -311,7 +340,7 @@ private:
   std::uint32_t roi_entry_det_seq_{0U};
   std::uint32_t roi_counted_seq_{0U};
   std::uint32_t roi_sampled_{0U};
-  std::uint32_t roi_pass_votes_{0U};
+  std::map<std::pair<DropSide, std::uint32_t>, std::uint32_t> roi_pass_votes_;
   bool return_close_finished_{false};
 
   double fault_healthy_since_s_{-1.0};

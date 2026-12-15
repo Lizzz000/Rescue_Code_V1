@@ -12,6 +12,14 @@ except ImportError:
     yaml = None
 
 
+ZONE_ALIASES = {
+    'left_red': 'zone_1',
+    'right_red': 'zone_2',
+    'right_blue': 'zone_3',
+    'left_blue': 'zone_4',
+}
+
+
 class ConfigError(ValueError):
     """Raised when robot configuration is invalid."""
 
@@ -91,6 +99,15 @@ def load_and_validate(config_path: Path, schema_path: Path | None = None) -> dic
         if not adv_path.is_absolute():
             adv_path = config_path.parent / adv_path
         merged = _deep_merge(load_yaml(adv_path), base)
+
+    # 旧版用颜色作键，起点还带手填航向。优先读取抽签编号，兼容旧坐标。
+    zones = merged.get('arena', {}).get('departure_zones', {})
+    for alias, number in ZONE_ALIASES.items():
+        if number not in zones and alias in zones:
+            zones[number] = zones[alias]
+        zone = zones.get(number, {})
+        if 'start_xy_m' not in zone and 'start_xy_yaw_deg' in zone:
+            zone['start_xy_m'] = _vec(zone['start_xy_yaw_deg'], 3, f'{number}.start_xy_yaw_deg')[:2]
 
     if schema_path is None:
         schema_path = config_path.parent / 'schema.json'
@@ -283,10 +300,11 @@ def _selected_zone(cfg: dict[str, Any], departure_zone_override: str | None) -> 
     match = cfg.get('match', {})
     override = (departure_zone_override or '').strip()
     zone_name = override or str(match.get('active_departure_zone', '')).strip()
-    if zone_name not in zones or not isinstance(zones[zone_name], dict):
+    number = ZONE_ALIASES.get(zone_name, zone_name)
+    if number not in zones or not isinstance(zones[number], dict):
         available = ', '.join(sorted(str(key) for key in zones))
         raise ConfigError(f"Unknown departure_zone {zone_name!r}, available: {available}")
-    return zone_name, zones[zone_name]
+    return zone_name, zones[number]
 
 
 def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -> dict[str, Any]:
@@ -305,19 +323,29 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
     tracking = cfg.get('tracking', {})
     trk = tracking.get('track', {})
 
-    start = _vec(zone.get('start_xy_yaw_deg'), 3, f'{zone_name}.start_xy_yaw_deg')
+    start = _vec(zone.get('start_xy_m'), 2, f'{zone_name}.start_xy_m')
     safe = _vec(zone.get('safe_zone_standoff_xy_yaw_deg'), 3, f'{zone_name}.safe_zone_standoff_xy_yaw_deg')
     pile = _vec(arena.get('pile_scatter_xy_m', [0.0, 0.0]), 2, 'arena.pile_scatter_xy_m')
+    dx = pile[0] - start[0]
+    dy = pile[1] - start[1]
+    speed = _as_number(zone.get('initial_speed_mps', control.get('initial_speed_mps', 0.50)),
+                       f'{zone_name}.initial_speed_mps')
+    if speed <= 0:
+        raise ConfigError(f'{zone_name}.initial_speed_mps must be > 0')
+    duration = _nonneg(zone.get('initial_duration_s', control.get('initial_duration_s', 0.0)),
+                       f'{zone_name}.initial_duration_s')
+    if duration == 0:
+        duration = math.hypot(dx, dy) / speed
+
     roi_xywh = _vec(roi.get('xywh_norm', [0.35, 0.66, 0.30, 0.32]), 4, 'gripper.roi.xywh_norm')
     whole = _vec(drop.get('whole_target_xy', [0.5077, 0.3250]), 2, 'drop.whole_target_xy')
     left_half = _vec(drop.get('left_half_target_xy', [0.50, 0.34]), 2, 'drop.left_half_target_xy')
     right_half = _vec(drop.get('right_half_target_xy', [0.50, 0.34]), 2, 'drop.right_half_target_xy')
-    zone_tol = _vec(drop.get('zone_align_tol_xy', [0.020, 0.020]), 2, 'drop.zone_align_tol_xy')
+    zone_tol = _vec(drop.get('zone_align_tol_xy', [0.020, 0.012]), 2, 'drop.zone_align_tol_xy')
     cargo_xy = _vec(control.get('cargo_target_xy', [0.50, 0.80]), 2, 'control.cargo_target_xy')
     cargo_tol = _vec(control.get('cargo_align_tol_xy', [0.025, 0.025]), 2, 'control.cargo_align_tol_xy')
-    waypoints = zone.get('transit_waypoints', '')
-    if not isinstance(waypoints, str):
-        raise ConfigError(f'{zone_name}.transit_waypoints must be a string')
+    if zone.get('transit_waypoints'):
+        raise ConfigError('定时直行不使用 transit_waypoints，请改用 control.initial_speed_mps 和 initial_duration_s')
 
     def deg(name: str, value: Any) -> float:
         return _as_number(value, name) * math.pi / 180.0
@@ -326,7 +354,10 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'auto_start': bool(match.get('auto_start', mission.get('auto_start', True))),
         'max_supply_count': int(match.get('max_supply_count', mission.get('max_supply_count', 2))),
         'max_total_deliveries': int(match.get('max_total_deliveries', mission.get('max_total_deliveries', 4))),
+        'max_targets_per_trip': int(match.get('max_targets_per_trip', mission.get('max_targets_per_trip', 3))),
         'first_trip_single_green': bool(match.get('first_trip_single_green', True)),
+        'operator_clear_required': bool(match.get('operator_clear_required', mission.get('operator_clear_required', True))),
+        'match_duration_s': _nonneg(match.get('match_duration_s', mission.get('match_duration_s', 0.0)), 'match.match_duration_s'),
         'active_departure_zone': zone_name,
         'green_class_id': int(classes.get('green', 0)),
         'blue_class_id': int(classes.get('blue', 1)),
@@ -334,11 +365,18 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'orange_class_id': int(classes.get('orange', 3)),
         'start_x_m': start[0],
         'start_y_m': start[1],
-        'start_yaw_rad': deg(f'{zone_name}.start_yaw_deg', start[2]),
-        'transit_waypoints': waypoints,
+        'start_yaw_rad': math.atan2(dy, dx),
+        'initial_speed_mps': speed,
+        'initial_duration_s': duration,
+        'safe_search_half_angle_rad': deg('control.safe_search_half_angle_deg',
+                                          control.get('safe_search_half_angle_deg', 45.0)),
+        'safe_search_wz_rad_s': _nonneg(control.get('safe_search_wz_rad_s', 1.50),
+                                        'control.safe_search_wz_rad_s'),
         'pile_x_m': pile[0],
         'pile_y_m': pile[1],
         'center_search_standoff_m': _nonneg(arena.get('center_search_standoff_m', 0.20), 'arena.center_search_standoff_m'),
+        'arena_half_extent_m': _nonneg(arena.get('arena_half_extent_m', 1.35), 'arena.arena_half_extent_m'),
+        'avoid_opponent_safe_zone': bool(arena.get('avoid_opponent_safe_zone', True)),
         'safe_zone_x_m': safe[0],
         'safe_zone_y_m': safe[1],
         'safe_zone_yaw_rad': deg(f'{zone_name}.safe_yaw_deg', safe[2]),
@@ -352,6 +390,7 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'gripper_open_deg': _as_number(gripper.get('open_deg', 0.0), 'gripper.open_deg'),
         'gripper_close_deg': _as_number(gripper.get('close_deg', -50.0), 'gripper.close_deg'),
         'gripper_cmd_timeout_ms': int(_nonneg(gripper.get('cmd_timeout_ms', 1500), 'gripper.cmd_timeout_ms')),
+        'gripper_wait_timeout_s': _nonneg(gripper.get('wait_timeout_s', 0.0), 'gripper.wait_timeout_s'),
         'keep_closed_while_moving': bool(gripper.get('keep_closed_while_moving', True)),
         'grasp_advance_speed_mps': _nonneg(gripper.get('grasp_advance_speed_mps', 0.18), 'gripper.grasp_advance_speed_mps'),
         'grasp_advance_duration_s': _nonneg(gripper.get('grasp_advance_duration_s', 0.12), 'gripper.grasp_advance_duration_s'),
@@ -366,7 +405,7 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'roi_timeout_s': _nonneg(roi.get('timeout_s', 0.65), 'gripper.roi.timeout_s'),
         'roi_fail_retreat_speed_mps': _nonneg(recover.get('retreat_speed_mps', 0.22), 'gripper.roi_fail_recovery.retreat_speed_mps'),
         'roi_fail_retreat_duration_s': _nonneg(recover.get('retreat_duration_s', 0.70), 'gripper.roi_fail_recovery.retreat_duration_s'),
-        'roi_fail_turn_away_rad': deg('gripper.roi_fail_recovery.turn_away_deg', recover.get('turn_away_deg', 18.0)),
+        'roi_fail_turn_away_rad': deg('gripper.roi_fail_recovery.turn_away_deg', recover.get('turn_away_deg', 45.0)),
         'roi_fail_strafe_speed_mps': _nonneg(recover.get('strafe_speed_mps', 0.18), 'gripper.roi_fail_recovery.strafe_speed_mps'),
         'whole_target_x': whole[0],
         'whole_target_y': whole[1],
@@ -379,7 +418,7 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'zone_align_confirm_frames': int(_nonneg(drop.get('zone_align_confirm_frames', 2), 'drop.zone_align_confirm_frames')),
         'zone_align_timeout_s': _nonneg(drop.get('zone_align_timeout_s', 4.0), 'drop.zone_align_timeout_s'),
         'blind_push_speed_mps': _nonneg(drop.get('blind_push_speed_mps', 0.25), 'drop.blind_push_speed_mps'),
-        'blind_push_duration_s': _nonneg(drop.get('blind_push_duration_s', 1.10), 'drop.blind_push_duration_s'),
+        'blind_push_duration_s': _nonneg(drop.get('blind_push_duration_s', 1.00), 'drop.blind_push_duration_s'),
         'retreat_speed_mps': _nonneg(drop.get('retreat_speed_mps', 0.25), 'drop.retreat_speed_mps'),
         'retreat_duration_s': _nonneg(drop.get('retreat_duration_s', 1.15), 'drop.retreat_duration_s'),
         'realign_update_yaw': bool(drop.get('realign_update_yaw', False)),

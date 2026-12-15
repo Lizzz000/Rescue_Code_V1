@@ -44,7 +44,10 @@ struct RoiVerifier
     TripPhase trip_phase,
     bool first_trip_single_green,
     std::uint32_t delivered_supply_count,
-    std::uint32_t max_supply_count)
+    std::uint32_t max_supply_count,
+    std::uint32_t max_targets_per_trip,
+    std::uint32_t delivered_total_count,
+    std::uint32_t max_total_deliveries)
   {
     cargo::Counts counts;
     for (const auto & det : detections) {
@@ -93,15 +96,29 @@ struct RoiVerifier
       } else if (counts.green < 1U) {
         return {false, DropSide::None, 0U, "first trip requires green"};
       }
-      return {true, DropSide::Left, counts.green, nullptr};
+      // 首趟颜色合格后，仍需检查本趟数量和剩余配额。
     }
 
     if (counts.orange == 0U) {
+      // 单趟件数先于全场配额。橙色独占已在组合检查里拒绝，这里只限绿加黑。
+      if (!cargo::withinSupplyLimit(counts, max_targets_per_trip)) {
+        return {false, DropSide::None, 0U, "per-trip target limit exceeded"};
+      }
       if (delivered_supply_count > max_supply_count ||
         supply > max_supply_count - delivered_supply_count)
       {
         return {false, DropSide::None, 0U, "supply quota exceeded"};
       }
+    }
+    // 总投放额度按整爪件数把关：绿黑按件，橙色每爪算一件。
+    const std::uint64_t delivery_count = cargo::totalCount(counts);
+    if (delivered_total_count > max_total_deliveries ||
+      delivery_count > static_cast<std::uint64_t>(
+        max_total_deliveries - delivered_total_count))
+    {
+      return {false, DropSide::None, 0U, "total delivery quota exceeded"};
+    }
+    if (counts.orange == 0U) {
       return {true, DropSide::Left, supply, nullptr};
     }
     return {true, DropSide::Right, 0U, nullptr};

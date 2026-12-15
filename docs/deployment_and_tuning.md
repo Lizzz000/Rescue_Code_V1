@@ -20,10 +20,10 @@ colcon build --base-paths src --packages-skip omni_recorder --cmake-args -DBUILD
 source install/local_setup.bash
 
 # 推荐使用 use_composable:=true 启用 vision/track/select/mission 单进程零拷贝通信
-ros2 launch omni_bringup bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyUSB0 baudrate:=921600 departure_zone:=left_red
+ros2 launch omni_bringup bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyUSB0 baudrate:=921600 departure_zone:=zone_1
 ```
 
-`departure_zone` 可取 `left_red`、`right_red`、`left_blue`、`right_blue`。留空时使用 [robot.yaml](../Jetson/src/omni_bringup/config/robot.yaml) 的 `match.active_departure_zone`。所选出发区的 `use_blue_interior` 会覆盖 `detect_node` 的场地内部颜色。
+`profile` 只接受 `observe`、`teleop`、`autonomy`。`use_composable:=true` 时 vision/track/select/mission 进入 `omni_pipeline_container`；`bringup.launch.py` 总会包含 `omni_description` 的 `description.launch.py`（`robot_state_publisher`）。`departure_zone` 可取颜色别名 `left_red`、`right_red`、`left_blue`、`right_blue`，或官方抽签名 `zone_1`、`zone_2`、`zone_3`、`zone_4`。留空时使用 [robot.yaml](../Jetson/src/omni_bringup/config/robot.yaml) 的 `match.active_departure_zone`。所选出发区的 `use_blue_interior` 会覆盖 `detect_node` 的场地内部颜色。只有启动参数给出非空值时，`serial_device` 与 `baudrate` 才覆盖 yaml。
 
 没有下位机时，可以在 Jetson 上用虚拟串口把 15 个任务状态跑通：
 
@@ -38,10 +38,76 @@ ros2 launch omni_bringup bringup.launch.py profile:=autonomy serial_device:=/dev
 
 ## 4. 关键校准项
 
-现场调参都在 `robot.yaml`。坐标以场地中心物块堆为原点，`+X` 向前、`+Y` 向左，`yaw_deg` 逆时针为正。可选途经点写成 `"x1,y1,yaw_deg1;x2,y2,yaw_deg2"`，直达时留空字符串，不要写空列表。
+现场调参都在 `robot.yaml`。坐标以场地中心物块堆为原点，`+X` 向前、`+Y` 向左，`yaw_deg` 逆时针为正。四个出发区都要把车头朝向物块堆。
 
+- **开局直行**用 `control.initial_speed_mps` 和 `control.initial_duration_s`。默认速度为 0.50 m/s，时长填 0 表示启动时用起点到物块堆的距离除以速度。四个区默认都是 1.909 m，约 3.82 s。从发出第一条直行速度开始计时，暂停后继续剩余时间。需要独立标定某一区时，在 `arena.departure_zones.zone_2` 等对应条目下写入同名的速度或时长。正时长直接生效。旧配置中非空的 `transit_waypoints` 需要移除。
+- **陀螺仪**只提供相对转角。把车头朝向中心后再启动，核对 `/chassis/telemetry` 的 `imu_ready`，左转时 `yaw_rad` 应增大（跨 ±π 时回绕）。直行时保持出发航向，撞散时累计实测转角，接近一圈时减速。IMU 未就绪时直行和撞散按时间执行，搜区按出发方向选择连续慢转的方向。
+- **首次搜区**用初始朝向加上实测转角，沿最短方向转到己方朝向，上限为 `control.safe_search_wz_rad_s`（1.50 rad/s）。若没看到目标，用 `control.scan_wz_rad_s`（0.45 rad/s）在己方朝向两侧各 `control.safe_search_half_angle_deg`（45°）范围内往复扫描。首次定位前不使用里程计的 x、y。
+- **首次定位**只有整框时向它靠近，出现目标半区后对准半区中心。相机需要能看到远处的安全区，且车头正对时远边应在图像中水平。确认帧数由 `drop.zone_align_confirm_frames` 控制。首次对准前不会因超时盲推，丢失半区会重新寻找。确认后用半区停靠点建立场地坐标，后续返程和运送使用里程计。
 - **相机与场地 Lab 阈值**：在 [robot_advanced.yaml](../Jetson/src/omni_bringup/config/robot_advanced.yaml) 调整 `vision.field` 中的 `purple_hue_range_deg` 与 `red_hue_range_deg`。
 - **物块对位**：调整 `control.cargo_target_xy` 与 `control.cargo_align_tol_xy`。
-- **安全区视觉目标**：`drop.whole_target_xy` 对准整框 `whole_center`；`drop.left_half_target_xy` / `drop.right_half_target_xy` 只在该半区第一次投放前使用。
-- **盲推与后退**：`drop.blind_push_speed_mps` 配 `drop.blind_push_duration_s`，放货后用 `drop.retreat_speed_mps` 与 `drop.retreat_duration_s`。这两段按时间走，不依赖里程计走满距离。后退后对准 `whole_center`，再用 `OdometryCalibrator` 清掉撞散和盲推积累的平移误差。`drop.realign_update_yaw` 为 false 时保留 IMU 航向。
-- **夹爪 ROI**：把一块已知物块放进闭合的夹爪，看 `/detect_node/seg/detections` 的归一化框，把 `gripper.roi.xywh_norm` 收成爪膛窗口。`confirm_frames` 是闭爪后采样的新帧数，`min_pass_frames` 达到即可提前通过。蓝块只要碰到窗口边缘（交集占检测框 25% 以上）也会判失败。失败后的张开、后退和偏转在 `gripper.roi_fail_recovery`。
+- **安全区视觉目标**：`drop.whole_target_xy` 对准整框 `whole_center`；`drop.left_half_target_xy` / `drop.right_half_target_xy` 用于首次停靠和复访时的偏差修正。对准容差 `drop.zone_align_tol_xy` 按画幅归一化，横向 0.020，纵向 0.012。远处或斜视时可能只看到整框。先核对红蓝内场、黑带和远边，再在实测停靠点标定半区目标。场地平移增益 `control.servo_kp_zone` 设为 1.20，速度上限仍为 0.30 m/s。若实车在目标点附近来回摆动，降低增益。
+- **盲推与后退**：`drop.blind_push_speed_mps` 0.25 配 `drop.blind_push_duration_s` 1.00 s，名义行程 0.25 m。从停靠 `|x|=0.80` 起，车体中心预计停在 `|x|=1.05`，距坡道唇 `|x|=1.14` 约 0.09 m。现场要同时核对刹停位置和物块落点。后退用 `drop.retreat_speed_mps` 0.25 与 `drop.retreat_duration_s` 1.10，退 0.275 m，会退过停靠点。这两段按时间走，不依赖里程计走满距离。后退后对准 `whole_center`，再用 `OdometryCalibrator` 校正盲推和后退积累的平移误差。`drop.realign_update_yaw` 为 false 时保留 IMU 航向。
+- **夹爪 ROI**：把一块已知物块放进闭合的夹爪，看 `/detect_node/seg/detections` 的归一化框，把 `gripper.roi.xywh_norm` 收成爪膛窗口。`confirm_frames` 是闭爪后采样的新帧数，同一投放侧和补给件数的票数达到 `min_pass_frames` 即可提前通过。蓝块只要碰到窗口边缘（交集占检测框 25% 以上）也会判失败。误夹后先张开、后退并横移，再按 `gripper.roi_fail_recovery.turn_away_deg` 转开 45°，减少重复夹回同一组物块。`gripper.wait_timeout_s` 为 2.5，每次尝试最多等 2.5 s，失败后补发一次；编译到 `mission_node` 的参数名是 `gripper_wait_timeout_s`。
+- **暂停与继续**：暂停时只显示 `IDLE`，保留原状态、子步骤、ROI 票数和在途夹爪回执，阶段计时冻结，比赛总时钟继续走。继续时恢复原状态和子步骤，不会重走开局、重发已分发的夹爪命令或重复投放。空闲时暂停会取消本次自动启动；再次暂停不覆盖已保存的恢复状态。`FaultRecovery` 中不接受暂停，软件故障必须先清除锁存；遥控通道不受暂停影响。
+
+## 5. 2027 场地、出发区与地理围栏
+
+赛场 3000×3000 mm，原点在场地中心，墙在 ±1.50 m。官方抽签区 `zone_1` 到 `zone_4` 是四角 300×300 mm 方格，区心相对每面墙内收 150 mm，出发位因此在 ±1.35 m。在 `arena.departure_zones` 中只维护抽签编号，颜色别名与编号共用同一份配置。航向由 `start_xy_m` 指向 `pile_scatter_xy_m` 自动计算，旧版 `start_xy_yaw_deg` 只取前两项。
+
+| 出发区 | 别名 | 起点 (m) | 摆车航向 | 己方停靠点 (m) | 己方朝向 | 回到出发航向后搜区 |
+| --- | --- | --- | ---: | --- | ---: | --- |
+| `zone_1` | `left_red` | (−1.35, +1.35) | −45° | (−0.80, 0) | 180° | 右转 135° |
+| `zone_2` | `right_red` | (−1.35, −1.35) | +45° | (−0.80, 0) | 180° | 左转 135° |
+| `zone_3` | `right_blue` | (+1.35, +1.35) | −135° | (+0.80, 0) | 0° | 左转 135° |
+| `zone_4` | `left_blue` | (+1.35, −1.35) | +135° | (+0.80, 0) | 0° | 右转 135° |
+
+`match.active_departure_zone` 默认 `left_red`，`match.auto_start` 为 true。抓取前若已转动，实际搜区方向和角度会随当前航向变化。面对己方安全区时，绿、黑投左半区，橙投右半区。
+
+紫色安全区是 660×360 mm 的框（`vision.field_w_m` 0.66、`vision.field_h_m` 0.36）。沿纵轴，坡道唇在 ±1.14 m，内侧地面从 ±1.17 m 到 ±1.47 m，唇到墙 ±1.50 m 的深度是 360 mm。接近停靠在 ±0.80 m，位于开阔地面、坡道外侧。己方投放仍走这条停靠，再按第 4 节盲推；不要把停靠点设到坡道上。
+
+对方安全区地理围栏由 `clampArenaGoal` 加在导航目标上。目标先被夹进 `arena.arena_half_extent_m`（1.35 m）的正方形。`arena.avoid_opponent_safe_zone` 为 true 时再挡对方安全区：己方停靠 x 为负（红）时，不把目标放进 `x>0.85` 且 `|y|<0.50`；己方停靠 x 为正（蓝）时，不把目标放进 `x<-0.85` 且 `|y|<0.50`。0.85 与 0.50 是状态机常数，不是 yaml 键。己方仍停在 ±0.80 m，盲推向己方坡道。
+
+物块堆在 `arena.pile_scatter_xy_m` `[0.00, 0.00]`，`arena.center_search_standoff_m` 为 0.28。撞散默认开启：`scatter.enabled` true，`scatter.spin_angle_deg` 360，`scatter.spin_wz_rad_s` 2.00，`scatter.spin_vx_mps` 0，`scatter.timeout_s` 5。
+
+## 6. 比赛限额
+
+三个上限各计各的，不能互相代替：
+
+- `match.max_targets_per_trip` = 3：单趟最多携带的物块数。
+- `match.max_supply_count` = 12：本赛季补给 / 拾取预算。
+- `match.max_total_deliveries` = 16：整场成功投放件数上限。ROI 验收时按剩余总额判断，绿、黑按件，橙色按一件；绿、黑按确认数量累计，橙色每趟一件。
+
+`match.first_trip_single_green` 为 true 时，首趟必须恰好一块绿；为 false 时首趟只要求至少一块绿且不能夹黑/橙，仍受单趟和总件数配额约束。`match.operator_clear_required` 为 false 时，启动夹爪连续失败两次会降级出发，软件锁存故障在健康保持 0.5 s 后自动恢复，不等操作员发 `ClearFault`；为 true 时必须先清除锁存。`ClearFault` 只在 `FAULT_RECOVERY` 中接受，空闲时发送不会预存。`match.match_duration_s` 为 180.0，是 180 s 比赛时钟，到时收束；它不是投放次数，也不是单趟件数。
+
+## 7. 配置加载与 mission_node 参数
+
+配置路径是 `Jetson/src/omni_bringup/config/robot.yaml`。`omni_bringup.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量, ...]` 列表。仓库配置约定不写空列表，编译阶段也会拒绝展开后的空列表。
+
+编译进 `mission_node` 的 ROS 参数名（不是 yaml 里的点分路径）包括：`max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`。对应的 yaml 键是 `match.max_targets_per_trip`、`match.operator_clear_required`、`match.match_duration_s`、`arena.arena_half_extent_m`、`arena.avoid_opponent_safe_zone`、`gripper.wait_timeout_s`。
+
+## 8. WSL2 与 Jetson 闭环
+
+Jetson 实车按第 3 节启动。WSL2 Ubuntu 24.04 或 Linux 上可在 `Jetson/` 下使用 ROS 2 Jazzy 单独验证闭环，无需相机、TensorRT 和实体底盘。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --base-paths src --packages-up-to omni_mission omni_driver omni_tracking
+source install/setup.bash
+python3 tools/ros2_sim_harness.py --ros2-closed-loop --zone zone_2 \
+  --install-prefix "$PWD/install" --log-dir /tmp/omni-zone2 --timeout-s 115
+```
+
+脚本启动伪串口和四个节点。将 `--zone` 换为选定编号，每个区使用独立的日志目录；相对 `--log-dir` 和 `--install-prefix` 按运行命令时的当前目录解析。`trajectory.csv` 记录仿真真值、航向和速度，首次定位前场地里程计列留空。`events.jsonl` 记录状态转换和投放坐标。`summary.json` 可对照首次搜区用时、首次定位误差、总路程、裁判记录的 `deliveries` 与任务报告的 `mission_deliveries`；第一条违规记录附带 `elapsed_s`、`state`、`detail` 和 `robot_pose`，便于按轨迹回放定位。默认要求正确落点的入区件数至少 3 且双方计数一致，完成过整框校准（只有成功复位计入，超时不算）和同侧复访（由半区访问次数确认），并且没有违规；投放组合按整爪判罚，误夹开爪释放不计投放。模拟相机使用理想投影和识别结果，现场仍需标定实际相机。
+
+`Jetson/src/` 里的包是 `omni_interfaces`、`omni_description`、`omni_driver`、`omni_vision`、`omni_tracking`、`omni_mission`、`omni_console`、`omni_recorder`、`omni_bringup`。Launch 文件只有 `Jetson/src/omni_bringup/launch/bringup.launch.py`，以及它包含的 `Jetson/src/omni_description/launch/description.launch.py`。
+
+无下位机时的闭环只在 Linux 上成立（WSL2 或 Jetson）：先跑 `Jetson/tools/mock_stm32_chassis.py`，把它打印的 pty 从设备填进 `serial_device`。这个脚本只模拟底盘，验证视觉闭环需要真实视觉输入或上面的场地仿真。Windows 没有 pty，不能做这套串口闭环。
+
+主机配置测试在仓库根目录执行：
+
+```bash
+python Jetson/src/omni_bringup/test/test_bringup_config.py
+```
+
+期望最后一行是 `test_bringup_config PASSED`。

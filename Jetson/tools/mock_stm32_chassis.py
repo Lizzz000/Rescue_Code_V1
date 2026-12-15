@@ -71,10 +71,12 @@ class MockChassis:
         self.gripper_req_id = 0
         self.gripper_action = 0
         self.gripper_done_s: float | None = None
+        self.last_gripper_command = None
+        self.gripper_start_s = 0.0
         self.now_s = 0.0
 
     def telemetry(self, now_ms: int) -> bytes:
-        flags = 0
+        flags = 0x04  # 模拟陀螺仪已就绪，yaw 由下方积分得到。
         if self.enabled and not self.latched:
             flags |= 0x01
         if self.latched:
@@ -128,6 +130,12 @@ class MockChassis:
             self.wz = 0.0
 
     def _apply_gripper(self, frame: dict) -> bytes:
+        # 与 C99 核心一致，200 ms 内相同的重传只补回执。
+        command = (frame['req_id'], frame['action'], frame['target_deg'], frame['timeout_ms'] or 1500)
+        if command == self.last_gripper_command and self.now_s - self.gripper_start_s <= 0.20:
+            return self._ack(self.gripper_state)
+        self.last_gripper_command = command
+        self.gripper_start_s = self.now_s
         self.gripper_req_id = int(frame['req_id'])
         self.gripper_action = int(frame['action'])
         if self.gripper_action > 3:
@@ -209,6 +217,11 @@ def self_test() -> None:
     parsed = unpack_frame(immediate.hex())
     assert parsed['type'] == 'gripper_ack'
     assert parsed['status'] == 1
+    first_deadline = chassis.gripper_done_s
+    chassis.advance(0.05)
+    retry = chassis.feed(close, chassis.now_s)
+    assert unpack_frame(retry.hex())['status'] == 1
+    assert chassis.gripper_done_s == first_deadline
     terminal = b''
     for _ in range(30):
         terminal += chassis.advance(0.01)
@@ -229,6 +242,7 @@ def self_test() -> None:
         chassis.advance(0.01)
     assert abs(chassis.yaw) <= math.pi + 1e-6, chassis.yaw
     tlm = chassis.telemetry(int(chassis.now_s * 1000.0))
+    assert unpack_frame(tlm.hex())['flags'] & 0x04
     assert abs(unpack_frame(tlm.hex())['yaw_rad']) <= math.pi + 1e-3
 
     print('mock_stm32_chassis self-test PASSED')

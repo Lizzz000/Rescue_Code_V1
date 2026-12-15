@@ -1,5 +1,5 @@
 #pragma once
-// 与 rescue_advanced.yaml 的 vision.field 一致：run.sh 先用 field_config.py 展开生产参数。
+// 与 robot.yaml / robot_advanced.yaml 的 vision.field 一致：run.sh 先用 field_config.py 展开生产参数。
 #include "field/field.hpp"
 
 inline FieldConfig productionConfig()

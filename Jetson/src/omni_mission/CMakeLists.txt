@@ -20,6 +20,7 @@ add_library(omni_mission_core
   src/fsm/omni_mission_fsm.cpp
 )
 target_include_directories(omni_mission_core PUBLIC include)
+ament_target_dependencies(omni_mission_core omni_interfaces)
 set_property(TARGET omni_mission_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 add_library(omni_mission_component SHARED src/node/mission_node.cpp)

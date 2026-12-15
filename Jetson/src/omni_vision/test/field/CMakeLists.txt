@@ -47,7 +47,8 @@ add_custom_command(
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/field_config.py
     ${FIELD_REPO_SRC}/omni_bringup/config/robot.yaml
     ${FIELD_REPO_SRC}/omni_bringup/config/robot_advanced.yaml
-    ${FIELD_REPO_SRC}/omni_bringup/runtime/schema.json
+    ${FIELD_REPO_SRC}/omni_bringup/config/schema.json
+    ${FIELD_REPO_SRC}/omni_bringup/omni_bringup/config_loader.py
   COMMENT "生成安全区测试参数头")
 add_custom_target(field_test_config DEPENDS ${FIELD_GEN_DIR}/field_config_values.inc)
 

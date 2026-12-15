@@ -1,3 +1,4 @@
+import math
 import re
 import sys
 import tempfile
@@ -26,6 +27,11 @@ def _extract_field_keys(field_hpp: Path) -> set[str]:
     return {f'field.{m}' for m in re.findall(r'^\s*X\([^,]+,\s*([a-zA-Z0-9_]+)\)', text, re.M)}
 
 
+def _extract_declared_parameter_keys(cpp_path: Path) -> set[str]:
+    text = cpp_path.read_text(encoding='utf-8')
+    return set(re.findall(r'declare_parameter<[^>]+>\(\s*"([^"]+)"', text))
+
+
 def test_bringup_config() -> None:
     assert set(PROFILES) == {'observe', 'teleop', 'autonomy'}
     assert set(COMPOSABLE_PLUGINS) == {'vision', 'track', 'select', 'mission'}
@@ -48,6 +54,14 @@ def test_bringup_config() -> None:
     expected_select = _extract_required_keys(SRC / 'omni_tracking' / 'node' / 'select_node.cpp')
     missing_select = expected_select - set(params['select_node'])
     assert not missing_select, f'Missing select_node params: {sorted(missing_select)}'
+
+    expected_mission = _extract_declared_parameter_keys(
+        SRC / 'omni_mission' / 'src' / 'node' / 'mission_node.cpp')
+    mission_keys = set(params['mission_node'])
+    missing_mission = expected_mission - mission_keys
+    extra_mission = mission_keys - expected_mission
+    assert not missing_mission, f'Missing mission_node params: {sorted(missing_mission)}'
+    assert not extra_mission, f'Unused compiled mission_node params: {sorted(extra_mission)}'
     _test_model_path_from_install_prefix(cfg)
 
 
@@ -89,17 +103,32 @@ def test_departure_zones_without_pyyaml() -> None:
     yaml_path = ROOT / 'config' / 'robot.yaml'
     minimal = _minimal_yaml_load(yaml_path)
     assert minimal['match']['active_departure_zone'] == 'left_red'
-    assert minimal['arena']['departure_zones']['left_blue']['use_blue_interior'] is True
-    assert minimal['arena']['departure_zones']['right_red']['transit_waypoints'] == ''
     assert len(minimal['gripper']['roi']['xywh_norm']) == 4
-    assert len(minimal['arena']['departure_zones']['right_blue']['start_xy_yaw_deg']) == 3
-
     cfg = load_and_validate(yaml_path, ROOT / 'config' / 'schema.json')
-    blue = compile_node_params(cfg, departure_zone_override='left_blue')
-    assert blue['detect_node']['field.use_blue_interior'] is True
-    assert blue['mission_node']['active_departure_zone'] == 'left_blue'
-    red = compile_node_params(cfg, departure_zone_override='right_red')
-    assert red['detect_node']['field.use_blue_interior'] is False
+    expected = {
+        'zone_1': ('left_red', -1.35, 1.35, -45, False),
+        'zone_2': ('right_red', -1.35, -1.35, 45, False),
+        'zone_3': ('right_blue', 1.35, 1.35, -135, True),
+        'zone_4': ('left_blue', 1.35, -1.35, 135, True),
+    }
+    assert set(minimal['arena']['departure_zones']) == set(expected)
+    for name, (alias, x, y, yaw, blue) in expected.items():
+        zone = compile_node_params(cfg, departure_zone_override=name)
+        named = compile_node_params(cfg, departure_zone_override=alias)
+        params = zone['mission_node']
+        assert named['mission_node'] == dict(params, active_departure_zone=alias)
+        assert params['active_departure_zone'] == name
+        assert zone['detect_node']['field.use_blue_interior'] is blue
+        assert named['detect_node']['field.use_blue_interior'] is blue
+        assert (params['start_x_m'], params['start_y_m']) == (x, y)
+        assert math.isclose(params['start_yaw_rad'], math.radians(yaw))
+        assert math.isclose(params['initial_duration_s'], math.hypot(x, y) / 0.50)
+        assert params['safe_zone_x_m'] == (0.80 if blue else -0.80)
+        assert params['safe_zone_y_m'] == 0.0
+        assert params['safe_zone_yaw_rad'] == (0.0 if blue else math.pi)
+        assert params['left_half_lateral_offset_m'] == 0.155
+        assert params['right_half_lateral_offset_m'] == -0.155
+
     try:
         compile_node_params(cfg, departure_zone_override='middle')
         raise AssertionError('unknown departure zone must fail')
@@ -111,10 +140,77 @@ def test_departure_zones_without_pyyaml() -> None:
     _empty_lists(compiled, empty)
     assert not empty
     assert compiled['mission_node']['detections_topic'] == '/detect_node/seg/detections'
-    assert abs(compiled['mission_node']['start_x_m'] + 1.20) < 1e-9
+    mission = compiled['mission_node']
+    assert abs(mission['start_x_m'] + 1.35) < 1e-9
+    assert abs(mission['start_y_m'] - 1.35) < 1e-9
+    assert mission['max_supply_count'] == 12
+    assert mission['max_total_deliveries'] == 16
+    assert mission['max_targets_per_trip'] == 3
+    assert mission['first_trip_single_green'] is True
+    assert mission['operator_clear_required'] is False
+    assert mission['match_duration_s'] == 180.0
+    assert mission['initial_speed_mps'] == 0.50
+    assert math.isclose(mission['safe_search_half_angle_rad'], math.pi / 4)
+    assert mission['safe_search_wz_rad_s'] == 1.50
+    assert mission['arena_half_extent_m'] == 1.35
+    assert mission['avoid_opponent_safe_zone'] is True
+    assert mission['gripper_wait_timeout_s'] == 2.5
+    assert abs(mission['center_search_standoff_m'] - 0.28) < 1e-12
+    assert abs(mission['blind_push_duration_s'] - 1.00) < 1e-12
+    assert abs(mission['zone_align_tol_y'] - 0.012) < 1e-12
+    assert math.isclose(mission['roi_fail_turn_away_rad'], math.radians(45))
+    assert abs(mission['retreat_duration_s'] - 1.10) < 1e-12
+
+
+def test_departure_calibration() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    zone = cfg['arena']['departure_zones']['zone_2']
+    zone['start_xy_m'] = [-1.1, -0.9]
+    cfg['arena']['pile_scatter_xy_m'] = [0.1, 0.0]
+    cfg['control']['initial_duration_s'] = 3.8
+    assert compile_node_params(cfg)['mission_node']['initial_duration_s'] == 3.8
+
+    # 分区速度与时长独立覆盖全局。显式 0 恢复自动计算。
+    zone['initial_speed_mps'] = 0.4
+    zone['initial_duration_s'] = 0.0
+    params = compile_node_params(cfg, departure_zone_override='right_red')['mission_node']
+    assert params['initial_speed_mps'] == 0.4
+    assert math.isclose(params['start_yaw_rad'], math.atan2(0.9, 1.2))
+    assert math.isclose(params['initial_duration_s'], 1.5 / 0.4)
+    zone['initial_duration_s'] = 2.7
+    assert compile_node_params(cfg, departure_zone_override='zone_2')['mission_node']['initial_duration_s'] == 2.7
+    del cfg['control']['initial_duration_s']
+    del zone['initial_duration_s']
+    params = compile_node_params(cfg, departure_zone_override='zone_2')['mission_node']
+    assert math.isclose(params['initial_duration_s'], 1.5 / 0.4)
+    zone['initial_speed_mps'] = 0.0
+    try:
+        compile_node_params(cfg, departure_zone_override='zone_2')
+        raise AssertionError('zero speed must fail')
+    except ConfigError as exc:
+        assert 'initial_speed_mps' in str(exc)
+
+
+def test_legacy_departure_config() -> None:
+    # 旧档案只有颜色名，并把朝向写在三元组内。车头始终朝中心。
+    source = (ROOT / 'config' / 'robot.yaml').read_text(encoding='utf-8')
+    aliases = ('left_red', 'right_red', 'right_blue', 'left_blue')
+    for index, alias in enumerate(aliases, 1):
+        source = source.replace(f'    zone_{index}:', f'    {alias}:')
+    source = re.sub(r'start_xy_m: \[([^\]]+)\]', r'start_xy_yaw_deg: [\1, 12.0]', source)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'robot.yaml'
+        advanced = ROOT / 'config' / 'robot_advanced.yaml'
+        path.write_text(source.replace('robot_advanced.yaml', advanced.as_posix()), encoding='utf-8')
+        cfg = load_and_validate(path, ROOT / 'config' / 'schema.json')
+    params = compile_node_params(cfg, departure_zone_override='zone_4')['mission_node']
+    assert math.isclose(params['start_yaw_rad'], math.radians(135))
+    assert compile_node_params(cfg)['mission_node']['active_departure_zone'] == 'left_red'
 
 
 if __name__ == '__main__':
     test_bringup_config()
     test_departure_zones_without_pyyaml()
+    test_departure_calibration()
+    test_legacy_departure_config()
     print('test_bringup_config PASSED')

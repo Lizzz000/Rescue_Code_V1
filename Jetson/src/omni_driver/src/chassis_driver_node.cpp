@@ -106,6 +106,7 @@ ChassisDriverNode::ChassisDriverNode(const rclcpp::NodeOptions & options)
 
 void ChassisDriverNode::onControlTick()
 {
+  const bool was_online = session_->linkOnline();
   bool published_this_tick = false;
   session_->step(
     ChassisSession::Clock::now(),
@@ -117,7 +118,8 @@ void ChassisDriverNode::onControlTick()
       publishSnapshot();
     });
 
-  if (!published_this_tick && (++tick_count_ % 20U) == 0U) {
+  const bool lost_link = was_online && !session_->linkOnline();
+  if (lost_link || (!published_this_tick && (++tick_count_ % 20U) == 0U)) {
     publishSnapshot();
   }
 }
@@ -176,7 +178,9 @@ void ChassisDriverNode::publishTelemetry(const Stm32Telemetry & st)
   imu.angular_velocity_covariance[4] = 1e6;
   imu.angular_velocity_covariance[8] = 1e-3;
   imu.linear_acceleration_covariance[0] = -1.0;
-  imu_pub_->publish(imu);
+  if (st.imu_ready) {
+    imu_pub_->publish(imu);
+  }
 
   const auto wheel_vel = ChassisSession::wheelVelocitiesRadS(
     st.vx_mps, st.vy_mps, st.wz_rad_s, chassis_radius_, wheel_radius_);

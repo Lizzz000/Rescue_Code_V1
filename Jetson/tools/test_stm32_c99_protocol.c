@@ -221,6 +221,12 @@ static void test_kinematics_odometry_and_watchdog(void)
     assert(frame[0] == 0xA5U);
     assert(frame[2] == CHASSIS_MSG_TELEMETRY);
 
+    ChassisCore_IntegrateOdometry(&st, wheels, true, 0, 0.1f);
+    assert((st.flags & CHASSIS_FLAG_IMU_READY) != 0U);
+    ChassisCore_IntegrateOdometry(&st, wheels, false, 0, 0.1f);
+    assert((st.flags & CHASSIS_FLAG_IMU_READY) == 0U);
+    assert(fabsf(st.yaw_rad - 0.3f) < 1.0e-3f);
+
     ChassisCore_Init(&st, 160.0f);
     memset(&cmd, 0, sizeof cmd);
     cmd.seq = 1U;
@@ -317,12 +323,56 @@ static void test_yaw_wrap_and_gripper_lifecycle(void)
     assert(st.tx_len > 0U);
 }
 
+static uint8_t count_gripper_calls(void *user, const ChassisGripperCmd *cmd, int16_t *pos)
+{
+    int *calls = (int *)user;
+    (void)cmd;
+    (void)pos;
+    ++(*calls);
+    return CHASSIS_GRIPPER_MOVING;
+}
+
+static void test_gripper_retry(void)
+{
+    ChassisCoreState st;
+    ChassisGripperCmd cmd = {1U, CHASSIS_GRIPPER_CLOSE, -500, 500U};
+    SerialFrameParserC parser;
+    SerialFrame frames[4];
+    ChassisGripperAckFrame ack;
+    int calls = 0;
+    ChassisCore_Init(&st, 160.0f);
+    st.gripper_hook = count_gripper_calls;
+    st.gripper_user = &calls;
+
+    /* 两次补发跨过动作完成时刻，均只应补回执。 */
+    ChassisCore_ApplyGripper(&st, &cmd, 200U);
+    ChassisCore_ApplyGripper(&st, &cmd, 250U);
+    assert(st.gripper_start_ms == 200U);
+    ChassisCore_CompleteGripper(&st, CHASSIS_GRIPPER_REACHED, -500);
+    ChassisCore_ApplyGripper(&st, &cmd, 300U);
+    assert(calls == 1 && !st.gripper_busy);
+    SerialFrame_ParserInit(&parser);
+    assert(feed_all(&parser, st.tx_frame, st.tx_len, frames, 4) == 4);
+    assert(ChassisProtocol_DecodeGripperAck(&frames[1], &ack));
+    assert(ack.req_id == 1U && ack.status == CHASSIS_GRIPPER_MOVING);
+    assert(ChassisProtocol_DecodeGripperAck(&frames[3], &ack));
+    assert(ack.req_id == 1U && ack.status == CHASSIS_GRIPPER_REACHED);
+
+    /* 上位机重启后，序号相同也能执行新命令。 */
+    ChassisCore_ApplyGripper(&st, &cmd, 600U);
+    assert(calls == 2 && st.gripper_busy);
+    cmd.action = CHASSIS_GRIPPER_STOP;
+    ChassisCore_ApplyGripper(&st, &cmd, 610U);
+    assert(calls == 3);
+}
+
 int main(void)
 {
     test_golden_roundtrip();
     test_half_sticky_and_crc_resync();
     test_kinematics_odometry_and_watchdog();
     test_yaw_wrap_and_gripper_lifecycle();
+    test_gripper_retry();
     printf("test_stm32_c99_protocol PASSED\n");
     return 0;
 }

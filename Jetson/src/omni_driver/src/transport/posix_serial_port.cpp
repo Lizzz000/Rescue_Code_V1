@@ -93,14 +93,40 @@ SerialPort::IoResult PosixSerialPort::readSome(
     error = "port closed";
     return IoResult::Failed;
   }
+  // VMIN=0, VTIME=0 时 Linux TTY 空读返回 0，不是 EAGAIN。先 poll，避免把空缓冲当成 EOF 关掉串口。
+  pollfd pfd{};
+  pfd.fd = fd_;
+  pfd.events = POLLIN;
+  const int ready = ::poll(&pfd, 1, 0);
+  if (ready < 0) {
+    if (errno == EINTR) {
+      return IoResult::Interrupted;
+    }
+    error = std::string("poll failed: ") + std::strerror(errno);
+    return IoResult::Failed;
+  }
+  if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+    error = "serial poll error";
+    return IoResult::Failed;
+  }
+  if (ready == 0) {
+    return IoResult::WouldBlock;
+  }
+  if ((pfd.revents & POLLIN) == 0 && (pfd.revents & POLLHUP) != 0) {
+    error = "serial hangup";
+    return IoResult::Failed;
+  }
   const ssize_t n = ::read(fd_, dst, capacity);
   if (n > 0) {
     out_bytes = static_cast<std::size_t>(n);
     return IoResult::Ok;
   }
   if (n == 0) {
-    error = "serial EOF";
-    return IoResult::Failed;
+    if ((pfd.revents & POLLHUP) != 0) {
+      error = "serial EOF";
+      return IoResult::Failed;
+    }
+    return IoResult::WouldBlock;
   }
   if (errno == EAGAIN || errno == EWOULDBLOCK) {
     return IoResult::WouldBlock;

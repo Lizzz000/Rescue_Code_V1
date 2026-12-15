@@ -725,7 +725,9 @@ void FieldLocator::updateTracking(
       }
     }
     // 当前紫框证据极弱时立即清除历史；其它拒绝帧使用独立的保持预算。
-    if (!corners_.empty() && score.purple < cfg_.purple_lost_threshold) {
+    if (corners_.empty()) {
+      buildOutput(evidence, candidate, res, false, "none", fail);
+    } else if (score.purple < cfg_.purple_lost_threshold) {
       clearTrackingHistory();
       buildOutput(evidence, candidate, res, false, "none", fail + " (当前几何已无紫框证据, 回到 SEARCH)");
     } else if (++hold_frames_ > cfg_.max_hold_frames) {

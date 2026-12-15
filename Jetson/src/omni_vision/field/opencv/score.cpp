@@ -321,10 +321,15 @@ std::string rejectCandidate(
 {
   if (sc.crosses_interior) {return "缺少紫边证据的外框切过内部颜色";}
   if (sc.purple < cfg.min_purple_score) {return "紫框边证据不足";}
-  if (sc.red_inside < cfg.red_inside_min) {return "内部红色不足";}
-  if (sc.cells_red < cfg.red_cells_min) {return "内部红色格数不足";}
-  // 与红色地面相邻时，四边均有强紫边实测可证明边界，不以外侧同色直接否决。
+  if (sc.red_inside < cfg.red_inside_min) {
+    return cfg.use_blue_interior ? "内部蓝色不足" : "内部红色不足";
+  }
+  if (sc.cells_red < cfg.red_cells_min) {
+    return cfg.use_blue_interior ? "内部蓝色格数不足" : "内部红色格数不足";
+  }
+  // 四边均有强紫边实测可证明边界，不以外侧同色直接否决。
   if (sc.red_outside > cfg.red_outside_max && !(measured == 4 && sc.edges_ok == 4 && sc.purple >= 0.95)) {
+    if (cfg.use_blue_interior) {return "四边形外部也是蓝色 (框到场地内部了)";}
     return "四边形外部也是红色 (框到场地内部了)";
   }
   if (sc.edges_ok < 2) {return "紫色边支持度合格的边少于 2 条";}

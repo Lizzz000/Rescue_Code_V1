@@ -91,6 +91,7 @@ void ChassisSession::step(
     return;
   }
   if (!port_->isOpen()) {
+    last_telemetry_rx_.reset();
     if (!reconnect_attempted_ || (now - last_reconnect_try_) >= cfg_.reconnect_interval) {
       reconnect_attempted_ = true;
       last_reconnect_try_ = now;
@@ -105,6 +106,10 @@ void ChassisSession::step(
     return;
   }
 
+  // 只有本次连接收到的有效 0x10 能证明位姿仍然可用，夹爪回执不续期。
+  if (last_telemetry_rx_ && now - *last_telemetry_rx_ >= cfg_.telemetry_timeout) {
+    last_telemetry_rx_.reset();
+  }
   std::array<std::uint8_t, 512> rx_buf{};
   for (int i = 0; i < 8; ++i) {
     std::size_t n = 0U;
@@ -128,6 +133,7 @@ void ChassisSession::step(
           }
           prev_watchdog_latched_ = st.watchdog_latched;
           latest_telemetry_ = st;
+          last_telemetry_rx_ = now;
           // 下位机可能只回一帧即时 Moving，终态写在 0x10 里。
           if (last_gripper_req_id_ != 0U && !pending_gripper_.has_value() &&
             last_gripper_ack_status_ == GripperState::Moving &&
@@ -193,7 +199,7 @@ void ChassisSession::step(
 SessionStats ChassisSession::stats() const
 {
   SessionStats s;
-  s.link_online = port_ && port_->isOpen();
+  s.link_online = linkOnline();
   s.baudrate = cfg_.baudrate;
   s.rx_frames = rx_frames_;
   s.tx_frames = tx_frames_;

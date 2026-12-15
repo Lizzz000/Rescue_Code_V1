@@ -160,6 +160,34 @@ std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
   return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
 }
 
+void testLinkRequiresFreshTelemetry()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t0 = ChassisSession::Clock::now();
+  session.step(t0, nullptr, nullptr);
+  assert(raw->isOpen() && !session.stats().link_online);
+
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t0 + 10ms, nullptr, nullptr);
+  assert(session.stats().link_online);
+  raw->pushRx(gripperAckFrame(1U, 1U));
+  session.step(t0 + 259ms, nullptr, nullptr);
+  assert(session.stats().link_online);
+  session.step(t0 + 260ms, nullptr, nullptr);
+  assert(!session.stats().link_online);
+
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t0 + 490ms, nullptr, nullptr);
+  assert(session.stats().link_online);
+  raw->close();
+  assert(!session.stats().link_online);
+  session.step(t0 + 500ms, nullptr, nullptr);
+  assert(raw->isOpen() && !session.stats().link_online);
+}
+
 void testGripperMovingAckStopsRetryAndTelemetryPromotes()
 {
   auto mock = std::make_unique<MockSerialPort>();
@@ -198,6 +226,7 @@ int main()
   testGoldenVectors();
   testOmniVectorClampAndPriority();
   testOmniKinematicsAndWatchdog();
+  testLinkRequiresFreshTelemetry();
   testGripperMovingAckStopsRetryAndTelemetryPromotes();
   std::printf("test_omni_driver PASSED\n");
   return 0;

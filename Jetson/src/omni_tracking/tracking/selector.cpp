@@ -1,7 +1,7 @@
 // 目标选择：代价、切换余量和拥挤判据。不改写输入检测。
 // 跟踪在 tracking.cpp。本文件不订阅 ROS。
 
-#include "tracking/tracking.hpp"
+#include "tracking/selector.hpp"
 
 // ---- 目标选择实现 ----
 // 职责：代价、切换余量和拥挤判据。

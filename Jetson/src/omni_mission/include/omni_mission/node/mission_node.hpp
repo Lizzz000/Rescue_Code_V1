@@ -37,6 +37,7 @@ private:
   double gripper_open_deg_{0.0};
   double gripper_close_deg_{-50.0};
   std::uint16_t gripper_timeout_ms_{1500U};
+  double last_telemetry_rx_s_{0.0};
   double last_target_rx_s_{0.0};
   double last_field_rx_s_{0.0};
   std::string last_requested_vision_task_;

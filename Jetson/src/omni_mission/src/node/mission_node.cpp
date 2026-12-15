@@ -1,60 +1,9 @@
 #include "omni_mission/node/mission_node.hpp"
 
 #include <chrono>
-#include <cstdlib>
-#include <stdexcept>
+#include <cmath>
 #include <rclcpp_components/register_node_macro.hpp>
 #include "omni_mission/field/field_geometry.hpp"
-
-namespace
-{
-constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
-
-// robot.yaml 的途经点是 "x,y,yaw_deg;..."。空字符串表示直达物块堆。
-std::vector<omni_mission::Pose2D> parseTransitWaypoints(const std::string & text)
-{
-  std::vector<omni_mission::Pose2D> points;
-  std::size_t cursor = 0U;
-  while (cursor < text.size()) {
-    const auto stop = text.find(';', cursor);
-    const auto part = text.substr(
-      cursor, stop == std::string::npos ? std::string::npos : stop - cursor);
-    cursor = stop == std::string::npos ? text.size() : stop + 1U;
-    if (part.find_first_not_of(" \t") == std::string::npos) {
-      continue;
-    }
-    const char * scan = part.c_str();
-    double values[3] = {0.0, 0.0, 0.0};
-    bool ok = true;
-    for (int i = 0; i < 3; ++i) {
-      while (*scan == ' ' || *scan == '\t' || *scan == ',') {
-        ++scan;
-      }
-      if (*scan == '\0') {
-        ok = false;
-        break;
-      }
-      char * end = nullptr;
-      values[i] = std::strtod(scan, &end);
-      if (end == scan) {
-        ok = false;
-        break;
-      }
-      scan = end;
-    }
-    if (!ok) {
-      throw std::runtime_error("transit_waypoints must be x,y,yaw_deg groups separated by ';'");
-    }
-    omni_mission::Pose2D pose;
-    pose.x_m = values[0];
-    pose.y_m = values[1];
-    pose.yaw_rad = values[2] * kDegToRad;
-    pose.valid = true;
-    points.push_back(pose);
-  }
-  return points;
-}
-}  // namespace
 
 namespace omni_mission
 {
@@ -66,7 +15,14 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   cfg.auto_start = declare_parameter<bool>("auto_start", true);
   cfg.max_supply_count = static_cast<std::uint32_t>(declare_parameter<int>("max_supply_count", 2));
   cfg.max_total_deliveries = static_cast<std::uint32_t>(declare_parameter<int>("max_total_deliveries", 4));
+  cfg.max_targets_per_trip = static_cast<std::uint32_t>(
+    declare_parameter<int>("max_targets_per_trip", 3));
   cfg.first_trip_single_green = declare_parameter<bool>("first_trip_single_green", true);
+  cfg.operator_clear_required = declare_parameter<bool>("operator_clear_required", true);
+  cfg.gripper_wait_timeout_s = declare_parameter<double>("gripper_wait_timeout_s", 0.0);
+  cfg.match_duration_s = declare_parameter<double>("match_duration_s", 0.0);
+  cfg.arena_half_extent_m = declare_parameter<double>("arena_half_extent_m", 1.35);
+  cfg.avoid_opponent_safe_zone = declare_parameter<bool>("avoid_opponent_safe_zone", true);
   cfg.cargo_ids.green = std::to_string(declare_parameter<int>("green_class_id", 0));
   cfg.cargo_ids.blue = std::to_string(declare_parameter<int>("blue_class_id", 1));
   cfg.cargo_ids.black = std::to_string(declare_parameter<int>("black_class_id", 2));
@@ -75,7 +31,8 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   cfg.start_pose.y_m = declare_parameter<double>("start_y_m", cfg.start_pose.y_m);
   cfg.start_pose.yaw_rad = declare_parameter<double>("start_yaw_rad", cfg.start_pose.yaw_rad);
   cfg.start_pose.valid = true;
-  cfg.transit_waypoints = parseTransitWaypoints(declare_parameter<std::string>("transit_waypoints", ""));
+  cfg.initial_speed_mps = declare_parameter<double>("initial_speed_mps", cfg.initial_speed_mps);
+  cfg.initial_duration_s = declare_parameter<double>("initial_duration_s", cfg.initial_duration_s);
   cfg.pile_x_m = declare_parameter<double>("pile_x_m", 0.0);
   cfg.pile_y_m = declare_parameter<double>("pile_y_m", 0.0);
   cfg.center_search_standoff_m = declare_parameter<double>("center_search_standoff_m", 0.20);
@@ -115,12 +72,12 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   cfg.right_half_target_x = declare_parameter<double>("right_half_target_x", 0.50);
   cfg.right_half_target_y = declare_parameter<double>("right_half_target_y", 0.34);
   cfg.zone_align_tol_x = declare_parameter<double>("zone_align_tol_x", 0.020);
-  cfg.zone_align_tol_y = declare_parameter<double>("zone_align_tol_y", 0.020);
+  cfg.zone_align_tol_y = declare_parameter<double>("zone_align_tol_y", cfg.zone_align_tol_y);
   cfg.zone_align_confirm_frames = static_cast<std::uint32_t>(
     declare_parameter<int>("zone_align_confirm_frames", 2));
   cfg.zone_align_timeout_s = declare_parameter<double>("zone_align_timeout_s", 4.0);
   cfg.blind_push_speed_mps = declare_parameter<double>("blind_push_speed_mps", 0.25);
-  cfg.blind_push_duration_s = declare_parameter<double>("blind_push_duration_s", 1.10);
+  cfg.blind_push_duration_s = declare_parameter<double>("blind_push_duration_s", cfg.blind_push_duration_s);
   cfg.retreat_speed_mps = declare_parameter<double>("retreat_speed_mps", 0.25);
   cfg.retreat_duration_s = declare_parameter<double>("retreat_duration_s", 1.15);
   cfg.realign_update_yaw = declare_parameter<bool>("realign_update_yaw", false);
@@ -141,6 +98,10 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   cfg.servo_kp_cargo_x = declare_parameter<double>("servo_kp_cargo_x", 0.65);
   cfg.servo_kp_cargo_y = declare_parameter<double>("servo_kp_cargo_y", 0.60);
   cfg.servo_max_cargo_mps = declare_parameter<double>("servo_max_cargo_mps", 0.35);
+  cfg.safe_search_half_angle_rad = declare_parameter<double>(
+    "safe_search_half_angle_rad", cfg.safe_search_half_angle_rad);
+  cfg.safe_search_wz_rad_s = declare_parameter<double>(
+    "safe_search_wz_rad_s", cfg.safe_search_wz_rad_s);
   cfg.scan_wz_rad_s = declare_parameter<double>("scan_wz_rad_s", 0.45);
   cfg.scan_half_sector_rad = declare_parameter<double>("scan_half_sector_rad", cfg.scan_half_sector_rad);
   cfg.cargo_lateral_gate_norm = declare_parameter<double>("cargo_lateral_gate_norm", 0.10);
@@ -162,7 +123,7 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   servo_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel/servo", 10);
   nav_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel/nav", 10);
   status_pub_ = create_publisher<omni_interfaces::msg::MissionStatus>(
-    "/mission/status", rclcpp::QoS(1).reliable().transient_local());
+    "/mission/status", rclcpp::QoS(10).reliable().transient_local());
 
   vision_client_ = create_client<std_srvs::srv::SetBool>(vision_srv);
   mode_client_ = create_client<omni_interfaces::srv::SetDriveMode>("/chassis/set_drive_mode");
@@ -172,10 +133,12 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   telemetry_sub_ = create_subscription<omni_interfaces::msg::ChassisTelemetry>(
     "/chassis/telemetry", 20,
     [this](const omni_interfaces::msg::ChassisTelemetry::SharedPtr msg) {
+      last_telemetry_rx_s_ = now().seconds();
       input_.link_online = msg->link_online;
+      input_.imu_ready = msg->imu_ready;
       input_.watchdog_latched = msg->watchdog_latched;
       input_.motor_fault = msg->motor_fault;
-      input_.robot_pose = {msg->odom_x_m, msg->odom_y_m, msg->yaw_rad, true};
+      input_.robot_pose = {msg->odom_x_m, msg->odom_y_m, msg->yaw_rad, msg->link_online};
       input_.raw_robot_pose = input_.robot_pose;
       // 只采纳当前在途请求的回执，避免上一动作的 Reached 提前结束这一次夹爪。
       if (active_gripper_req_id_ != 0U && msg->last_gripper_req_id == active_gripper_req_id_) {
@@ -187,6 +150,12 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   task_sub_ = create_subscription<omni_interfaces::msg::VisionTaskState>(
     task_topic, rclcpp::QoS(1).reliable().transient_local(),
     [this](const omni_interfaces::msg::VisionTaskState::SharedPtr msg) {
+      if (input_.active_vision_task != msg->task) {
+        input_.whole_valid = false;
+        input_.left_valid = false;
+        input_.right_valid = false;
+        input_.target_valid = false;
+      }
       input_.active_vision_task = msg->task;
     });
 
@@ -194,6 +163,7 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
     field_topic, rclcpp::SensorDataQoS().keep_last(1),
     [this](const omni_interfaces::msg::FieldObservation::SharedPtr msg) {
       last_field_rx_s_ = now().seconds();
+      ++input_.field_seq;
       if (!field_geometry::validObservation(*msg)) {
         input_.whole_valid = false;
         input_.left_valid = false;
@@ -202,6 +172,11 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
       }
       auto clean = *msg;
       field_geometry::sanitizeCenters(clean);
+      // 远边从左上到右上。图像 y 向下，右端更高时车头应向左转。
+      const auto & edge = !clean.corners.empty() ? clean.corners :
+        (!clean.left_region.empty() ? clean.left_region : clean.right_region);
+      input_.field_yaw_error_rad = field_geometry::farEdgeYawErrorRad(
+        edge[0], edge[1], image_width_, image_height_);
       input_.whole_valid = clean.whole_center.valid;
       input_.whole_norm_x = clean.whole_center.x;
       input_.whole_norm_y = clean.whole_center.y;
@@ -217,6 +192,7 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
     target_topic, rclcpp::SensorDataQoS().keep_last(1),
     [this](const vision_msgs::msg::Detection2DArray::SharedPtr msg) {
       last_target_rx_s_ = now().seconds();
+      ++input_.target_seq;
       if (msg->detections.size() != 1U) {
         input_.target_valid = false;
         return;
@@ -268,7 +244,8 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
         res->message = "invalid command";
         return;
       }
-      res->accepted = fsm_.handleControl(static_cast<MissionControlCmd>(req->command));
+      res->accepted = fsm_.handleControl(
+        static_cast<MissionControlCmd>(req->command), now().seconds());
       res->state = static_cast<std::uint8_t>(fsm_.state());
       res->message = fsm_.stateName();
       if (req->command == omni_interfaces::srv::MissionControl::Request::CMD_START && res->accepted) {
@@ -299,6 +276,11 @@ void MissionNode::onStepTimer()
 {
   const double t_now = now().seconds();
   input_.now_s = t_now;
+  if (t_now - last_telemetry_rx_s_ >= 0.25) {
+    input_.link_online = false;
+    input_.robot_pose.valid = false;
+    input_.raw_robot_pose.valid = false;
+  }
   if (t_now - last_target_rx_s_ > 0.30) {
     input_.target_valid = false;
   }

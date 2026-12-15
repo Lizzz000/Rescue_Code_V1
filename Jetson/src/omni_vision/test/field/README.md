@@ -1,7 +1,7 @@
 # 安全区测试（test/field）
 
 核心测试直接驱动使用 OpenCV 的 `FieldLocator::update`，无需 ROS/TensorRT。CUDA 对照测试另需 CUDA 工具链与兼容 GPU。
-编译需要 C++17；从生产 YAML 生成参数头需要 Python 3 和 PyYAML。`corners` 模式只需要 C++ 编译器。
+编译需要 C++17；从生产 YAML 生成参数头需要 Python 3，PyYAML 可选。`corners` 模式只需要 C++ 编译器。
 
 每帧可以分别提交整区、左半区和右半区。整区使用紫框和地面内沿，半区以可见的三侧围边及黑带中线闭合。测试检查缺失区域的角点数组为空、半区和分界线端点一致，以及上一帧整区不会填补当前缺失的区域。实拍半区用同一张带标注照片裁切，便于核对两侧识别与中线误差。
 
@@ -16,7 +16,7 @@
 | `test_field_truth` | 整侧出画、单角出画、贴线物块和完全遮挡的真值分类 | 0/1 |
 | `test_field_split` | 高光、单侧贴线物块、不同内部颜色和遮挡负例的黑带识别 | 0/1 |
 | `test_field_geometry` | 内沿独立采样、近边物理约束、背景粘连、不同输入尺寸及几何负例 | 0/1 |
-| `test_field_regions` | 无黑带的整区、红蓝场地单边裁切、遮挡与实拍裁切、区域和分界一致、历史撤销和假宽带排除 | 0/1 |
+| `test_field_regions` | 红蓝场地双向斜视接近、反色排除、首次搜索状态、远边与半区中心、无黑带的整区、单边裁切、遮挡与实拍裁切、区域和分界一致、历史撤销和假宽带排除 | 0/1 |
 | `test_field_cuda` | 红蓝掩膜、非连续 ROI、形态学边界、整区与半区几何在 CPU 和 CUDA 上逐项一致 | 0/1 |
 
 ## 运行
@@ -83,7 +83,7 @@ python3 simulate_translation.py --planar --missing-fraction 0.20
 
 ## 口径
 
-- 算法参数（N、滤波系数、`field_max_fps`）由 `field_config.py` 从 rescue.yaml/rescue_advanced.yaml 生成，不写死；
+- 算法参数（N、滤波系数、`field_max_fps`）由 `field_config.py` 从 robot.yaml/robot_advanced.yaml 生成，不写死；
   测试常量与阈值全部在 `scene_params.hpp`。
 - 实物黑带宽度配置为 `vision.field.black_width_m: 0.020`（20 mm）；合成场景采用相同实测宽度，贴线物块位置按带宽和物块半宽计算。
 - 中线可判性：有/无中线两次渲染差分得到看得见的中线像素，与只有相机几何和围边的干净场景比较，
