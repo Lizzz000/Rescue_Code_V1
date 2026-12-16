@@ -46,6 +46,8 @@ JAW_FORCE_LIMIT_N = 10.0
 JAW_MAX_SPEED_MPS = 0.25
 JAW_P_GAIN = 1500.0
 JAW_D_GAIN = 60.0
+# 指面与物块的各向同性摩擦；DART 接触时与物块摩擦系数取较小值。
+JAW_FRICTION = 0.90
 
 CHASSIS_COLOR = '0.07 0.14 0.19'
 WHEEL_COLOR = '0.13 0.15 0.17'
@@ -244,6 +246,14 @@ def _jaw_link_xml(name: str, side: float) -> str:
 <collision name="{name}_{part}_collision">
   <pose>{_num(center[0])} {_num(center[1])} {_num(center[2])} 0 0 0</pose>
   <geometry><box><size>{_num(size[0])} {_num(size[1])} {_num(size[2])}</size></box></geometry>
+  <surface>
+    <friction>
+      <ode>
+        <mu>{_num(JAW_FRICTION)}</mu>
+        <mu2>{_num(JAW_FRICTION)}</mu2>
+      </ode>
+    </friction>
+  </surface>
 </collision>""")
     boxes_text = _indent('\n'.join(boxes), 2)
     return f"""<link name="{name}">

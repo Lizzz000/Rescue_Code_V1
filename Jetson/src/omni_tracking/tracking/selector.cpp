@@ -1,13 +1,13 @@
-// 目标选择：代价、切换余量和拥挤判据。不改写输入检测。
+// 目标选择：代价、锁定稳定性和拥挤判据。不改写输入检测。
 // 跟踪在 tracking.cpp。本文件不订阅 ROS。
 
 #include "tracking/selector.hpp"
 
 // ---- 目标选择实现 ----
-// 职责：代价、切换余量和拥挤判据。
+// 职责：代价、锁定稳定性和拥挤判据。
 // Copyright 2026 li
 // SPDX-License-Identifier: Apache-2.0
-// 实现不依赖 ROS 的候选筛选、避蓝、归一化择优及上帧 ID 并列规则，不改写输入检测。
+// 实现不依赖 ROS 的候选筛选、避蓝、归一化择优、锁定保持和丢失计数，不改写输入检测。
 
 #include <algorithm>
 #include <cmath>
@@ -181,7 +181,7 @@ bool blockedByBlue(
   for (const auto & blue : blues) {
     const double dx = axisGap(candidate.left, candidate.right, blue.left, blue.right);
     const double dy = axisGap(candidate.top, candidate.bottom, blue.top, blue.bottom);
-    // EPS 仅补偿间隙比较的浮点误差；切换余量的严格比较另行保留，不共用此容差。
+    // EPS 仅补偿间隙比较的浮点误差；代价比较的容差另行保留，不共用此容差。
     if (dx + 1e-12 < blue_distance && dy + 1e-12 < blue_distance) {return true;}
   }
   return false;
@@ -275,7 +275,7 @@ void TargetSelector::acceptDetection(
 /**
  * @brief 归一化候选框、排除蓝色障碍，再按比赛分、距离和拥挤度择优。
  * @param[in] input 原始像素检测，非法单项被忽略，输入不变。
- * @return 原输入位置或空值；更新上一目标ID。
+ * @return 原输入位置或空值；更新锁定目标与短暂丢失计数。
  */
 std::optional<std::size_t> TargetSelector::select(const RecognitionDetections & input)
 {

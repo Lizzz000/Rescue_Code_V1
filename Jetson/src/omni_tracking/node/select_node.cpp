@@ -169,7 +169,7 @@ void SelectNode::tracksCallback(
   if (!RecognitionValidation::sourceTime(msg->header.stamp, current, stamp)) {return;}
   if (!frame_gate_.accepts(stamp, current)) {return;}
   const auto arrival = FrameGate::Clock::now();
-  // 不依赖看门狗先执行；即使源时间只推进少量，实际断流超时后旧 ID 也不能继续享有余量。
+  // 不依赖看门狗先执行；即使源时间只推进少量，实际断流超时后旧锁定也不能继续保留。
   if (frame_gate_.historyChanged(stamp, msg->header.frame_id) || frame_gate_.expired(arrival)) {
     selector_->reset();
   }
@@ -186,7 +186,7 @@ void SelectNode::tracksCallback(
 
 // ---- SelectNode：输出撤销与超时清理 ----
 
-// 撤掉目标并清切换余量历史；截止只前移，由阶段或看门狗调用方传入源边界。
+// 撤掉目标并清锁定历史；截止只前移，由阶段或看门狗调用方传入源边界。
 void SelectNode::clearTarget(const builtin_interfaces::msg::Time & stamp)
 {
   selector_->reset();

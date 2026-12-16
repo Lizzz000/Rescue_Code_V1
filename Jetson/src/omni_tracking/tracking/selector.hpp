@@ -14,7 +14,7 @@
 #include <omni_interfaces/common/core/core.hpp>
 
 // 生产 SelectNode 和未显式传策略的纯值调用共用以下默认值。
-// 底边参考点、代价、切换余量和拥挤判据只在这里维护，单位为归一化画面比例。
+// 底边参考点、代价、锁定规则和拥挤判据只在这里维护，单位为归一化画面比例。
 struct SelectionReference
 {
   // 坐标按图像宽、高分别归一化；默认点是画面底边中央，不是像素坐标。
@@ -24,7 +24,7 @@ struct SelectionReference
 
 struct SelectionPolicy
 {
-  // 下列代价和切换余量共用无量纲尺度；余量不是像素距离或框间隙阈值。
+  // 下列代价系数共用无量纲尺度；switch_margin 仅为旧配置兼容保留。
   SelectionReference reference{};
   // 画面距离代价 = (参考点 y - 底边 y) + lateral_weight * |底边 x - 参考点 x|。
   double lateral_weight{2.0};
@@ -60,7 +60,7 @@ public:
   /**
    * @brief 在输入入口筛选一次检测，再执行避蓝、首趟资格与目标择优。
    * @param[in] input 原始像素检测，保持原索引；非法单项被忽略。
-   * @return 原输入索引或空值；更新上一目标ID。
+   * @return 原输入索引或空值；更新锁定目标与短暂丢失计数。
    */
   std::optional<std::size_t> select(const RecognitionDetections & input);
   // 首次运输只保留 first_class。资格改变时清空锁定目标并返回 true，供调用方清理旧帧。
