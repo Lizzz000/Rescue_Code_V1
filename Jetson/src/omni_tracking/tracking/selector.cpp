@@ -18,6 +18,9 @@
 namespace
 {
 
+// 锁定目标短暂丢失时继续等待的帧数；超过后才释放锁定。
+constexpr std::uint32_t kLostHoldFrames = 2U;
+
 /**
  * @brief 在构造入口校验选择策略的参考点及非负系数。
  * @param[in] policy 归一化参考点必须有限；代价、切换和拥挤系数必须有限且非负。
@@ -43,8 +46,9 @@ void validateSelectionPolicy(const SelectionPolicy & policy)
 // 比赛分、画面距离和拥挤度使用同一代价，比较点是检测框底边中点。
 // 亮蓝按归一化框间隙挡路：两个方向的间隙都小于阈值才淘汰，等于阈值仍安全。
 // 底边只决定选中哪一个框。类型 3 使用框几何中心，换算在桥接包的定点量化节。
-// 已选 ID 还在安全候选里时，新目标必须好过 switch_margin 才更换。
-// 没有旧目标时，代价相同则取数值较小的 ID（"2" 先于 "10"）。
+// 锁定目标合规时保持 ID，不因邻块分更高切换；丢失两帧内只等待、不输出坐标；
+// 目标被蓝块挡住、失去资格或连续丢失超过两帧时立即解锁；无锁时按代价取最优，
+// 代价相同则取数值较小的 ID（"2" 先于 "10"）。
 /**
  * @brief 在构造入口一次校验画幅、类别与策略；实例只接收已建立的配置。
  * @param[in] width 图像宽度，像素，范围[1,INT_MAX]。
@@ -92,30 +96,40 @@ TargetSelector::TargetSelector(
   }
 }
 
-void TargetSelector::reset() {previous_id_.clear();}
+void TargetSelector::reset() {clearLock();}
 
 bool TargetSelector::setLaterTransports(bool later)
 {
   if (later == later_transports_) {return false;}
   later_transports_ = later;
+  clearLock();
   return true;
 }
 
-void TargetSelector::setFirstClass(const std::string & class_id) {first_class_ = class_id;}
+void TargetSelector::setFirstClass(const std::string & class_id)
+{
+  if (class_id == first_class_) {return;}
+  first_class_ = class_id;
+  clearLock();
+}
 
 void TargetSelector::setSupplyClasses(const std::vector<std::int64_t> & class_ids)
 {
-  supply_classes_.clear();
-  supply_classes_.reserve(class_ids.size());
+  std::vector<std::string> next;
+  next.reserve(class_ids.size());
   for (const auto class_id : class_ids) {
-    supply_classes_.push_back(std::to_string(class_id));
+    next.push_back(std::to_string(class_id));
   }
+  if (next == supply_classes_) {return;}
+  supply_classes_ = next;
+  clearLock();
 }
 
 bool TargetSelector::setSupplyQuotaReached(bool reached)
 {
   if (reached == supply_quota_reached_) {return false;}
   supply_quota_reached_ = reached;
+  clearLock();
   return true;
 }
 
@@ -273,25 +287,45 @@ std::optional<std::size_t> TargetSelector::select(const RecognitionDetections & 
     const RecognitionDetection * detection{nullptr};
     double cost{0.0};
   };
-  Scored best, previous;
+  Scored best;
+  const RecognitionDetection * locked_safe = nullptr;
+  bool locked_present = false;
   // 蓝色障碍和首趟类别限制先决定资格，评分只比较能夹取的候选。
   for (const auto & candidate : accepted.cargo) {
+    if (candidate.detection->id == locked_id_) {locked_present = true;}
     if (!candidate.selectable) {continue;}
     if (blockedByBlue(candidate, accepted.blues, blue_distance_)) {continue;}
     const double cost = selectionCost(candidate, accepted.cargo, policy_);
     if (!std::isfinite(cost)) {continue;}
     const Scored scored{candidate.detection, cost};
-    // 重复 ID 仍是独立记录，上一目标保留最后一个安全匹配。
-    if (scored.detection->id == previous_id_) {previous = scored;}
+    // 重复 ID 仍是独立记录，锁定目标保留最后一个安全匹配。
+    if (scored.detection->id == locked_id_) {locked_safe = scored.detection;}
     if (!best.detection || cost + 1e-12 < best.cost ||
       (std::abs(cost - best.cost) <= 1e-12 &&
       smallerTrackId(scored.detection->id, best.detection->id))) {best = scored;}
   }
+  if (!locked_id_.empty()) {
+    if (locked_safe) {
+      missed_frames_ = 0U;
+      return locked_safe->input_index;
+    }
+    if (locked_present) {
+      // 目标还在画面里但被蓝块挡住或不再合规，立即解锁，不占用丢失等待帧。
+      clearLock();
+    } else {
+      ++missed_frames_;
+      if (missed_frames_ <= kLostHoldFrames) {
+        // 短暂丢失只等旧目标，不输出任何旧坐标，也不改选其他候选。
+        return std::nullopt;
+      }
+      clearLock();
+    }
+  }
   if (!best.detection) {
-    reset();
+    clearLock();
     return std::nullopt;
   }
-  if (previous.detection && !(best.cost + policy_.switch_margin < previous.cost)) {best = previous;}
-  previous_id_ = best.detection->id;
+  locked_id_ = best.detection->id;
+  missed_frames_ = 0U;
   return best.detection->input_index;
 }

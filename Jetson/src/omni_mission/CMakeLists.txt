@@ -18,6 +18,8 @@ find_package(omni_interfaces REQUIRED)
 add_library(omni_mission_core
   src/rules/cargo_policy.cpp
   src/fsm/omni_mission_fsm.cpp
+  src/fsm/cargo_steps.cpp
+  src/fsm/delivery_steps.cpp
 )
 target_include_directories(omni_mission_core PUBLIC include)
 ament_target_dependencies(omni_mission_core omni_interfaces)

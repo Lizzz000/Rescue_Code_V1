@@ -58,6 +58,30 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   cfg.roi_y = declare_parameter<double>("roi_y", 0.66);
   cfg.roi_w = declare_parameter<double>("roi_w", 0.30);
   cfg.roi_h = declare_parameter<double>("roi_h", 0.32);
+  cfg.camera.fx_px = declare_parameter<double>("camera_fx_px", cfg.camera.fx_px);
+  cfg.camera.fy_px = declare_parameter<double>("camera_fy_px", cfg.camera.fy_px);
+  cfg.camera.cx_px = declare_parameter<double>("camera_cx_px", cfg.camera.cx_px);
+  cfg.camera.cy_px = declare_parameter<double>("camera_cy_px", cfg.camera.cy_px);
+  cfg.camera.x_m = declare_parameter<double>("camera_x_m", cfg.camera.x_m);
+  cfg.camera.y_m = declare_parameter<double>("camera_y_m", cfg.camera.y_m);
+  cfg.camera.z_m = declare_parameter<double>("camera_z_m", cfg.camera.z_m);
+  cfg.camera.pitch_rad = declare_parameter<double>("camera_pitch_rad", cfg.camera.pitch_rad);
+  cfg.camera.plane_z_m = declare_parameter<double>(
+    "cargo_center_height_m", cfg.camera.plane_z_m);
+  cfg.gripper_region.x_min_m = declare_parameter<double>(
+    "gripper_roi_x_min_m", cfg.gripper_region.x_min_m);
+  cfg.gripper_region.x_max_m = declare_parameter<double>(
+    "gripper_roi_x_max_m", cfg.gripper_region.x_max_m);
+  cfg.gripper_region.half_width_m = declare_parameter<double>(
+    "gripper_roi_half_width_m", cfg.gripper_region.half_width_m);
+  cfg.blue_avoid_enabled = declare_parameter<bool>(
+    "blue_avoid_enabled", cfg.blue_avoid_enabled);
+  cfg.blue_avoid_clearance_m = declare_parameter<double>(
+    "blue_avoid_clearance_m", cfg.blue_avoid_clearance_m);
+  cfg.blue_avoid_lookahead_m = declare_parameter<double>(
+    "blue_avoid_lookahead_m", cfg.blue_avoid_lookahead_m);
+  cfg.blue_avoid_min_confidence = declare_parameter<double>(
+    "blue_avoid_min_confidence", cfg.blue_avoid_min_confidence);
   cfg.roi_min_confidence = declare_parameter<double>("roi_min_confidence", 0.25);
   cfg.roi_confirm_frames = static_cast<std::uint32_t>(declare_parameter<int>("roi_confirm_frames", 3));
   cfg.roi_min_pass_frames = static_cast<std::uint32_t>(declare_parameter<int>("roi_min_pass_frames", 2));
@@ -111,6 +135,9 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   departure_zone_ = declare_parameter<std::string>("active_departure_zone", "left_red");
   image_width_ = declare_parameter<int>("image_width", 1920);
   image_height_ = declare_parameter<int>("image_height", 1080);
+  cfg.camera.image_width_px = static_cast<double>(image_width_);
+  cfg.camera.image_height_px = static_cast<double>(image_height_);
+  camera_ = cfg.camera;
   fsm_ = OmniMissionStateMachine(cfg);
 
   const auto task_topic = declare_parameter<std::string>("vision_task_topic", "/detect_node/active_task");
@@ -155,6 +182,8 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
         input_.left_valid = false;
         input_.right_valid = false;
         input_.target_valid = false;
+        input_.raw_detections_fresh = false;
+        input_.raw_detections.clear();
       }
       input_.active_vision_task = msg->task;
     });
@@ -172,11 +201,10 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
       }
       auto clean = *msg;
       field_geometry::sanitizeCenters(clean);
-      // 远边从左上到右上。图像 y 向下，右端更高时车头应向左转。
+      // 远边从左上到右上。优先用相机投影还原到地面 z=0 后求偏角，投影不可用时才退回像素斜率。
       const auto & edge = !clean.corners.empty() ? clean.corners :
         (!clean.left_region.empty() ? clean.left_region : clean.right_region);
-      input_.field_yaw_error_rad = field_geometry::farEdgeYawErrorRad(
-        edge[0], edge[1], image_width_, image_height_);
+      input_.field_yaw_error_rad = field_geometry::farEdgeYawErrorRad(camera_, edge[0], edge[1]);
       input_.whole_valid = clean.whole_center.valid;
       input_.whole_norm_x = clean.whole_center.x;
       input_.whole_norm_y = clean.whole_center.y;
@@ -199,6 +227,7 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
       }
       const auto & d = msg->detections.front();
       input_.target_valid = true;
+      input_.target_track_id = d.id;
       input_.target_norm_x = d.bbox.center.position.x / static_cast<double>(image_width_);
       input_.target_norm_y = d.bbox.center.position.y / static_cast<double>(image_height_);
       input_.target_class_id =
@@ -209,8 +238,10 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
   detections_sub_ = create_subscription<vision_msgs::msg::Detection2DArray>(
     detections_topic, rclcpp::SensorDataQoS().keep_last(1),
     [this](const vision_msgs::msg::Detection2DArray::SharedPtr msg) {
+      last_detections_rx_s_ = now().seconds();
       ++input_.raw_detections_seq;
       input_.raw_detections.clear();
+      input_.raw_detections_fresh = false;
       if (image_width_ <= 0 || image_height_ <= 0) {
         return;
       }
@@ -229,6 +260,7 @@ MissionNode::MissionNode(const rclcpp::NodeOptions & options)
         }
         input_.raw_detections.push_back(std::move(item));
       }
+      input_.raw_detections_fresh = true;
     });
 
   control_srv_ = create_service<omni_interfaces::srv::MissionControl>(
@@ -288,6 +320,9 @@ void MissionNode::onStepTimer()
     input_.whole_valid = false;
     input_.left_valid = false;
     input_.right_valid = false;
+  }
+  if (t_now - last_detections_rx_s_ > 0.30) {
+    input_.raw_detections_fresh = false;
   }
 
   const auto out = fsm_.step(input_);

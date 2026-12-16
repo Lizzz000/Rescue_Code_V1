@@ -1,13 +1,41 @@
+from collections import deque
 import json
 import math
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from omni_console.teleop_state import TeleopState
 from omni_console.web_server import ConsoleWebServer
+from omni_console.console_node import OmniConsoleNode
+
+
+def test_mission_steps() -> None:
+    status = {}
+    node = SimpleNamespace(web=SimpleNamespace(update_telemetry=status.update), recent_steps=deque(maxlen=6))
+    msg = SimpleNamespace(
+        state_name='CONFIRM_CARGO_ROI', detail='confirm_roi', drop_side=0, locked_cargo_class='2',
+        departure_zone='zone_1', holding_cargo=True, delivered_supply_count=1, delivered_total_count=1,
+        left_half_visits=1, right_half_visits=0, arena_x_m=0.0, arena_y_m=0.0, arena_yaw_rad=0.0)
+    for detail in ('confirm_roi', 'confirm_roi', 'roi_passed', 'nav_safe_zone'):
+        msg.detail = detail
+        if detail == 'roi_passed':
+            msg.state_name = 'NAV_TO_SAFE_ZONE'
+            msg.drop_side = 1
+        OmniConsoleNode._on_mission(node, msg)
+    assert status['drop_side'] == 1
+    assert [step for _, step in status['recent_steps']] == [
+        'NAV_TO_SAFE_ZONE  nav_safe_zone', 'NAV_TO_SAFE_ZONE  roi_passed', 'CONFIRM_CARGO_ROI  confirm_roi']
+    center = SimpleNamespace(valid=False)
+    OmniConsoleNode._on_field(node, SimpleNamespace(
+        valid=False, committed=False, quality='hold', reason='', hold_reason='waiting',
+        whole_center=center, left_center=center, right_center=center, measured_edges=1))
+    assert status['field']['reason'] == 'waiting' and not status['field']['committed']
+    OmniConsoleNode._on_task(node, SimpleNamespace(task='seg'))
+    assert status['field'] is None
 
 
 def test_3dof_non_spam_lease() -> None:
@@ -72,6 +100,7 @@ def test_web_routes_and_rejected_types() -> None:
 
 
 if __name__ == '__main__':
+    test_mission_steps()
     test_3dof_non_spam_lease()
     test_web_routes_and_rejected_types()
     print('test_omni_console PASSED')

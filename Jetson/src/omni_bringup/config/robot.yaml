@@ -5,8 +5,9 @@ advanced_config: robot_advanced.yaml
 
 # ==================== 1. 比赛场次与出发区选择 ====================
 match:
-  # 当前上场出发区，也可用 launch 参数 departure_zone 覆盖
+  # 现场只需改这两行，也可用 launch 参数 departure_zone 和 safe_zone 临时覆盖。
   active_departure_zone: left_red
+  safe_zone: auto  # auto 随出发区，red 为 -X，blue 为 +X。切换时同步视觉内场颜色。
   auto_start: true
   max_supply_count: 12
   max_total_deliveries: 16
@@ -24,26 +25,24 @@ arena:
   # 车头从起点朝向物块堆。可在单个出发区覆盖 initial_speed_mps 和 initial_duration_s。
   departure_zones:
     zone_1:  # left_red
-      use_blue_interior: false
       start_xy_m: [-1.35, 1.35]
-      safe_zone_standoff_xy_yaw_deg: [-0.80, 0.00, 180.0]
-      left_half_lateral_offset_m: 0.155
-      right_half_lateral_offset_m: -0.155
+      safe_zone: red
     zone_2:  # right_red
-      use_blue_interior: false
       start_xy_m: [-1.35, -1.35]
+      safe_zone: red
+    zone_3:  # right_blue
+      start_xy_m: [1.35, 1.35]
+      safe_zone: blue
+    zone_4:  # left_blue
+      start_xy_m: [1.35, -1.35]
+      safe_zone: blue
+  # 同一安全区只标定一次。左右以车头正对安全区时为准。
+  safe_zones:
+    red:
       safe_zone_standoff_xy_yaw_deg: [-0.80, 0.00, 180.0]
       left_half_lateral_offset_m: 0.155
       right_half_lateral_offset_m: -0.155
-    zone_3:  # right_blue
-      use_blue_interior: true
-      start_xy_m: [1.35, 1.35]
-      safe_zone_standoff_xy_yaw_deg: [0.80, 0.00, 0.0]
-      left_half_lateral_offset_m: 0.155
-      right_half_lateral_offset_m: -0.155
-    zone_4:  # left_blue
-      use_blue_interior: true
-      start_xy_m: [1.35, -1.35]
+    blue:
       safe_zone_standoff_xy_yaw_deg: [0.80, 0.00, 0.0]
       left_half_lateral_offset_m: 0.155
       right_half_lateral_offset_m: -0.155
@@ -68,6 +67,9 @@ gripper:
   roi:
     enabled: true
     xywh_norm: [0.35, 0.66, 0.30, 0.32]
+    # 闭爪后块心相对底盘中心的前向范围和左右半宽。实车按夹持位置标定。
+    forward_range_m: [0.08, 0.20]
+    half_width_m: 0.045
     min_confidence: 0.25
     confirm_frames: 3
     min_pass_frames: 2
@@ -101,6 +103,11 @@ control:
   # 首次找安全区时，以己方安全区方位为中心搜索。
   safe_search_half_angle_deg: 45.0
   safe_search_wz_rad_s: 1.50
+  blue_avoid:
+    enabled: true
+    clearance_m: 0.25  # 车心到块心的期望间距，包含车身与物块半径
+    lookahead_m: 1.20
+    min_confidence: 0.25
   nav_kp_xy: 1.40
   nav_max_speed_mps: 0.50
   nav_kp_yaw: 2.20
@@ -113,7 +120,8 @@ control:
   cargo_lateral_gate_norm: 0.10
   cargo_servo_timeout_s: 6.0
   search_patrol_period_s: 8.0
-  servo_kp_zone: 1.20
+  # 对准时按车心到停靠点的地面距离调速，增益单位为 1/s。
+  servo_kp_zone: 2.20
   servo_max_zone_mps: 0.30
   servo_kp_cargo_x: 0.65
   servo_kp_cargo_y: 0.60
@@ -122,6 +130,7 @@ control:
   scan_half_sector_deg: 75.0
 
 shared:
+  # 采集、选块和任务投影共用图像尺寸。切换分辨率时同步换算相机内参。
   image:
     width: 1920
     height: 1080
@@ -143,9 +152,13 @@ chassis:
   max_acc_wz_rad_s2: 6.00
 
 camera:
+  # 下列为模拟相机初值。实车按当前图像尺寸填写内参和安装位姿，俯角向下为正。
+  projection:
+    intrinsics_px: [780.0, 780.0, 967.392, 540.0]  # fx, fy, cx, cy
+    position_m: [0.05, 0.00, 0.25]  # 前、左、上
+    pitch_deg: 41.06654546
+    cargo_center_height_m: 0.03
   device: /dev/video0
-  width: 1920
-  height: 1080
   fps: 120
   fourcc: MJPG
   backend: gstreamer

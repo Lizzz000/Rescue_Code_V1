@@ -2,6 +2,7 @@
 """ROS 2 operator console node for 3-wheel omnidirectional chassis."""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 import time
 
@@ -26,7 +27,7 @@ try:
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
     from geometry_msgs.msg import Twist
     from sensor_msgs.msg import CompressedImage
-    from omni_interfaces.msg import ChassisTelemetry, MissionStatus, VisionTaskState
+    from omni_interfaces.msg import ChassisTelemetry, FieldObservation, MissionStatus, VisionTaskState
     from omni_interfaces.srv import GripperCommand, MissionControl, SetDriveMode
     from std_srvs.srv import Trigger
 except ImportError:
@@ -56,9 +57,11 @@ class OmniConsoleNode(Node):
             port=port,
         )
 
+        self.web.update_telemetry({'safe_zone': self.declare_parameter('safe_zone', '').value})
+        self.recent_steps = deque(maxlen=6)
         self.create_subscription(ChassisTelemetry, '/chassis/telemetry', self._on_telemetry, 10)
         mission_qos = QoSProfile(
-            depth=1,
+            depth=10,
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
@@ -71,6 +74,8 @@ class OmniConsoleNode(Node):
             )
             self.create_subscription(
                 CompressedImage, '/detect_node/preview', self._on_preview, preview_qos)
+            self.create_subscription(
+                FieldObservation, '/detect_node/field/results', self._on_field, preview_qos)
         if VisionTaskState is not None and QoSProfile is not None:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -82,6 +87,9 @@ class OmniConsoleNode(Node):
     def _on_telemetry(self, msg) -> None:
         self.web.update_telemetry({
             'link_online': bool(msg.link_online),
+            'imu_ready': bool(msg.imu_ready),
+            'last_error': str(msg.last_error),
+            'crc_errors': int(msg.crc_errors),
             'battery_v': round(float(msg.battery_v), 2),
             'gripper_pos_deg': round(float(msg.gripper_pos_deg), 1),
             'watchdog_latched': bool(msg.watchdog_latched),
@@ -92,7 +100,14 @@ class OmniConsoleNode(Node):
         })
 
     def _on_mission(self, msg) -> None:
+        # 轮询间隔内可能已经跨过夹取判定或校准结果，保留最近几次变化。
+        step = f'{msg.state_name}  {msg.detail}'.rstrip()
+        if not self.recent_steps or self.recent_steps[0][1] != step:
+            self.recent_steps.appendleft((time.strftime('%H:%M:%S'), step))
         self.web.update_telemetry({
+            'recent_steps': list(self.recent_steps),
+            'drop_side': int(msg.drop_side),
+            'locked_cargo_class': str(msg.locked_cargo_class),
             'mission_state': str(msg.state_name),
             'mission_detail': str(msg.detail),
             'departure_zone': str(msg.departure_zone),
@@ -109,7 +124,21 @@ class OmniConsoleNode(Node):
         })
 
     def _on_task(self, msg) -> None:
-        self.web.update_telemetry({'vision_task': str(msg.task)})
+        status = {'vision_task': str(msg.task)}
+        if msg.task != 'field':
+            status['field'] = None
+        self.web.update_telemetry(status)
+
+    def _on_field(self, msg) -> None:
+        self.web.update_telemetry({'field': {
+            'quality': msg.quality,
+            'reason': msg.reason or msg.hold_reason,
+            'committed': msg.valid and msg.committed,
+            'whole': msg.whole_center.valid,
+            'left': msg.left_center.valid,
+            'right': msg.right_center.valid,
+            'measured_edges': msg.measured_edges,
+        }})
 
     def _on_preview(self, msg) -> None:
         self.web.update_preview_jpeg(bytes(msg.data))

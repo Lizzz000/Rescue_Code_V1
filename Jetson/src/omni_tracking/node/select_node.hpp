@@ -72,7 +72,9 @@ private:
   bool enabled_{false};
   std::optional<recognition::TaskSession> session_;
   // Mission 的状态发布时间与 TaskState 的阶段时间各有水位，不能用一条话题替代另一条。
+  // 任务阶段变化会清空锁定目标，避免伺服恢复后仍被旧 ID 占住。
   std::int64_t mission_stamp_ns_{0};
+  std::optional<std::uint8_t> mission_state_;
   std_msgs::msg::Header last_header_;
   FrameGate frame_gate_;
   rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr tracks_sub_;

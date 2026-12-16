@@ -9,6 +9,7 @@
 #include "omni_mission/field/odometry_calibrator.hpp"
 #include "omni_mission/rules/cargo_policy.hpp"
 #include "omni_mission/rules/roi_verifier.hpp"
+#include "omni_mission/vision/blue_avoidance.hpp"
 
 namespace omni_mission
 {
@@ -79,6 +80,7 @@ struct MissionInput
   std::uint64_t target_seq{0U};
   bool target_valid{false};
   std::string target_class_id;
+  std::string target_track_id;
   double target_norm_x{0.5};
   double target_norm_y{0.5};
 
@@ -99,6 +101,8 @@ struct MissionInput
   // 分割检测序号。确认窗口只统计进入该状态之后的新帧。
   std::uint32_t raw_detections_seq{0U};
   std::vector<NormDetection> raw_detections;
+  // 新一帧分割检测到达后置位；切视觉任务或超时后清除。
+  bool raw_detections_fresh{false};
 };
 
 struct MissionOutput
@@ -165,6 +169,13 @@ struct MissionConfig
   double roi_y{0.66};
   double roi_w{0.30};
   double roi_h{0.32};
+  // 相机投影、车体系夹爪匹配区和运送避障参数。
+  CameraProjection camera{};
+  GripperRegion gripper_region{};
+  bool blue_avoid_enabled{true};
+  double blue_avoid_clearance_m{0.25};
+  double blue_avoid_lookahead_m{1.2};
+  double blue_avoid_min_confidence{0.25};
   double roi_min_confidence{0.25};
   std::uint32_t roi_confirm_frames{3U};
   std::uint32_t roi_min_pass_frames{2U};
@@ -260,6 +271,14 @@ private:
     Retreat = 2U
   };
 
+  enum class SafeStep : std::uint8_t
+  {
+    Approach = 0U,
+    SideStep = 1U,
+    PassBlue = 2U,
+    WaitField = 3U
+  };
+
   enum class GripperWait : std::uint8_t
   {
     Pending = 0U,
@@ -284,12 +303,26 @@ private:
   double arenaFacingYaw() const;
   void patrolGoal(double & x, double & y, double & yaw) const;
   void applyCargoScan(MissionOutput & out, const Pose2D & pose);
-  void servoImage(MissionOutput & out, double ex, double ey, double yaw_err, bool cargo) const;
   double holdYaw(const Pose2D & pose) const;
   void halfGoal(double & x, double & y, double & yaw) const;
   void centerGoal(double & x, double & y, double & yaw) const;
   bool confirmAlignment(std::uint64_t seq, std::uint32_t required);
   bool alignedNorm(double ex, double ey) const;
+
+  void prepareStart(const MissionInput & in, MissionOutput & out);
+  void transitToPile(const MissionInput & in, MissionOutput & out, double yaw_change);
+  void scatterPile(const MissionInput & in, MissionOutput & out, const Pose2D & raw);
+  void searchCargo(const MissionInput & in, MissionOutput & out);
+  void graspCargo(const MissionInput & in, MissionOutput & out);
+  void confirmCargo(const MissionInput & in, MissionOutput & out);
+  void recoverGrasp(const MissionInput & in, MissionOutput & out, const Pose2D & raw);
+  void navigateToSafeZone(const MissionInput & in, MissionOutput & out, double heading);
+  void alignSafeHalf(const MissionInput & in, MissionOutput & out, const Pose2D & raw);
+  void releaseAndRetreat(const MissionInput & in, MissionOutput & out);
+  void realignOdometry(const MissionInput & in, MissionOutput & out, const Pose2D & raw);
+  void returnToCenter(const MissionInput & in, MissionOutput & out);
+  void recoverFault(const MissionInput & in, MissionOutput & out, bool online);
+  void seekFirstSafeZone(const MissionInput & in, MissionOutput & out, double heading);
 
   MissionConfig cfg_;
   OdometryCalibrator calibrator_{};
@@ -297,6 +330,7 @@ private:
   TripPhase trip_phase_{TripPhase::First};
   DropSide drop_side_{DropSide::None};
   std::string locked_cargo_;
+  std::string servo_track_id_;
   std::uint32_t delivered_supply_count_{0U};
   std::uint32_t delivered_total_count_{0U};
   std::uint32_t confirmed_supply_delta_{0U};
@@ -315,6 +349,9 @@ private:
   bool reached_pile_{false};
   double departure_raw_yaw_{0.0};
   int safe_scan_dir_{0};
+  SafeStep safe_step_{SafeStep::Approach};
+  BlueDetour detour_{};
+  std::uint64_t safe_field_seq_{0U};
 
   std::uint32_t gripper_seq_{0U};
   std::uint32_t gripper_attempts_{0U};
@@ -354,6 +391,7 @@ private:
   bool clear_fault_requested_{false};
   bool auto_start_consumed_{false};
   bool latched_software_fault_{false};
+  bool realigning_half_{false};
 };
 
 }  // namespace omni_mission

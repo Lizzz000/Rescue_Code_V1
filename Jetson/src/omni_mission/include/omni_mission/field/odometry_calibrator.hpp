@@ -13,16 +13,13 @@ struct Pose2D
   bool valid{false};
 };
 
-// 把 STM32 原始里程计映射到场地全局坐标。内存里只存二维刚体 (Δx, Δy, Δψ)。
+// 用视觉停靠位求二维刚体变换。旋转只在标定航向时更新。
 class OdometryCalibrator
 {
 public:
   void reset() noexcept
   {
-    dx_ = 0.0;
-    dy_ = 0.0;
-    dpsi_ = 0.0;
-    anchored_ = false;
+    *this = OdometryCalibrator{};
   }
 
   bool anchored() const noexcept { return anchored_; }
@@ -31,34 +28,26 @@ public:
   void anchorFullPose(const Pose2D & raw, const Pose2D & known_arena)
   {
     dpsi_ = wrapAngle(known_arena.yaw_rad - raw.yaw_rad);
-    const double c = std::cos(dpsi_);
-    const double s = std::sin(dpsi_);
-    const double rotated_x = c * raw.x_m - s * raw.y_m;
-    const double rotated_y = s * raw.x_m + c * raw.y_m;
-    dx_ = known_arena.x_m - rotated_x;
-    dy_ = known_arena.y_m - rotated_y;
-    anchored_ = true;
+    cos_yaw_ = std::cos(dpsi_);
+    sin_yaw_ = std::sin(dpsi_);
+    recalibratePosition(raw, known_arena.x_m, known_arena.y_m);
   }
 
   // 保持当前 Δψ（信任 IMU），只平移，使当前原始位姿落到已知场地坐标。
   void recalibratePosition(const Pose2D & raw, double known_arena_x, double known_arena_y)
   {
-    const double c = std::cos(dpsi_);
-    const double s = std::sin(dpsi_);
-    dx_ = known_arena_x - (c * raw.x_m - s * raw.y_m);
-    dy_ = known_arena_y - (s * raw.x_m + c * raw.y_m);
+    dx_ = known_arena_x - (cos_yaw_ * raw.x_m - sin_yaw_ * raw.y_m);
+    dy_ = known_arena_y - (sin_yaw_ * raw.x_m + cos_yaw_ * raw.y_m);
     anchored_ = true;
   }
 
   Pose2D toArenaPose(const Pose2D & raw) const
   {
     Pose2D arena;
-    const double c = std::cos(dpsi_);
-    const double s = std::sin(dpsi_);
-    arena.x_m = c * raw.x_m - s * raw.y_m + dx_;
-    arena.y_m = s * raw.x_m + c * raw.y_m + dy_;
+    arena.x_m = cos_yaw_ * raw.x_m - sin_yaw_ * raw.y_m + dx_;
+    arena.y_m = sin_yaw_ * raw.x_m + cos_yaw_ * raw.y_m + dy_;
     arena.yaw_rad = wrapAngle(raw.yaw_rad + dpsi_);
-    arena.valid = raw.valid;
+    arena.valid = anchored_ && raw.valid;
     return arena;
   }
 
@@ -78,6 +67,8 @@ private:
   double dx_{0.0};
   double dy_{0.0};
   double dpsi_{0.0};
+  double cos_yaw_{1.0};
+  double sin_yaw_{0.0};
   bool anchored_{false};
 };
 

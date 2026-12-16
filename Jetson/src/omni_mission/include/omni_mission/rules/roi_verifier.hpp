@@ -1,6 +1,6 @@
 #pragma once
 
-// 夹爪 ROI 确认。只看本帧归一化检测，不访问 ROS，也不推进任务状态。
+// 夹爪 ROI 确认。只看本帧检测，不访问 ROS，也不推进任务状态。
 
 #include <cmath>
 #include <cstdint>
@@ -10,6 +10,7 @@
 #include "omni_interfaces/common/core/cargo.hpp"
 #include "omni_interfaces/common/core/recognition.hpp"
 #include "omni_mission/rules/cargo_policy.hpp"
+#include "omni_mission/vision/camera_projection.hpp"
 
 namespace omni_mission
 {
@@ -32,13 +33,22 @@ struct RoiVerdict
   const char * reason{nullptr};
 };
 
+// 夹爪在车体系下的有效范围。入口由图像投影到物块中心高度后匹配。
+struct GripperRegion
+{
+  double x_min_m{0.08};
+  double x_max_m{0.20};
+  double half_width_m{0.045};
+};
+
 struct RoiVerifier
 {
-  // 目标类（绿/黑/橙）只看框中心是否落在窗口内。
-  // 蓝块和未知类只要中心在窗口内，或与窗口的交集占自身面积达到 25%，就算进爪。
+  // 目标类（绿/黑/橙）必须同时在像素窗口内且投影落在物理夹区；蓝/未知沿用原像素窗口判定。
   static RoiVerdict verifyGripperRoi(
     const std::vector<NormDetection> & detections,
     const NormalizedRoi & roi,
+    const CameraProjection & camera,
+    const GripperRegion & gripper,
     double min_confidence,
     const CargoIds & ids,
     TripPhase trip_phase,
@@ -58,13 +68,19 @@ struct RoiVerifier
         det.cy >= roi.y && det.cy <= roi.y + roi.height;
       const bool target_class = det.class_id == ids.green || det.class_id == ids.black ||
         det.class_id == ids.orange;
-      bool inside = false;
       if (target_class) {
-        inside = center_inside;
-      } else if (center_inside || overlapRatio(det, roi) >= 0.25) {
-        inside = true;
-      }
-      if (!inside) {
+        if (!center_inside) {
+          continue;
+        }
+        double body_x = 0.0;
+        double body_y = 0.0;
+        if (!camera.imageToBody(det.cx, det.cy, body_x, body_y) ||
+          body_x < gripper.x_min_m || body_x > gripper.x_max_m ||
+          std::fabs(body_y) > gripper.half_width_m)
+        {
+          continue;
+        }
+      } else if (!center_inside && overlapRatio(det, roi) < 0.25) {
         continue;
       }
       if (det.class_id == ids.green) {

@@ -73,6 +73,7 @@ class MockChassis:
         self.gripper_done_s: float | None = None
         self.last_gripper_command = None
         self.gripper_start_s = 0.0
+        self.gripper_start_deg = 0.0
         self.now_s = 0.0
 
     def telemetry(self, now_ms: int) -> bytes:
@@ -136,6 +137,7 @@ class MockChassis:
             return self._ack(self.gripper_state)
         self.last_gripper_command = command
         self.gripper_start_s = self.now_s
+        self.gripper_start_deg = self.gripper_pos_deg
         self.gripper_req_id = int(frame['req_id'])
         self.gripper_action = int(frame['action'])
         if self.gripper_action > 3:
@@ -248,7 +250,7 @@ def self_test() -> None:
     print('mock_stm32_chassis self-test PASSED')
 
 
-def serve_pty() -> int:
+def serve_pty(gazebo_imu=False) -> int:
     try:
         import os
         import pty
@@ -266,6 +268,22 @@ def serve_pty() -> int:
         pass
     print(os.ttyname(slave), flush=True)
     chassis = MockChassis()
+    imu_start = None
+    imu_yaw = None
+    if gazebo_imu:
+        from gz.msgs10.imu_pb2 import IMU
+        from gz.transport13 import Node
+
+        def receive_imu(msg):
+            nonlocal imu_start, imu_yaw
+            q = msg.orientation
+            yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+            if imu_start is None:
+                imu_start = yaw
+            imu_yaw = _wrap_angle(yaw - imu_start)
+
+        transport = Node()
+        transport.subscribe(IMU, '/rescue/imu', receive_imu)
     last = time.monotonic()
     chassis.now_s = last
     next_telem = last
@@ -281,12 +299,19 @@ def serve_pty() -> int:
                 if reply:
                     os.write(master, reply)
             chassis.integrate(min(0.05, max(0.0, mono - last)))
+            if imu_yaw is not None:
+                chassis.yaw = imu_yaw
+            if gazebo_imu and chassis.gripper_state == 1:
+                fraction = min(1.0, (mono - chassis.gripper_start_s) / GRIPPER_TRAVEL_S)
+                target = -50.0 if chassis.gripper_action == 2 else 0.0
+                chassis.gripper_pos_deg = chassis.gripper_start_deg + fraction * (target - chassis.gripper_start_deg)
             last = mono
             reply = chassis.poll()
             if reply:
                 os.write(master, reply)
             if mono >= next_telem:
-                os.write(master, chassis.telemetry(int(mono * 1000.0)))
+                if not gazebo_imu or imu_yaw is not None:
+                    os.write(master, chassis.telemetry(int(mono * 1000.0)))
                 next_telem = mono + 0.01
     finally:
         os.close(master)
@@ -295,12 +320,13 @@ def serve_pty() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Virtual Rescue_omni chassis on a pseudo serial port')
+    parser.add_argument('--gazebo-imu', action='store_true')
     parser.add_argument('--self-test', action='store_true', help='Memory loopback, no pty')
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    return serve_pty()
+    return serve_pty(args.gazebo_imu)
 
 
 if __name__ == '__main__':

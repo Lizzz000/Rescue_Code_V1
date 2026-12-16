@@ -2,11 +2,15 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GC Rescue Omni Console</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #111827; color: #e5e7eb; margin: 24px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-    .card { background: #1f2937; border-radius: 10px; padding: 16px; }
+    .card { background: #1f2937; border-radius: 10px; padding: 16px; min-width: 0; }
+    #route { color: #93c5fd; font-weight: 600; }
+    #steps { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+    #status { max-height: 24rem; }
     button { margin: 4px; padding: 8px 12px; border-radius: 6px; border: none; cursor: pointer; background: #2563eb; color: #fff; }
     button.danger { background: #dc2626; }
     pre { background: #0f172a; padding: 12px; border-radius: 6px; overflow: auto; }
@@ -32,6 +36,9 @@
       <button onclick="post('/api/mission', {command: 2})">PAUSE</button>
       <button onclick="post('/api/mission', {command: 3})">RESET</button>
       <button onclick="post('/api/mission', {command: 4})">CLEAR_FAULT</button>
+      <p id="route">等待任务状态</p>
+      <h4>最近步骤 · 最新在上</h4>
+      <pre id="steps">—</pre>
     </div>
     <div class="card">
       <h3>实时遥测</h3>
@@ -39,6 +46,7 @@
     </div>
     <div class="card">
       <h3>视觉预览</h3>
+      <p id="vision"></p>
       <img id="preview" alt="preview">
     </div>
   </div>
@@ -101,7 +109,24 @@
     });
     setInterval(async () => {
       const res = await fetch('/api/status');
-      document.getElementById('status').textContent = JSON.stringify(await res.json(), null, 2);
+      const {recent_steps = [], ...status} = await res.json();
+      const side = ['待定', '左半区', '右半区'][status.drop_side] || '待定';
+      const imu = status.imu_ready ? 'IMU 就绪' : 'IMU 未就绪';
+      if (status.departure_zone) {
+        document.getElementById('route').textContent =
+          `${status.departure_zone} → ${status.safe_zone} · ${side} · 已投 ${status.delivered} · ${imu}`;
+      }
+      document.getElementById('steps').textContent =
+        recent_steps.map(([time, step]) => time + '  ' + step).join('\n') || '—';
+      const field = status.field;
+      let vision = status.vision_task === 'field' ? '等待安全区观测' : '物块分割';
+      if (status.vision_task === 'field' && field) {
+        const areas = [field.whole && '整框', field.left && '左区', field.right && '右区'];
+        const seen = field.committed ? areas.filter(Boolean).join(' / ') : '未确认';
+        vision = `${seen} · 实测 ${field.measured_edges}/4 边 · ${field.reason || field.quality}`;
+      }
+      document.getElementById('vision').textContent = vision;
+      document.getElementById('status').textContent = JSON.stringify(status, null, 2);
       document.getElementById('preview').src = '/api/preview.jpg?t=' + Date.now();
     }, 250);
   </script>

@@ -237,6 +237,8 @@ def main() -> int:
             'src/omni_mission/test/host/test_omni_mission.cpp',
             'src/omni_mission/src/rules/cargo_policy.cpp',
             'src/omni_mission/src/fsm/omni_mission_fsm.cpp',
+            'src/omni_mission/src/fsm/cargo_steps.cpp',
+            'src/omni_mission/src/fsm/delivery_steps.cpp',
             '-o', str(mis_exe),
         ], env)
         _run([str(mis_exe)], env)

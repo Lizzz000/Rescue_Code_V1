@@ -1,13 +1,13 @@
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 
-from omni_bringup.config_loader import compile_node_params, load_and_validate
+from omni_bringup.config_loader import compile_node_params, load_and_validate, route_summary
 from omni_bringup.profiles import COMPOSABLE_PLUGINS, PROFILES
 
 
@@ -18,6 +18,9 @@ def _launch_setup(context, *args, **kwargs):
     serial_device = LaunchConfiguration('serial_device').perform(context).strip()
     baudrate_text = LaunchConfiguration('baudrate').perform(context).strip()
     departure_zone = LaunchConfiguration('departure_zone').perform(context).strip()
+    safe_zone = LaunchConfiguration('safe_zone').perform(context).strip()
+    preview = LaunchConfiguration('preview').perform(context) == 'true'
+    auto_start = LaunchConfiguration('auto_start').perform(context)
     config_arg = LaunchConfiguration('config').perform(context).strip()
 
     if profile not in PROFILES:
@@ -25,8 +28,7 @@ def _launch_setup(context, *args, **kwargs):
     roles = PROFILES[profile]
 
     bringup_share = Path(get_package_share_directory('omni_bringup'))
-    desc_share = Path(get_package_share_directory('omni_description'))
-    vision_share = Path(get_package_share_directory('omni_vision'))
+    vision_share = None if preview else Path(get_package_share_directory('omni_vision'))
 
     cfg_path = Path(config_arg) if config_arg else (bringup_share / 'config' / 'robot.yaml')
     compiled = compile_node_params(
@@ -34,14 +36,22 @@ def _launch_setup(context, *args, **kwargs):
         workspace_root=bringup_share,
         vision_share=vision_share,
         departure_zone_override=departure_zone,
+        safe_zone_override=safe_zone,
     )
+    if auto_start:
+        compiled['mission_node']['auto_start'] = auto_start == 'true'
+    route = LogInfo(msg=f"{route_summary(compiled)} | auto_start={compiled['mission_node']['auto_start']}")
+    if preview:
+        return [route]
     # 只有启动参数显式给出非空值时才覆盖 robot.yaml，组合节点和独立节点共用这一份。
     if serial_device:
         compiled['chassis_driver_node']['serial_device'] = serial_device
     if baudrate_text:
         compiled['chassis_driver_node']['baudrate'] = int(baudrate_text)
 
+    desc_share = Path(get_package_share_directory('omni_description'))
     actions = [
+        route,
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(desc_share / 'launch' / 'description.launch.py'))
         ),
@@ -119,6 +129,11 @@ def generate_launch_description():
         DeclareLaunchArgument('serial_device', default_value=''),
         DeclareLaunchArgument('baudrate', default_value=''),
         DeclareLaunchArgument('departure_zone', default_value='',
-                              description='Override match.active_departure_zone'),
+                              description='1..4, zone_1..zone_4 or a color alias'),
+        DeclareLaunchArgument('safe_zone', default_value='', choices=['', 'auto', 'red', 'blue']),
+        DeclareLaunchArgument('auto_start', default_value='', choices=['', 'true', 'false'],
+                              description='false waits for a Start command'),
+        DeclareLaunchArgument('preview', default_value='false', choices=['true', 'false'],
+                              description='Print the route without starting any nodes'),
         OpaqueFunction(function=_launch_setup),
     ])

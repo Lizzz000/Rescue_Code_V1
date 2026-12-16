@@ -30,14 +30,15 @@ struct SelectionPolicy
   double lateral_weight{2.0};
   // 比赛分除以最高类别分，再按此权重降低代价。
   double points_weight{0.60};
-  // 已选目标还在时，新目标必须好过这个余量才更换。
+  // 兼容旧配置保留；锁定目标在合规期间不按该余量更换。
   double switch_margin{0.05};
   // 半径内每个其他货物都增加代价，越靠近增幅越大。
   double crowding_radius{0.15};
   double crowding_weight{1.0};
 };
 
-// 维护上一帧目标 ID 以抑制轻微评分波动；输入只读、无线程，调用方决定阶段和断流重置。
+// 维护锁定目标 ID 与短暂丢失计数；合规期间不因邻块分更高换目标。
+// 输入只读、无线程；调用方决定阶段、资格和断流时重置。
 class TargetSelector
 {
 public:
@@ -62,16 +63,15 @@ public:
    * @return 原输入索引或空值；更新上一目标ID。
    */
   std::optional<std::size_t> select(const RecognitionDetections & input);
-  // 首次运输只保留 first_class。返回资格是否改变，供调用方清理旧帧。
+  // 首次运输只保留 first_class。资格改变时清空锁定目标并返回 true，供调用方清理旧帧。
   bool setLaterTransports(bool later);
-  // 物资类别用规范数字字符串保存。配额到顶后这些类别不再被选，但仍计入拥挤度。
+  // 物资类别用规范数字字符串保存。列表变化时清空锁定目标；配额到顶后这些类别不再被选，但仍计入拥挤度。
   void setSupplyClasses(const std::vector<std::int64_t> & class_ids);
-  // 配额状态变化时返回 true，供调用方清掉旧目标。
+  // 配额状态变化时清空锁定目标并返回 true，供调用方清掉旧目标。
   bool setSupplyQuotaReached(bool reached);
-  // 首趟类别由节点启动校验后传入，须为候选中的规范数字类别串。
+  // 首趟类别由节点启动校验后传入，须为候选中的规范数字类别串；变化时清空锁定目标。
   void setFirstClass(const std::string & class_id);
-  // 清空上一帧选中 ID（并列取舍用），不改变参数。
-  // 上一帧 ID 还用于切换余量判断；重置后按当前安全候选重新择优。
+  // 清空锁定目标与丢失计数，不改变参数；重置后按当前安全候选重新择优。
   void reset();
 
 private:
@@ -84,6 +84,8 @@ private:
    */
   void acceptDetection(
     const RecognitionDetection & detection, SelectionInput & accepted) const;
+  // 清除锁定目标及短暂丢失计数。
+  void clearLock() noexcept {locked_id_.clear(); missed_frames_ = 0U;}
   double image_width_, image_height_, blue_distance_;
   struct CargoClass
   {
@@ -91,9 +93,10 @@ private:
     double points;
   };
   std::vector<CargoClass> candidate_classes_;
-  std::string blue_class_, first_class_{"0"}, previous_id_;
+  std::string blue_class_, first_class_{"0"}, locked_id_;
   std::vector<std::string> supply_classes_;
   SelectionPolicy policy_{};
   bool later_transports_{true};
   bool supply_quota_reached_{false};
+  std::uint32_t missed_frames_{0U};
 };

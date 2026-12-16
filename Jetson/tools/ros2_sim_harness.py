@@ -3,6 +3,7 @@
 
 --self-test 只使用 Python 标准库，在 Windows 上也不导入 rclpy / PyYAML。
 --ros2-closed-loop 在 Linux/WSL2 上拉起 mock_stm32 pty、四个 C++ 节点和本进程里的 ArenaSimNode。
+--gazebo 用 Gazebo Sim 的平面运动和位姿反馈运行同一闭环，--gui 同时显示场地。
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ BRINGUP_ROOT = JETSON_ROOT / 'src' / 'omni_bringup'
 ROBOT_YAML = BRINGUP_ROOT / 'config' / 'robot.yaml'
 SCHEMA_JSON = BRINGUP_ROOT / 'config' / 'schema.json'
 
+# 无参 CameraProjector 的独立自检基准；ROS 闭环由 mission_params 另建同一个相机。
 IMAGE_WIDTH = 1920
 IMAGE_HEIGHT = 1080
 CARGO_TARGET = (0.50, 0.80)
@@ -166,41 +168,74 @@ class OdometryCalibrator:
 
 
 class CameraProjector:
-    """车体坐标到 1920x1080。相机 x 向右、y 向下、z 沿前下方。"""
+    """车体坐标到图像。默认参数是独立自检基准；闭环相机由 mission_params 构造。"""
 
-    def __init__(self) -> None:
-        self.sine = math.sin(CAM_PITCH)
-        self.cosine = math.cos(CAM_PITCH)
+    def __init__(
+        self,
+        image_width: int = IMAGE_WIDTH,
+        image_height: int = IMAGE_HEIGHT,
+        fx: float = FX,
+        fy: float = FY,
+        cx: float = CX,
+        cy: float = CY,
+        cam_x: float = CAM_X,
+        cam_y: float = CAM_Y,
+        cam_z: float = CAM_Z,
+        pitch: float = CAM_PITCH,
+        cargo_height: float = 0.03,
+    ) -> None:
+        self.image_width = float(image_width)
+        self.image_height = float(image_height)
+        self.fx = float(fx)
+        self.fy = float(fy)
+        self.cx = float(cx)
+        self.cy = float(cy)
+        self.cam_x = float(cam_x)
+        self.cam_y = float(cam_y)
+        self.cam_z = float(cam_z)
+        self.cargo_height = float(cargo_height)
+        self.sine = math.sin(pitch)
+        self.cosine = math.cos(pitch)
 
     def cargo_body_point(self):
-        # 块心高出地面 3 cm。反投影到货物目标像素后，正向投影误差小于 1 像素。
-        return self.inverse_ground(CARGO_TARGET[0], CARGO_TARGET[1], 0.03)
+        # 块心所在平面由 camera.cargo_center_height_m 给出，反投影到货物目标像素。
+        return self.inverse_ground(CARGO_TARGET[0], CARGO_TARGET[1], self.cargo_height)
 
     def inverse_ground(self, norm_x: float, norm_y: float, z_plane: float):
-        x_opt = (norm_x * IMAGE_WIDTH - CX) / FX
-        y_opt = (norm_y * IMAGE_HEIGHT - CY) / FY
+        x_opt = (norm_x * self.image_width - self.cx) / self.fx
+        y_opt = (norm_y * self.image_height - self.cy) / self.fy
         direction_x = y_opt * (-self.sine) + self.cosine
         direction_y = -x_opt
         direction_z = y_opt * (-self.cosine) - self.sine
         if abs(direction_z) < 1e-9:
             return None
-        travel = (z_plane - CAM_Z) / direction_z
+        travel = (z_plane - self.cam_z) / direction_z
         if travel <= 0.0:
             return None
-        return (CAM_X + travel * direction_x, travel * direction_y, z_plane)
+        return (
+            self.cam_x + travel * direction_x,
+            self.cam_y + travel * direction_y,
+            z_plane,
+        )
 
     def project_robot(self, x_m: float, y_m: float, z_m: float):
-        point_x = x_m - CAM_X
-        point_y = y_m - CAM_Y
-        point_z = z_m - CAM_Z
+        point_x = x_m - self.cam_x
+        point_y = y_m - self.cam_y
+        point_z = z_m - self.cam_z
         optical_x = -point_y
         optical_y = -self.sine * point_x - self.cosine * point_z
         optical_z = self.cosine * point_x - self.sine * point_z
         if optical_z <= 1e-4:
             return None
-        pixel_u = FX * optical_x / optical_z + CX
-        pixel_v = FY * optical_y / optical_z + CY
-        return (pixel_u / IMAGE_WIDTH, pixel_v / IMAGE_HEIGHT, pixel_u, pixel_v, optical_z)
+        pixel_u = self.fx * optical_x / optical_z + self.cx
+        pixel_v = self.fy * optical_y / optical_z + self.cy
+        return (
+            pixel_u / self.image_width,
+            pixel_v / self.image_height,
+            pixel_u,
+            pixel_v,
+            optical_z,
+        )
 
     def project_world(self, point, pose):
         robot = world_to_robot(point, pose)
@@ -211,11 +246,29 @@ class CameraProjector:
         if image is None:
             return None
         _, _, u, v, depth = image
-        size = max(8.0, FX * 0.05 / depth)
+        size = max(8.0, self.fx * 0.05 / depth)
         radius = size / 2
-        if u + radius <= 0 or u - radius >= IMAGE_WIDTH or v + radius <= 0 or v - radius >= IMAGE_HEIGHT:
+        if (u + radius <= 0 or u - radius >= self.image_width or
+                v + radius <= 0 or v - radius >= self.image_height):
             return None
         return u, v, size
+
+
+def camera_from_mission_params(params) -> CameraProjector:
+    """用 mission_node 实收参数构造闭环仿真相机。"""
+    return CameraProjector(
+        image_width=params['image_width'],
+        image_height=params['image_height'],
+        fx=params['camera_fx_px'],
+        fy=params['camera_fy_px'],
+        cx=params['camera_cx_px'],
+        cy=params['camera_cy_px'],
+        cam_x=params['camera_x_m'],
+        cam_y=params['camera_y_m'],
+        cam_z=params['camera_z_m'],
+        pitch=params['camera_pitch_rad'],
+        cargo_height=params['cargo_center_height_m'],
+    )
 
 
 def world_to_robot(point, pose):
@@ -345,8 +398,8 @@ def observation_valid(corners, left_region, right_region, split_line) -> bool:
 class FieldLandmark:
     """安全区内沿固定在场地上。左右区域共用同一条中线，远边在正对时水平。"""
 
-    def __init__(self, own_negative_x: bool) -> None:
-        self.camera = CameraProjector()
+    def __init__(self, own_negative_x: bool, camera: CameraProjector | None = None) -> None:
+        self.camera = camera if camera is not None else CameraProjector()
         sign = -1 if own_negative_x else 1
         far = sign * ZONE_FAR
         near = sign * ZONE_NEAR
@@ -427,7 +480,7 @@ class Referee:
         self, deliveries: int, detail: str, left_half_visits: int = 0, right_half_visits: int = 0
     ) -> None:
         self.mission_deliveries = deliveries
-        # 只有确认分支发出的 odom_realigned 算整框校准成功，超时不算。
+        # 半区和整框均须实际完成视觉校准，超时不算。
         if detail == 'odom_realigned':
             self.saw_realign = True
         if max(left_half_visits, right_half_visits) >= 2:
@@ -559,9 +612,10 @@ def initial_blocks():
 
 
 class ArenaWorld:
-    """真实位姿从遥测速度积分。mock 的原始里程计仍从 (0, 0, 0) 另算。"""
+    """场地真值来自 Gazebo 或本地积分。mock 的原始里程计始终从 (0, 0, 0) 另算。"""
 
     def __init__(self, start_pose, own_negative_x: bool, limits=None) -> None:
+        self.gazebo = None
         self.true_x = start_pose[0]
         self.true_y = start_pose[1]
         self.true_yaw = start_pose[2]
@@ -585,6 +639,7 @@ class ArenaWorld:
         )
         self.releases = []
         self.own_negative_x = own_negative_x
+        # 机械夹位是物理真值，不随视觉相机配置变化。
         cargo = CameraProjector().cargo_body_point()
         self.held_body_x = cargo[0]
         self.last_stamp_ms = None
@@ -637,6 +692,21 @@ class ArenaWorld:
     def _in_corral(self, block: Block) -> bool:
         body = self.world_to_body(block.x, block.y)
         return CORRAL_X[0] <= body[0] <= CORRAL_X[1] and abs(body[1]) <= CORRAL_Y
+
+    def loose_blocks_in_roi(self, camera, params):
+        """仅用于回放，定位画面中仍在爪外的块。"""
+        loose = []
+        cargo_z = camera.cargo_height
+        for block in self.blocks:
+            x, y, _ = self.world_to_body(block.x, block.y)
+            image = camera.project_robot(x, y, cargo_z)
+            if image is None:
+                continue
+            u, v = image[:2]
+            if (params['roi_x'] <= u <= params['roi_x'] + params['roi_w'] and
+                    params['roi_y'] <= v <= params['roi_y'] + params['roi_h']):
+                loose.append({'class_id': block.class_id, 'body_m': [x, y], 'image_norm': [u, v]})
+        return loose
 
     def _scatter(self, dt: float) -> None:
         if self.state_name != 'SCATTER_PILE':
@@ -719,7 +789,7 @@ class ArenaWorld:
         self.blocks = kept
         self.held.extend(block.class_id for block in caught)
 
-    def _release(self) -> None:
+    def _release(self, measured=None) -> None:
         if not self.held:
             return
         held = list(self.held)
@@ -730,10 +800,12 @@ class ArenaWorld:
         landings = []
         count = len(self.held)
         for index, class_id in enumerate(self.held):
-            offset_y = (index - (count - 1) / 2.0) * 0.05
-            world_x, world_y = self.body_to_world(0.22, offset_y)
-            block = Block(world_x, world_y, class_id)
-            self.blocks.append(block)
+            if measured is None:
+                offset_y = (index - (count - 1) / 2.0) * 0.05
+                world_x, world_y = self.body_to_world(0.22, offset_y)
+                self.blocks.append(Block(world_x, world_y, class_id))
+            else:
+                world_x, world_y = measured[index]
             inside = in_supply_zone(world_x, world_y, self.own_negative_x)
             correct = is_delivery and inside and self.referee.correct_half(class_id, world_y)
             landings.append({
@@ -746,7 +818,8 @@ class ArenaWorld:
                 self.referee.violate(
                     'WRONG_HALF', f'class {class_id} landed in the wrong half', context)
         self.held = []
-        self._clamp_blocks()
+        if measured is None:
+            self._clamp_blocks()
         self.referee.observe_release(held, correct_landings, kind, context)
         self.releases.append({
             'state': self.state_name,
@@ -778,23 +851,69 @@ class ArenaWorld:
         if dt > 0.0:
             old_x, old_y = self.true_x, self.true_y
             self.elapsed_s += dt
-            self.true_x, self.true_y, self.true_yaw = integrate_twist(
-                self.true_x, self.true_y, self.true_yaw, vx, vy, wz, dt)
-            self._apply_slip(vx, wz, dt)
-            self.true_x = clamp(self.true_x, -POSE_CLAMP_M, POSE_CLAMP_M)
-            self.true_y = clamp(self.true_y, -POSE_CLAMP_M, POSE_CLAMP_M)
+            if self.gazebo is not None:
+                self.true_x, self.true_y, self.true_yaw = self.gazebo.step(vx, vy, wz, self.gripper_deg)
+            else:
+                self.true_x, self.true_y, self.true_yaw = integrate_twist(
+                    self.true_x, self.true_y, self.true_yaw, vx, vy, wz, dt)
+                self._apply_slip(vx, wz, dt)
+                self.true_x = clamp(self.true_x, -POSE_CLAMP_M, POSE_CLAMP_M)
+                self.true_y = clamp(self.true_y, -POSE_CLAMP_M, POSE_CLAMP_M)
             self.distance_m += math.hypot(self.true_x - old_x, self.true_y - old_y)
             if self.center_error_m is not None:
                 self.max_radius_m = max(self.max_radius_m, math.hypot(self.true_x, self.true_y))
             if self.first_search_start_s is not None and self.first_search_duration_s is None:
                 self.first_search_rotation_rad += abs(wz) * dt
                 self.first_search_turn_rad += wz * dt
-            self._scatter(dt)
-            self._separate_robot()
-            self._clamp_blocks()
-        self.update_gripper()
+            if self.gazebo is not None and self.gazebo.wheel_geometry:
+                self.observe_physical_blocks(self.gazebo.blocks)
+            else:
+                self._scatter(dt)
+                self._separate_robot()
+                self._clamp_blocks()
+                self.update_gripper()
         self.referee.observe_robot(
             self.true_x, self.true_y, vx, vy, wz, dt, self._violation_context())
+
+    def observe_physical_blocks(self, positions):
+        # 真值只供裁判、日志和回放。夹持靠碰撞维持，严禁重设物块位姿。
+        closed = self.gripper_deg <= GRIPPER_CLOSED_DEG
+        if self._gripper_closed and not closed:
+            self._release([positions[name][:2] for name in self.gripped_names])
+        self._gripper_closed = closed
+        self.blocks = []
+        self.gripped_names = []
+        self.held = []
+        for name, (x, y, z) in positions.items():
+            kind = name.split('_')[1]
+            forward, left, _ = self.world_to_body(x, y)
+            if closed and 0.17 <= forward <= 0.27 and abs(left) < 0.045 and z < 0.08:
+                self.gripped_names.append(name)
+                self.held.append(kind)
+            else:
+                self.blocks.append(Block(x, y, kind))
+        self.referee.observe_blocks(self.blocks, self._violation_context())
+
+
+def calibrate_physical_camera(compiled):
+    # 仿真按同一视场降采样，内参与任务、选目标节点的像素尺寸一起缩放。
+    params = compiled['mission_node']
+    width, height = params['image_width'] // 2, params['image_height'] // 2
+    compiled['detect_node'].update(camera_width=width, camera_height=height)
+    compiled['select_node'].update(image_width=width, image_height=height)
+    params.update(image_width=width, image_height=height,
+                  camera_fx_px=params['camera_fx_px']/2, camera_fy_px=params['camera_fy_px']/2,
+                  camera_x_m=0.115, camera_cx_px=width/2, camera_cy_px=height/2,
+                  gripper_roi_x_min_m=0.17, gripper_roi_x_max_m=0.27)
+    # 闭爪前缘在 0.27 m，先停在块前张爪，再推进至夹口中心。
+    approach = 0.32
+    params['grasp_advance_duration_s'] = (approach - 0.217) / params['grasp_advance_speed_mps']
+    camera = camera_from_mission_params(params)
+    for target, distance, height in [('cargo', approach, 0.028), ('whole', 0.52, 0),
+                                     ('left_half', 0.52, 0), ('right_half', 0.52, 0)]:
+        u, v = camera.project_robot(distance, 0, height)[:2]
+        params[target + '_target_x'] = u
+        params[target + '_target_y'] = v
 
 
 def format_ros_scalar(value):
@@ -844,19 +963,16 @@ def import_config_loader():
     return load_and_validate, compile_node_params
 
 
-def compiled_params(zone: str, serial_device: str | None = None) -> dict:
+def compiled_params(zone: str, serial_device: str | None = None, safe_zone: str = '') -> dict:
     load_and_validate, compile_node_params = import_config_loader()
     compiled = compile_node_params(
         load_and_validate(ROBOT_YAML, SCHEMA_JSON),
         workspace_root=JETSON_ROOT,
         departure_zone_override=zone,
+        safe_zone_override=safe_zone,
     )
     if serial_device is not None:
         compiled['chassis_driver_node']['serial_device'] = serial_device
-    # robot.yaml 里 tracking.*.reset_timeout_s 就是 1.0。仿真不改看门狗超时。
-    for node_name in ('track_node', 'select_node'):
-        if compiled[node_name].get('reset_timeout_s') != 1.0:
-            compiled[node_name]['reset_timeout_s'] = 1.0
     return compiled
 
 
@@ -1111,8 +1227,8 @@ def test_camera_and_field() -> None:
     expect(CORRAL_X[0] <= cargo[0] <= CORRAL_X[1] and abs(cargo[1]) <= CORRAL_Y, 'grasp outside gripper')
     origin = (0.0, 0.0, 0.0)
     expect(camera.cargo_box(cargo, origin) is not None, 'held block out of view')
-    expect(camera.cargo_box((0.3, 1.0, 0.03), origin) is None, 'off-screen box admitted')
-    expect(camera.cargo_box((-0.5, 0.0, 0.03), origin) is None, 'rear box admitted')
+    expect(camera.cargo_box((0.3, 1.0, camera.cargo_height), origin) is None, 'off-screen box admitted')
+    expect(camera.cargo_box((-0.5, 0.0, camera.cargo_height), origin) is None, 'rear box admitted')
 
     def center_error(corners, pose, target):
         image = landmark.project_corners(corners, pose)
@@ -1253,6 +1369,12 @@ def test_referee() -> None:
 def test_params_yaml() -> None:
     compiled = compiled_params('zone_1', serial_device='/tmp/rescue_omni_pty')
     mission = compiled['mission_node']
+    world = ArenaWorld((0.0, 0.0, 0.0), True)
+    world.blocks = [Block(0.16, 0, CLASS_BLACK), Block(0.201194, 0.000532, CLASS_BLACK)]
+    world._capture()
+    loose = world.loose_blocks_in_roi(camera_from_mission_params(mission), mission)
+    expect(world.held == [CLASS_BLACK] and len(loose) == 1, 'outside black block missing from ROI trace')
+    expect(abs(loose[0]['image_norm'][1] - 0.686) < 0.001, 'outside black projection changed')
     expect(abs(mission['start_x_m'] - ZONE1_START[0]) < 1e-9, 'zone_1 start x')
     expect(abs(mission['start_y_m'] - ZONE1_START[1]) < 1e-9, 'zone_1 start y')
     expect(abs(mission['start_yaw_rad'] - ZONE1_START[2]) < 1e-9, 'zone_1 start yaw')
@@ -1285,6 +1407,69 @@ def test_params_yaml() -> None:
     expect(layout.as_posix().endswith('omni_tracking/lib/omni_tracking/tracking_node'), layout.as_posix())
 
 
+def test_config_camera() -> None:
+    mission = dict(compiled_params('zone_1')['mission_node'])
+    full = camera_from_mission_params(mission)
+    point = (0.16, 0.0, full.cargo_height)
+    full_image = full.project_robot(*point)
+    expect(full_image is not None, 'configured camera missed test point')
+
+    half_mission = dict(mission)
+    half_mission['image_width'] = mission['image_width'] // 2
+    half_mission['image_height'] = mission['image_height'] // 2
+    for key in ('camera_fx_px', 'camera_fy_px', 'camera_cx_px', 'camera_cy_px'):
+        half_mission[key] = mission[key] / 2.0
+    half = camera_from_mission_params(half_mission)
+    half_image = half.project_robot(*point)
+    expect(half_image is not None, 'half-resolution camera missed test point')
+    expect(abs(half_image[2] - full_image[2] / 2.0) < 1e-9,
+           f'half-resolution pixel u {half_image[2]} vs {full_image[2]}')
+    expect(abs(half_image[3] - full_image[3] / 2.0) < 1e-9,
+           f'half-resolution pixel v {half_image[3]} vs {full_image[3]}')
+    expect(abs(half_image[0] - full_image[0]) < 1e-12 and
+           abs(half_image[1] - full_image[1]) < 1e-12,
+           'normalized point changed with image size')
+
+    height_mission = dict(mission)
+    height_mission['cargo_center_height_m'] = float(mission['cargo_center_height_m']) + 0.02
+    height_camera = camera_from_mission_params(height_mission)
+    expect(abs(height_camera.cargo_height - height_mission['cargo_center_height_m']) < 1e-12,
+           'cargo center height not passed to camera')
+
+    # 非零相机横偏：反投影需带回 cam_y，正逆投影才能闭合。
+    shifted_mission = dict(mission)
+    shifted_mission['camera_y_m'] = float(mission['camera_y_m']) + 0.04
+    shifted = camera_from_mission_params(shifted_mission)
+    base_cargo = full.cargo_body_point()
+    shifted_cargo = shifted.cargo_body_point()
+    expect(abs((shifted_cargo[1] - base_cargo[1]) - 0.04) < 1e-9,
+           'inverse projection missed camera_y_m')
+    cargo_image = shifted.project_robot(*shifted_cargo)
+    expect(cargo_image is not None and
+           abs(cargo_image[0] - CARGO_TARGET[0]) < 1e-9 and
+           abs(cargo_image[1] - CARGO_TARGET[1]) < 1e-9,
+           'shifted camera cargo round-trip failed')
+
+    ground = shifted.inverse_ground(0.5, 0.8, 0.0)
+    expect(ground is not None, 'ground inverse failed with lateral offset')
+    ground_image = shifted.project_robot(*ground)
+    expect(ground_image is not None and
+           abs(ground_image[0] - 0.5) < 1e-9 and
+           abs(ground_image[1] - 0.8) < 1e-9,
+           'ground inverse/forward mismatch')
+    recovered = shifted.inverse_ground(ground_image[0], ground_image[1], 0.0)
+    expect(recovered is not None and
+           abs(recovered[0] - ground[0]) < 1e-9 and
+           abs(recovered[1] - ground[1]) < 1e-9,
+           'ground round-trip lost camera_y_m')
+
+    landmark = FieldLandmark(True, half)
+    expect(landmark.camera is half, 'field landmark did not share configured camera')
+    world = ArenaWorld((0.0, 0.0, 0.0), True)
+    expect(abs(world.held_body_x - CameraProjector().cargo_body_point()[0]) < 1e-12,
+           'visual camera changed mechanical gripper position')
+
+
 def test_violation_context() -> None:
     world = ArenaWorld((0.0, 0.0, 0.0), True)
     world.blocks = [Block(-1.20, 0.0, CLASS_BLUE)]
@@ -1308,6 +1493,7 @@ def run_self_test() -> None:
     test_camera_and_field()
     test_referee()
     test_params_yaml()
+    test_config_camera()
     test_violation_context()
     print('ros2_sim_harness self-test PASSED')
 
@@ -1317,6 +1503,7 @@ def run_closed_loop(args) -> int:
     procs = []
     node = None
     rclpy_mod = None
+    gazebo = None
     temp_dir = None
     trace_file = None
     trace = None
@@ -1381,8 +1568,12 @@ def run_closed_loop(args) -> int:
 
         mock_script = JETSON_ROOT / 'tools' / 'mock_stm32_chassis.py'
         mock_log = open(work / 'mock_stm32.log', 'w', encoding='utf-8')
+        mock_command = [sys.executable, str(mock_script)]
+        if args.onnx:
+            mock_command.append('--gazebo-imu')
+            env['GZ_PARTITION'] = f'rescue_physics_{os.getpid()}'
         mock = subprocess.Popen(
-            [sys.executable, str(mock_script)],
+            mock_command,
             stdout=subprocess.PIPE,
             stderr=mock_log,
             env=env,
@@ -1394,22 +1585,15 @@ def run_closed_loop(args) -> int:
         if not pty_path.startswith('/'):
             raise RuntimeError(f'mock printed {pty_path!r}, expected a PTY path')
 
-        params = compiled_params(args.zone, serial_device=pty_path)
+        params = compiled_params(args.zone, serial_device=pty_path, safe_zone=args.safe_zone)
         mission_params = params['mission_node']
+        if args.onnx:
+            calibrate_physical_camera(params)
+        timeout_s = args.timeout_s
+        if timeout_s is None:
+            timeout_s = mission_params['match_duration_s'] + 15.0 if args.full_match else 85.0
         yaml_path = work / 'ros_params.yaml'
         yaml_path.write_text(format_ros_params_yaml(params), encoding='utf-8', newline='\n')
-
-        for node_name, path, role_args in resolved:
-            log_handle = open(work / f'{node_name}.log', 'w', encoding='utf-8')
-            command = [str(path), *role_args, '--ros-args', '--params-file', str(yaml_path)]
-            procs.append(subprocess.Popen(
-                command,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                env=env,
-                cwd=str(JETSON_ROOT),
-                **popen_kwargs,
-            ))
 
         start_pose = (
             float(mission_params['start_x_m']),
@@ -1421,7 +1605,8 @@ def run_closed_loop(args) -> int:
             float(mission_params['safe_zone_y_m']),
             float(mission_params['safe_zone_yaw_rad']),
         )
-        landmark = FieldLandmark(safe_pose[0] < 0.0)
+        camera = camera_from_mission_params(mission_params)
+        landmark = FieldLandmark(safe_pose[0] < 0.0, camera)
         limits = {
             'max_targets_per_trip': int(mission_params['max_targets_per_trip']),
             'max_supply_count': int(mission_params['max_supply_count']),
@@ -1429,6 +1614,36 @@ def run_closed_loop(args) -> int:
             'first_trip_single_green': bool(mission_params['first_trip_single_green']),
         }
         world = ArenaWorld(start_pose, safe_pose[0] < 0.0, limits)
+        if args.gazebo:
+            from gazebo_backend import GazeboBackend
+            from gazebo_world import cargo_poses, write_world
+            scene = work / 'rescue_field.sdf'
+            write_world(scene, world, mission_params if args.onnx else None)
+            driver = params['chassis_driver_node']
+            wheels = (driver['chassis_radius_m'], driver['wheel_radius_m']) if args.onnx else None
+            gazebo = GazeboBackend(scene, work, gui=args.gui, wheel_geometry=wheels,
+                                    partition=env.get('GZ_PARTITION') if args.onnx else None)
+            world.gazebo = gazebo
+            if args.onnx:
+                world.held_body_x = 0.217
+                resolved.append(('gazebo_vision', Path(args.vision_bin).resolve(),
+                                 [str(Path(args.onnx).resolve()), str(work)]))
+            elif args.gui:
+                display = subprocess.Popen(
+                    [sys.executable, str(JETSON_ROOT / 'tools' / 'gazebo_world.py')],
+                    stdin=subprocess.PIPE, text=True, bufsize=1,
+                    env=dict(env, GZ_PARTITION=gazebo.partition), **popen_kwargs,
+                )
+                procs.append(display)
+
+        # 等场地位姿就绪再启动自动比赛，避免 Gazebo 加载时间吃掉出发直行段。
+        for node_name, path, role_args in resolved:
+            command = [str(path), *role_args, '--ros-args', '--params-file', str(yaml_path)]
+            with (work / f'{node_name}.log').open('w', encoding='utf-8') as log_handle:
+                procs.append(subprocess.Popen(
+                    command, stdout=log_handle, stderr=subprocess.STDOUT,
+                    env=env, cwd=str(JETSON_ROOT), **popen_kwargs,
+                ))
         if report_dir is not None:
             (work / 'events.jsonl').write_text('', encoding='utf-8')
             trace_file = (work / 'trajectory.csv').open('w', newline='', encoding='utf-8')
@@ -1470,18 +1685,35 @@ def run_closed_loop(args) -> int:
                 self.task_stamp = None
                 self.last_stamp = None
                 self.arena_pose = ('', '', '')
+                self.last_blocks = None
+                self.last_display = None
                 self.trip_phase = 0
                 self.started = time.monotonic()
+                if gazebo is not None:
+                    self.gazebo_start_s = gazebo.sim_time_s
                 self.summary = dict(summary)
                 self.exit_code = 1
                 self.finished = False
                 self.create_subscription(ChassisTelemetry, '/chassis/telemetry', self._on_telemetry, telemetry_qos)
                 self.create_subscription(MissionStatus, '/mission/status', self._on_status, status_qos)
-                self.det_pub = self.create_publisher(Detection2DArray, '/detect_node/seg/detections', sensor_qos)
-                self.field_pub = self.create_publisher(FieldObservation, '/detect_node/field/results', sensor_qos)
+                if not args.onnx:
+                    self.det_pub = self.create_publisher(Detection2DArray, '/detect_node/seg/detections', sensor_qos)
+                    self.field_pub = self.create_publisher(FieldObservation, '/detect_node/field/results', sensor_qos)
+                if report_dir:
+                    self.last_target_id = ''
+                    self.create_subscription(Detection2DArray, mission_params['target_topic'],
+                                             self._on_target, sensor_qos)
                 self.task_pub = self.create_publisher(VisionTaskState, '/detect_node/active_task', task_qos)
                 self.create_service(SetBool, '/detect_node/set_field', self._on_set_field)
                 self.create_timer(0.05, self._tick)
+
+            def _on_target(self, msg):
+                target = msg.detections[0] if msg.detections else None
+                track_id = target.id if target else ''
+                if track_id != self.last_target_id:
+                    self._log_event('target', previous=self.last_target_id, track=track_id,
+                                    state=world.state_name)
+                    self.last_target_id = track_id
 
             def _on_set_field(self, request, response):
                 # 与 detect_node 一样：只有任务真的切换才增加 epoch，重复请求不会清掉跟踪。
@@ -1560,6 +1792,9 @@ def run_closed_loop(args) -> int:
                     int(msg.delivered_total_count), msg.detail,
                     int(msg.left_half_visits), int(msg.right_half_visits))
                 if (state_name, msg.detail) != (self.world.state_name, self.world.detail):
+                    if report_dir and state_name == 'CONFIRM_CARGO_ROI' and state_name != self.world.state_name:
+                        self._log_event('roi', held=world.held,
+                                        loose=world.loose_blocks_in_roi(landmark.camera, mission_params))
                     self._log_event(
                         'state', state=state_name, detail=msg.detail, task=self.task,
                         pose=[self.world.true_x, self.world.true_y, self.world.true_yaw],
@@ -1574,12 +1809,14 @@ def run_closed_loop(args) -> int:
                 array.header.stamp = stamp
                 array.header.frame_id = 'camera_optical_frame'
                 pose = (self.world.true_x, self.world.true_y, self.world.true_yaw)
+                # 爪外/爪内块心投影都使用相机的 cargo 中心平面；机械夹位 held_body_x 不变。
+                cargo_z = self.landmark.camera.cargo_height
                 samples = []
                 for index, block in enumerate(self.world.blocks):
-                    samples.append((f'b{index}', block.class_id, (block.x, block.y, 0.03)))
+                    samples.append((f'b{index}', block.class_id, (block.x, block.y, cargo_z)))
                 for index, class_id in enumerate(self.world.held):
                     offset_y = (index - (len(self.world.held) - 1) / 2.0) * 0.04
-                    body = (self.world.held_body_x, offset_y, 0.03)
+                    body = (self.world.held_body_x, offset_y, cargo_z)
                     samples.append((f'h{index}', class_id, robot_to_world(body, pose)))
                 for det_id, class_id, point in samples:
                     box = self.landmark.camera.cargo_box(point, pose)
@@ -1653,7 +1890,11 @@ def run_closed_loop(args) -> int:
                     return
                 self.finished = True
                 self.summary = {
-                    'zone': args.zone,
+                    'zone': mission_params['active_departure_zone'],
+                    'safe_zone': 'red' if self.world.own_negative_x else 'blue',
+                    'last_state': self.world.state_name,
+                    'last_detail': self.world.detail,
+                    'elapsed_s': round(time.monotonic() - self.started, 3),
                     'deliveries': self.world.referee.deliveries,
                     'mission_deliveries': self.world.referee.mission_deliveries,
                     'releases': self.world.releases,
@@ -1673,6 +1914,10 @@ def run_closed_loop(args) -> int:
                     'max_stationary_s': self.world.referee.max_stationary_s,
                     'passed': passed,
                 }
+                if gazebo is not None:
+                    sim_elapsed = gazebo.sim_time_s - self.gazebo_start_s
+                    self.summary['gazebo_elapsed_s'] = round(sim_elapsed, 3)
+                    self.summary['gazebo_real_time_factor'] = round(sim_elapsed / (time.monotonic() - self.started), 4)
                 self.exit_code = 0 if passed else 1
 
             def _tick(self) -> None:
@@ -1680,9 +1925,20 @@ def run_closed_loop(args) -> int:
                     return
                 now = time.monotonic()
                 self.world.wall_elapsed_s = now - self.started
+                if args.gui and not args.onnx:
+                    poses = list(cargo_poses(world))
+                    if poses != self.last_display:
+                        display.stdin.write(json.dumps(poses) + '\n')
+                        self.last_display = poses
+                if report_dir:
+                    # 回放按相机节拍记录变化，物块坐标为场地真值，不参与任务判断。
+                    blocks = [(b.class_id, round(b.x, 3), round(b.y, 3)) for b in world.blocks]
+                    if blocks != self.last_blocks:
+                        self._log_event('blocks', positions=blocks, held=world.held)
+                        self.last_blocks = blocks
                 self._publish_task()
                 stamp = self._stamp()
-                if stamp is not None:
+                if stamp is not None and not args.onnx:
                     if self.task == 'field':
                         self._publish_field(stamp)
                     else:
@@ -1692,10 +1948,11 @@ def run_closed_loop(args) -> int:
                     and self.trip_phase == MissionStatus.TRIP_SUBSEQUENT
                 )
                 dead = [proc.args[0] for proc in procs if proc.poll() not in (None, 0)]
-                if passed and not dead:
-                    self._finish(True)
+                complete = self.world.state_name == 'MISSION_COMPLETE'
+                if not dead and (complete or (passed and not args.full_match)):
+                    self._finish(passed)
                     return
-                if dead or (now - self.started) >= args.timeout_s:
+                if dead or (now - self.started) >= timeout_s:
                     if dead:
                         self.world.referee.violate(
                             'PROCESS', 'child exited: ' + ', '.join(str(item) for item in dead),
@@ -1721,9 +1978,15 @@ def run_closed_loop(args) -> int:
             rclpy_mod.shutdown()
         for proc in procs:
             _stop_process(proc)
+        if gazebo is not None:
+            gazebo.close()
         if temp_dir is not None:
             import shutil
             shutil.rmtree(temp_dir, ignore_errors=True)
+    summary['motion_backend'] = 'gazebo' if args.gazebo else 'integrated'
+    if args.onnx:
+        summary['motion_backend'] = 'gazebo_wheels'
+        summary['vision_backend'] = 'gazebo_rgb_onnx_field'
     report = json.dumps(summary, ensure_ascii=False, indent=2)
     if report_dir is not None:
         (report_dir / 'summary.json').write_text(report + '\n', encoding='utf-8')
@@ -1735,16 +1998,31 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description='2027 arena ROS 2 simulation harness')
     parser.add_argument('--self-test', action='store_true', help='Run deterministic stdlib tests')
     parser.add_argument('--ros2-closed-loop', action='store_true', help='Launch mock chassis and ROS 2 nodes')
-    parser.add_argument('--zone', default='zone_1')
+    parser.add_argument('--gazebo', action='store_true', help='Run the ROS 2 closed loop with Gazebo Sim')
+    parser.add_argument('--onnx', help='Use Gazebo wheels, contacts, IMU and camera with this YOLO26-seg model')
+    parser.add_argument('--vision-bin', default='build/gazebo_vision/gazebo_vision')
+    parser.add_argument('--gui', action='store_true', help='Show the Gazebo field (implies --gazebo)')
+    parser.add_argument('--zone', default='', help='1..4, zone_1..zone_4 or alias (default: robot.yaml)')
+    parser.add_argument('--safe-zone', default='', choices=('auto', 'red', 'blue'))
+    parser.add_argument('--preview', action='store_true', help='Show effective routes without ROS or hardware')
     parser.add_argument('--min-deliveries', type=int, default=3)
-    parser.add_argument('--timeout-s', type=float, default=85.0)
+    parser.add_argument('--full-match', action='store_true', help='Wait for MISSION_COMPLETE before scoring')
+    parser.add_argument('--timeout-s', type=float, help='Default: 85 s, or match duration + 15 s for --full-match')
     parser.add_argument('--install-prefix', default='/tmp/rescue_omni_colcon/install')
     parser.add_argument('--log-dir', default='')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.gazebo = args.gazebo or args.gui or bool(args.onnx)
+    return args
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.preview:
+        import_config_loader()
+        from omni_bringup.config_loader import route_summary
+        for zone in ([args.zone] if args.zone else ('1', '2', '3', '4')):
+            print(route_summary(compiled_params(zone, safe_zone=args.safe_zone)))
+        return 0
     if args.self_test:
         try:
             run_self_test()
@@ -1752,9 +2030,9 @@ def main(argv=None) -> int:
             print(f'ros2_sim_harness self-test FAILED: {exc}', file=sys.stderr)
             return 1
         return 0
-    if args.ros2_closed_loop:
+    if args.ros2_closed_loop or args.gazebo:
         return run_closed_loop(args)
-    print('specify --self-test or --ros2-closed-loop', file=sys.stderr)
+    print('specify --self-test, --preview, --ros2-closed-loop or --gazebo', file=sys.stderr)
     return 2
 
 

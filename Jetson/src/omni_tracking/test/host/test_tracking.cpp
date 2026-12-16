@@ -99,22 +99,62 @@ TEST(TrackingAdapter, ReusedClassBufferOnlyProcessesCurrentRows)
   EXPECT_TRUE(core.update({}).empty());
 }
 
-TEST(TargetSelection, LargeNumericIdentitiesRetainTieAndSwitchSemantics)
+TEST(TargetSelection, LargeNumericIdentitiesRetainTieAndLockSemantics)
 {
   TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1);
   auto larger = detection(500), smaller = detection(500);
   larger.id = "9007199254740993";
   smaller.id = "9007199254740992";
   smaller.input_index = 1;
+  // 代价相同取数值较小的轨迹 ID。
   EXPECT_EQ(selector.select({larger, smaller}), 1u);
-  // Forty pixels is below the configured .05 normalized switching margin.
+  // 已锁目标不因邻块分数更高而切换；旧 switch_margin 不再决定换目标。
   larger.box.center_y += 40;
   EXPECT_EQ(selector.select({larger, smaller}), 1u);
-  larger.box.center_y += 20;
-  EXPECT_EQ(selector.select({larger, smaller}), 0u);
-  EXPECT_FALSE(selector.select({}));
-  larger.box.center_y = smaller.box.center_y;
+  larger.box.center_y += 60;
   EXPECT_EQ(selector.select({larger, smaller}), 1u);
+  // 连续丢失两帧仍等待旧目标；第三帧解锁并按当前画面选 larger。
+  EXPECT_FALSE(selector.select({}));
+  EXPECT_FALSE(selector.select({}));
+  EXPECT_EQ(selector.select({larger}), 0u);
+  // reset 立即清锁；代价重新相同时仍按较小数值 ID 决胜。
+  larger.box.center_y = smaller.box.center_y;
+  selector.reset();
+  EXPECT_EQ(selector.select({larger, smaller}), 1u);
+}
+
+TEST(TargetSelection, LockedTargetWaitsTwoLostFramesWithoutStaleOutput)
+{
+  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1, {}, {5, 10, 15});
+  const auto green = candidate(0, 500, 800, "0", .95);
+  const auto orange = candidate(1, 500, 800, "3", .95);
+  ASSERT_EQ(selector.select({green}), 0u);
+  // 短暂丢失两帧：返回空目标而不发旧坐标，也不改选分数更高的橙块。
+  EXPECT_FALSE(selector.select({orange}));
+  EXPECT_FALSE(selector.select({orange}));
+  // 旧目标在等待期内回来，锁定保持。
+  EXPECT_EQ(selector.select({green, orange}), 0u);
+  // 重新丢失两帧仍等待；第三帧才解锁并选橙块。
+  EXPECT_FALSE(selector.select({orange}));
+  EXPECT_FALSE(selector.select({orange}));
+  auto orange_alone = orange;
+  orange_alone.input_index = 0;
+  EXPECT_EQ(selector.select({orange_alone}), 0u);
+}
+
+TEST(TargetSelection, BlueBlockingUnlocksImmediatelyAndPhaseResetDropsLock)
+{
+  TargetSelector selector(1000, 1000, .10, {0, 2, 3}, 1, {}, {5, 10, 15});
+  const auto green = candidate(0, 500, 800, "0", .95);
+  const auto orange = candidate(1, 500, 400, "3", .95);
+  const auto blue = candidate(2, 500, 800, "1", .95);
+  ASSERT_EQ(selector.select({green}), 0u);
+  // 锁定目标被蓝块挡住时当帧解锁，可立即选择同一帧中的安全目标。
+  EXPECT_EQ(selector.select({green, orange, blue}), 1u);
+  // 首趟资格切换会立即清掉后续趟次的锁定，不等丢失帧。
+  EXPECT_TRUE(selector.setLaterTransports(false));
+  const auto green_first = candidate(0, 500, 800, "0", .95);
+  EXPECT_EQ(selector.select({green_first}), 0u);
 }
 
 TEST(TargetSelection, BlueObstacleOverridesPreviousIdentityAndTripEligibility)

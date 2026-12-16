@@ -10,5 +10,7 @@
 
 ## 快速开始
 
+- **赛前核对**　在 `Jetson/` 运行 `python tools/ros2_sim_harness.py --preview` 查看四条路线。用 `--zone 2 --safe-zone blue` 单独检查组合，不需要 ROS 或硬件。
+- **分步上车**　构建并加载工作区后运行 `ros2 launch omni_bringup bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false`，核对控制台后按 START。首次上车先按[调参指南](docs/deployment_and_tuning.md)标定相机和夹爪。
 - **Jetson 构建与启动**：进入 `Jetson/` 执行 `colcon build --base-paths src --packages-skip omni_recorder` 与 `ros2 launch omni_bringup bringup.launch.py profile:=autonomy use_composable:=true`。
 - **宿主机测试**：在 `Jetson/` 下运行 `python tools/run_host_tests.py`。

@@ -292,7 +292,9 @@ def _reject_empty_lists(value: Any, path: str) -> None:
             _reject_empty_lists(item, f'{path}.{key}')
 
 
-def _selected_zone(cfg: dict[str, Any], departure_zone_override: str | None) -> tuple[str, dict[str, Any]]:
+def _selected_zone(
+    cfg: dict[str, Any], departure_zone_override: str | None, safe_zone_override: str | None,
+) -> tuple[str, dict[str, Any]]:
     arena = cfg.get('arena', {})
     zones = arena.get('departure_zones', {})
     if not isinstance(zones, dict) or not zones:
@@ -300,11 +302,65 @@ def _selected_zone(cfg: dict[str, Any], departure_zone_override: str | None) -> 
     match = cfg.get('match', {})
     override = (departure_zone_override or '').strip()
     zone_name = override or str(match.get('active_departure_zone', '')).strip()
+    if zone_name in ('1', '2', '3', '4'):
+        zone_name = f'zone_{zone_name}'
     number = ZONE_ALIASES.get(zone_name, zone_name)
     if number not in zones or not isinstance(zones[number], dict):
         available = ', '.join(sorted(str(key) for key in zones))
         raise ConfigError(f"Unknown departure_zone {zone_name!r}, available: {available}")
-    return zone_name, zones[number]
+    start = zones[number]
+    side = (safe_zone_override or '').strip() or match.get('safe_zone', 'auto')
+    if side == 'auto':
+        if 'safe_zone' not in start:  # 旧版档案直接在起点中定义停靠位和颜色。
+            return zone_name, start
+        side = start['safe_zone']
+    targets = arena.get('safe_zones', {})
+    if side not in ('red', 'blue') or side not in targets:
+        raise ConfigError(f'Unknown safe_zone {side!r}. Use auto, red or blue and check arena.safe_zones')
+    return zone_name, {**start, **targets[side], 'use_blue_interior': side == 'blue'}
+
+
+def route_summary(compiled: dict[str, dict[str, Any]]) -> str:
+    """从节点实收参数生成预览。实际搜区转角还会扣除撞散、找块时的转动。"""
+    m = compiled['mission_node']
+    side = 'blue' if compiled['detect_node']['field.use_blue_interior'] else 'red'
+    start_deg = math.degrees(m['start_yaw_rad'])
+    safe_deg = math.degrees(m['safe_zone_yaw_rad'])
+    turn = math.remainder(safe_deg - start_deg, 360.0)
+    return (
+        f"{m['active_departure_zone']} ({m['start_x_m']:+.2f}, {m['start_y_m']:+.2f}) "
+        f"{start_deg:+.1f}° | {m['initial_speed_mps']:.2f} m/s × {m['initial_duration_s']:.2f} s "
+        f"→ {side} ({m['safe_zone_x_m']:+.2f}, {m['safe_zone_y_m']:+.2f}) {safe_deg:.1f}° "
+        f"| 相对起始航向 {turn:+.1f}° (左正右负)"
+    )
+
+
+def _cargo_geometry_params(cfg: dict[str, Any]) -> dict[str, Any]:
+    projection = cfg.get('camera', {}).get('projection', {})
+    roi = cfg['gripper']['roi']
+    avoid = cfg['control'].get('blue_avoid', {})
+    fx, fy, cx, cy = _vec(projection.get('intrinsics_px', [780, 780, 967.392, 540]),
+                          4, 'camera.projection.intrinsics_px')
+    x, y, z = _vec(projection.get('position_m', [0.05, 0, 0.25]), 3, 'camera.projection.position_m')
+    pitch = _as_number(projection.get('pitch_deg', 41.06654546), 'camera.projection.pitch_deg')
+    height = _nonneg(projection.get('cargo_center_height_m', 0.03), 'camera.projection.cargo_center_height_m')
+    near, far = _vec(roi.get('forward_range_m', [0.08, 0.20]), 2, 'gripper.roi.forward_range_m')
+    if fx <= 0 or fy <= 0 or z <= height:
+        raise ConfigError('camera.projection requires positive focal lengths and camera above cargo centers')
+    if near >= far:
+        raise ConfigError('gripper.roi.forward_range_m must be ordered [near, far]')
+    return {
+        'camera_fx_px': fx, 'camera_fy_px': fy, 'camera_cx_px': cx, 'camera_cy_px': cy,
+        'camera_x_m': x, 'camera_y_m': y, 'camera_z_m': z,
+        'camera_pitch_rad': math.radians(pitch),
+        'cargo_center_height_m': height,
+        'gripper_roi_x_min_m': near, 'gripper_roi_x_max_m': far,
+        'gripper_roi_half_width_m': _nonneg(roi.get('half_width_m', 0.045), 'gripper.roi.half_width_m'),
+        'blue_avoid_enabled': bool(avoid.get('enabled', True)),
+        'blue_avoid_clearance_m': _nonneg(avoid.get('clearance_m', 0.25), 'control.blue_avoid.clearance_m'),
+        'blue_avoid_lookahead_m': _nonneg(avoid.get('lookahead_m', 1.2), 'control.blue_avoid.lookahead_m'),
+        'blue_avoid_min_confidence': _nonneg(avoid.get('min_confidence', 0.25), 'control.blue_avoid.min_confidence'),
+    }
 
 
 def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -> dict[str, Any]:
@@ -394,6 +450,7 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'keep_closed_while_moving': bool(gripper.get('keep_closed_while_moving', True)),
         'grasp_advance_speed_mps': _nonneg(gripper.get('grasp_advance_speed_mps', 0.18), 'gripper.grasp_advance_speed_mps'),
         'grasp_advance_duration_s': _nonneg(gripper.get('grasp_advance_duration_s', 0.12), 'gripper.grasp_advance_duration_s'),
+        **_cargo_geometry_params(cfg),
         'roi_enabled': bool(roi.get('enabled', True)),
         'roi_x': roi_xywh[0],
         'roi_y': roi_xywh[1],
@@ -458,6 +515,7 @@ def compile_node_params(
     workspace_root: Path | None = None,
     vision_share: Path | None = None,
     departure_zone_override: str | None = None,
+    safe_zone_override: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     base_dir = workspace_root or Path(__file__).resolve().parents[3]
     serial = cfg.get('serial', {})
@@ -474,7 +532,7 @@ def compile_node_params(
     mission = cfg.get('match', {})
     legacy_mission = cfg.get('mission', {})
     console = cfg.get('console', {})
-    zone_name, zone = _selected_zone(cfg, departure_zone_override)
+    zone_name, zone = _selected_zone(cfg, departure_zone_override, safe_zone_override)
 
     detect_params: dict[str, Any] = {
         'task': str(det.get('task', 'both')),
@@ -495,8 +553,8 @@ def compile_node_params(
         'publish_processed': bool(det.get('publish_processed', False)),
         'raw_max_fps': float(det.get('raw_max_fps', 100.0)),
         'camera_device': str(camera.get('device', '/dev/video0')),
-        'camera_width': int(camera.get('width', 1920)),
-        'camera_height': int(camera.get('height', 1080)),
+        'camera_width': int(camera.get('width', img['width'])),
+        'camera_height': int(camera.get('height', img['height'])),
         'camera_fps': int(camera.get('fps', 120)),
         'camera_brightness': int(det.get('camera_brightness', 175)),
         'camera_fourcc': str(camera.get('fourcc', 'MJPG')),
@@ -559,6 +617,7 @@ def compile_node_params(
         },
         'mission_node': _mission_params(cfg, zone_name, zone),
         'omni_console_node': {
+            'safe_zone': 'blue' if detect_params['field.use_blue_interior'] else 'red',
             'web_host': str(console.get('web_host', '127.0.0.1')),
             'web_port': int(console.get('web_port', 8092)),
         },

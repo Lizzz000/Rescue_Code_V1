@@ -109,23 +109,64 @@ void checkSupplyQuota()
   assert(!selector.select({green, black}).has_value());
 }
 
-// 已选轨迹要一直保留，直到新候选的代价好过 switch_margin。
-void checkSwitchMargin()
+// 已锁且合规的目标不因邻块分更高切换。
+void checkLockedTargetStaysOverBetterNeighbour()
 {
-  auto selector = makeSelector(0.05, false);
+  auto selector = makeSelector(0.05, true);
   selector.setLaterTransports(true);
-  auto larger = makeBox(0, 500, 50, "2");
-  auto smaller = makeBox(1, 500, 50, "2");
-  larger.id = "9007199254740993";
-  smaller.id = "9007199254740992";
-  // 代价相同，取数值较小的轨迹 ID。
-  assert(selector.select({larger, smaller}) == 1u);
-  // 40 像素对应的归一化改进小于 0.05，继续留在原轨迹。
-  larger.box.center_y += 40;
-  assert(selector.select({larger, smaller}) == 1u);
-  // 再近 20 像素后，改进超过 switch_margin，才允许切换。
-  larger.box.center_y += 20;
-  assert(selector.select({larger, smaller}) == 0u);
+  const auto green = makeBox(0, 500, 800, "0");
+  const auto orange = makeBox(1, 500, 800, "3");
+  // 先只有绿块，锁定后即使同位置的橙块分更高也保持绿块。
+  assert(selector.select({green}) == 0u);
+  assert(selector.select({green, orange}) == 0u);
+}
+
+// 短暂丢失两帧只等旧目标且不输出选择；旧目标返回后继续锁定，连续丢失超两帧才解锁。
+void checkLockLostAndPersistentLoss()
+{
+  auto selector = makeSelector(0.05, true);
+  const auto green = makeBox(0, 500, 800, "0");
+  const auto orange = makeBox(1, 500, 800, "3");
+  assert(selector.select({green}) == 0u);
+  // 两帧看不到绿块：不返回任何选择，也不能换成分数更高的橙块。
+  assert(!selector.select({orange}).has_value());
+  assert(!selector.select({orange}).has_value());
+  // 绿块在等待期内回来，仍选绿块。
+  assert(selector.select({green, orange}) == 0u);
+  // 再次短暂丢失重新计数，两帧后第三帧才允许解锁并选橙块。
+  assert(!selector.select({orange}).has_value());
+  assert(!selector.select({orange}).has_value());
+  auto orange_alone = orange;
+  orange_alone.input_index = 0;
+  assert(selector.select({orange_alone}) == 0u);
+}
+
+// 蓝块挡住锁定目标时当帧解锁，并可直接选择另一个安全目标。
+void checkBlueBlockUnlocksImmediately()
+{
+  auto selector = makeSelector(0.10, true);
+  const auto green = makeBox(0, 500, 800, "0");
+  const auto orange = makeBox(1, 500, 400, "3");
+  const auto blue = makeBox(2, 500, 800, "1");
+  assert(selector.select({green}) == 0u);
+  // 输入索引 1 的橙块安全；绿块被同位置的蓝块挡住，不能继续占锁。
+  assert(selector.select({green, orange, blue}) == 1u);
+}
+
+// 任务阶段切换立即清锁；新阶段按当前画面重新择优，不沿用旧 ID。
+void checkPhaseChangeClearsLock()
+{
+  auto selector = makeSelector(0.05, true);
+  assert(selector.setLaterTransports(false));
+  const auto green = makeBox(0, 500, 800, "0");
+  const auto orange = makeBox(1, 500, 800, "3");
+  assert(selector.select({green}) == 0u);
+  assert(selector.setLaterTransports(true));
+  assert(selector.select({green, orange}) == 1u);
+  // 显式 reset 也立即解锁，不等两帧丢失。
+  selector.reset();
+  const auto black = makeBox(0, 500, 800, "2");
+  assert(selector.select({black}) == 0u);
 }
 
 }  // namespace
@@ -136,7 +177,10 @@ int main()
   checkLaterTripTradeoff();
   checkBlueObstacle();
   checkSupplyQuota();
-  checkSwitchMargin();
+  checkLockedTargetStaysOverBetterNeighbour();
+  checkLockLostAndPersistentLoss();
+  checkBlueBlockUnlocksImmediately();
+  checkPhaseChangeClearsLock();
   std::cout << "test_selector_host PASSED\n";
   return 0;
 }

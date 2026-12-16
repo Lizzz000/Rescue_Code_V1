@@ -162,6 +162,59 @@ def test_departure_zones_without_pyyaml() -> None:
     assert abs(mission['retreat_duration_s'] - 1.10) < 1e-12
 
 
+def test_safe_zone_selection() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    for i in range(1, 5):
+        name = f'zone_{i}'
+        base = compile_node_params(cfg, departure_zone_override=name)['mission_node']
+        for side in ('red', 'blue'):
+            nodes = compile_node_params(cfg, departure_zone_override=str(i), safe_zone_override=side)
+            m = nodes['mission_node']
+            assert m['active_departure_zone'] == name
+            for key in ('start_x_m', 'start_y_m', 'start_yaw_rad', 'initial_duration_s'):
+                assert m[key] == base[key]
+            assert nodes['detect_node']['field.use_blue_interior'] == (side == 'blue')
+            assert nodes['omni_console_node']['safe_zone'] == side
+            assert m['safe_zone_x_m'] == (0.80 if side == 'blue' else -0.80)
+            assert m['safe_zone_yaw_rad'] == (0.0 if side == 'blue' else math.pi)
+
+    cfg['match']['safe_zone'] = 'blue'
+    cfg['arena']['safe_zones']['blue']['left_half_lateral_offset_m'] = 0.17
+    assert compile_node_params(cfg)['mission_node']['left_half_lateral_offset_m'] == 0.17
+    assert compile_node_params(cfg, safe_zone_override='auto')['mission_node']['safe_zone_x_m'] < 0
+    try:
+        compile_node_params(cfg, safe_zone_override='green')
+        raise AssertionError('unknown safe zone must fail')
+    except ConfigError as exc:
+        assert 'green' in str(exc)
+
+    # 原版每个起点单独保存停靠位与内场颜色。
+    del cfg['match']['safe_zone']
+    del cfg['arena']['safe_zones']
+    zone = cfg['arena']['departure_zones']['zone_1']
+    del zone['safe_zone']
+    zone.update(safe_zone_standoff_xy_yaw_deg=[-0.78, 0.01, 179.0], use_blue_interior=False)
+    assert compile_node_params(cfg)['mission_node']['safe_zone_x_m'] == -0.78
+
+
+def test_gripper_projection() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    camera = cfg['camera']['projection']
+    camera['intrinsics_px'] = [810, 815, 970, 545]
+    camera['pitch_deg'] = 35.0
+    cfg['gripper']['roi']['forward_range_m'] = [0.07, 0.18]
+    cfg['control']['blue_avoid']['enabled'] = False
+    cfg['shared']['image'] = {'width': 1280, 'height': 720}
+    compiled = compile_node_params(cfg)
+    mission = compiled['mission_node']
+    assert compiled['detect_node']['camera_width'] == mission['image_width'] == 1280
+    assert compiled['detect_node']['camera_height'] == compiled['select_node']['image_height'] == 720
+    assert mission['camera_fy_px'] == 815
+    assert math.isclose(mission['camera_pitch_rad'], math.radians(35))
+    assert mission['gripper_roi_x_max_m'] == 0.18
+    assert mission['blue_avoid_enabled'] is False
+
+
 def test_departure_calibration() -> None:
     cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
     zone = cfg['arena']['departure_zones']['zone_2']
@@ -211,6 +264,8 @@ def test_legacy_departure_config() -> None:
 if __name__ == '__main__':
     test_bringup_config()
     test_departure_zones_without_pyyaml()
+    test_safe_zone_selection()
+    test_gripper_projection()
     test_departure_calibration()
     test_legacy_departure_config()
     print('test_bringup_config PASSED')

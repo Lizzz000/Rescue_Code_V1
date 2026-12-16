@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <omni_interfaces/common/core/polygon.hpp>
+#include "omni_mission/vision/camera_projection.hpp"
 
 namespace omni_mission::field_geometry
 {
@@ -14,6 +15,27 @@ double farEdgeYawErrorRad(
   return std::atan2(
     (static_cast<double>(top_left.y) - static_cast<double>(top_right.y)) * image_height,
     (static_cast<double>(top_right.x) - static_cast<double>(top_left.x)) * image_width);
+}
+
+// 场地远边在地面上。先把图像端点反投影到车体系 z=0，再求远端左右连线相对车体的偏角；
+// 返回值即纠偏方向。只有反投影不可用时才退回像素斜率。
+template<class Point>
+double farEdgeYawErrorRad(
+  const CameraProjection & camera, const Point & top_left, const Point & top_right)
+{
+  double left_x = 0.0;
+  double left_y = 0.0;
+  double right_x = 0.0;
+  double right_y = 0.0;
+  if (camera.imageToBodyAt(
+      static_cast<double>(top_left.x), static_cast<double>(top_left.y), 0.0, left_x, left_y) &&
+    camera.imageToBodyAt(
+      static_cast<double>(top_right.x), static_cast<double>(top_right.y), 0.0, right_x, right_y))
+  {
+    return std::atan2(right_x - left_x, left_y - right_y);
+  }
+  return farEdgeYawErrorRad(
+    top_left, top_right, camera.image_width_px, camera.image_height_px);
 }
 
 template<class Points>

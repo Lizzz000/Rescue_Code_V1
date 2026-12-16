@@ -34,12 +34,14 @@ private:
   MissionInput input_{};
   int image_width_{1920};
   int image_height_{1080};
+  CameraProjection camera_{};
   double gripper_open_deg_{0.0};
   double gripper_close_deg_{-50.0};
   std::uint16_t gripper_timeout_ms_{1500U};
   double last_telemetry_rx_s_{0.0};
   double last_target_rx_s_{0.0};
   double last_field_rx_s_{0.0};
+  double last_detections_rx_s_{0.0};
   std::string last_requested_vision_task_;
   std::string departure_zone_{"left_red"};
   double last_vision_req_s_{-1.0};

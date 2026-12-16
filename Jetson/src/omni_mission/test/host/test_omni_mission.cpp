@@ -8,6 +8,9 @@
 #include "omni_mission/field/odometry_calibrator.hpp"
 #include "omni_mission/fsm/omni_mission_fsm.hpp"
 #include "omni_mission/rules/roi_verifier.hpp"
+#include "omni_mission/rules/transport_policy.hpp"
+#include "omni_mission/vision/blue_avoidance.hpp"
+#include "omni_mission/vision/camera_projection.hpp"
 
 using namespace omni_mission;
 
@@ -123,6 +126,8 @@ void presetTask(const OmniMissionStateMachine & fsm, MissionInput & in)
 {
   switch (fsm.state()) {
     case MissionState::NavToSafeZone:
+      in.active_vision_task = fsm.homePose().valid ? "seg" : "field";
+      break;
     case MissionState::AlignSafeHalfZone:
     case MissionState::BlindPushReleaseRetreat:
     case MissionState::PostDropRealignOdom:
@@ -163,6 +168,32 @@ NormDetection box(const char * class_id, double cx, double cy, double w = 0.08, 
   return det;
 }
 
+NormDetection bodyBox(const char * class_id, double x_m, double y_m)
+{
+  const CameraProjection camera;
+  double cx = 0.0;
+  double cy = 0.0;
+  assert(camera.bodyToImage(x_m, y_m, cx, cy));
+  return box(class_id, cx, cy);
+}
+
+const NormalizedRoi kTestRoi{0.35, 0.66, 0.30, 0.32};
+
+RoiVerdict verifyRoi(
+  const std::vector<NormDetection> & dets,
+  TripPhase phase,
+  bool first_single,
+  std::uint32_t delivered_supply,
+  std::uint32_t max_supply,
+  std::uint32_t max_targets,
+  std::uint32_t delivered_total,
+  std::uint32_t max_total)
+{
+  return RoiVerifier::verifyGripperRoi(
+    dets, kTestRoi, CameraProjection{}, GripperRegion{}, 0.25, CargoIds{}, phase,
+    first_single, delivered_supply, max_supply, max_targets, delivered_total, max_total);
+}
+
 void testFieldGeometry()
 {
   MockObs obs;
@@ -189,11 +220,63 @@ void testFieldGeometry()
     -std::atan2(120.0, 400.0), 1e-12));
 }
 
+void testFieldYawProjection()
+{
+  const CameraProjection camera;
+  const double half_width_m = 0.30;
+  const auto cornersFor = [&](double offset_rad, double distance_m, Pt & left, Pt & right) {
+    // 远边在场地正前方 distance_m 处；机器人相对场地方向偏 offset_rad。
+    const double c = std::cos(offset_rad);
+    const double s = std::sin(offset_rad);
+    double norm_x = 0.0;
+    double norm_y = 0.0;
+    assert(camera.bodyToImageAt(
+      c * distance_m + s * half_width_m, -s * distance_m + c * half_width_m, 0.0,
+      norm_x, norm_y));
+    left = {norm_x, norm_y, 0.0};
+    assert(camera.bodyToImageAt(
+      c * distance_m - s * half_width_m, -s * distance_m - c * half_width_m, 0.0,
+      norm_x, norm_y));
+    right = {norm_x, norm_y, 0.0};
+  };
+
+  for (const double offset_deg : {-10.0, 10.0}) {
+    const double offset = deg(offset_deg);
+    for (const double distance : {0.67, 1.47}) {
+      Pt left;
+      Pt right;
+      cornersFor(offset, distance, left, right);
+      // 对应仿真 FieldLandmark 的场中 1.47 m 与停靠点 0.67 m；旧像素斜率只有 2.02°/3.94°。
+      const double projected = field_geometry::farEdgeYawErrorRad(camera, left, right);
+      assert(near(projected, -offset, 1e-9));
+      const double pixel = field_geometry::farEdgeYawErrorRad(left, right, 1920.0, 1080.0);
+      const double expected_pixel = -(offset_deg / 10.0) * (distance < 1.0 ? 3.943 : 2.017);
+      assert(near(pixel, deg(expected_pixel), deg(0.01)));
+    }
+  }
+
+  // 相机水平时远边端点无法与地面相交，必须退回原像素斜率法。
+  CameraProjection horizontal = camera;
+  horizontal.pitch_rad = 0.0;
+  Pt left;
+  Pt right;
+  cornersFor(deg(-10.0), 1.47, left, right);
+  double unavailable_x = 0.0;
+  double unavailable_y = 0.0;
+  assert(!horizontal.imageToBodyAt(
+    left.x, left.y, 0.0, unavailable_x, unavailable_y));
+  const double fallback = field_geometry::farEdgeYawErrorRad(horizontal, left, right);
+  const double pixel = field_geometry::farEdgeYawErrorRad(left, right, 1920.0, 1080.0);
+  assert(near(fallback, pixel, 1e-12));
+  assert(near(pixel, deg(2.017), deg(0.01)));
+}
+
 void testCalibratorMath()
 {
   OdometryCalibrator cal;
   const Pose2D raw{0.0, 0.0, 0.0, true};
   const Pose2D known{-1.20, 0.85, deg(-35.0), true};
+  assert(!cal.toArenaPose(raw).valid);
   cal.anchorFullPose(raw, known);
   const auto arena = cal.toArenaPose(raw);
   assert(near(arena.x_m, known.x_m));
@@ -209,33 +292,123 @@ void testCalibratorMath()
   assert(near(fixed.y_m, 0.0));
   assert(near(fixed.yaw_rad, before.yaw_rad));
   assert(std::hypot(before.x_m + 1.15, before.y_m) > 0.05);
+  cal.reset();
+  assert(!cal.toArenaPose(drifted).valid);
+  cal.anchorFullPose({0.4, 0.2, deg(170), true}, {0.8, 0.0, deg(-100), true});
+  const auto turned = cal.toArenaPose({0.5, 0.2, deg(-170), true});
+  assert(near(turned.x_m, 0.8) && near(turned.y_m, 0.1));
+  assert(near(turned.yaw_rad, deg(-80)));
 }
 
 void testRoiRules()
 {
-  const NormalizedRoi roi{0.35, 0.66, 0.30, 0.32};
-  CargoIds ids;
-  const auto green = RoiVerifier::verifyGripperRoi(
-    {box("0", 0.50, 0.82)}, roi, 0.25, ids, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
+  const auto green = verifyRoi(
+    {box("0", 0.50, 0.82)}, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
   assert(green.passed);
   assert(green.drop_side == DropSide::Left);
   assert(green.supply_count == 1U);
 
-  const auto edge_blue = RoiVerifier::verifyGripperRoi(
-    {box("1", 0.30, 0.80, 0.20, 0.20)}, roi, 0.25, ids, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
+  const auto edge_blue = verifyRoi(
+    {box("1", 0.30, 0.80, 0.20, 0.20)}, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
   assert(!edge_blue.passed);
   assert(std::string(edge_blue.reason) == "blue in ROI");
 
-  const auto edge_green = RoiVerifier::verifyGripperRoi(
-    {box("0", 0.30, 0.80, 0.20, 0.20)}, roi, 0.25, ids, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
+  const auto edge_green = verifyRoi(
+    {box("0", 0.30, 0.80, 0.20, 0.20)}, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
   assert(!edge_green.passed);
   assert(std::string(edge_green.reason) == "empty ROI");
 
-  const auto mixed = RoiVerifier::verifyGripperRoi(
-    {box("0", 0.50, 0.80), box("3", 0.55, 0.84)}, roi, 0.25, ids,
+  const auto mixed = verifyRoi(
+    {box("0", 0.50, 0.80), box("3", 0.55, 0.84)},
     TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
   assert(!mixed.passed);
   assert(std::string(mixed.reason) == "orange must be exactly one and alone");
+}
+
+void testCameraProjectionAndRoiBoundaries()
+{
+  const CameraProjection camera;
+  double norm_x = 0.0;
+  double norm_y = 0.0;
+  assert(camera.bodyToImage(0.201194, 0.000532, norm_x, norm_y));
+  assert(near(norm_x, 0.503014, 1e-5));
+  assert(near(norm_y, 0.685903, 1e-5));
+  double body_x = 0.0;
+  double body_y = 0.0;
+  assert(camera.imageToBody(norm_x, norm_y, body_x, body_y));
+  assert(near(body_x, 0.201194, 1e-6));
+  assert(near(body_y, 0.000532, 1e-6));
+
+  // 三块夹紧时仿真展示在 ±0.04，仍在投影后的夹爪匹配区内。
+  const auto three = verifyRoi({
+    bodyBox("0", 0.159, -0.04), bodyBox("0", 0.159, 0.0), bodyBox("0", 0.159, 0.04)
+  }, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  assert(three.passed);
+  assert(three.supply_count == 3U);
+
+  // 只夹到 1 个黑块，另一颗在夹爪前 0.201194 m 的黑块不能被投影窗口多算。
+  const auto one_black = verifyRoi({
+    bodyBox("2", 0.159, 0.0), bodyBox("2", 0.201194, 0.000532)
+  }, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  assert(one_black.passed);
+  assert(one_black.supply_count == 1U);
+
+  const auto outside = verifyRoi({
+    bodyBox("2", 0.0799, 0.0)
+  }, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  assert(!outside.passed);
+  assert(std::string(outside.reason) == "empty ROI");
+
+  // 目标块即使物理上在夹区，像素窗口不包含也不能计件。
+  const NormalizedRoi narrow{0.0, 0.0, 0.10, 0.10};
+  const auto pixel_rejected = RoiVerifier::verifyGripperRoi(
+    {bodyBox("2", 0.159, 0.0)}, narrow, camera, GripperRegion{}, 0.25, CargoIds{},
+    TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  assert(!pixel_rejected.passed);
+  assert(std::string(pixel_rejected.reason) == "empty ROI");
+}
+
+void testBlueDetourPlan()
+{
+  const CameraProjection camera;
+  const Pose2D robot{0.0, 0.0, 0.0, true};
+  const auto detour = planBlueDetour(
+    camera, {bodyBox("1", 0.5, 0.03)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, 1.2);
+  assert(detour.active);
+  assert(near(detour.side_step.x_m, 0.0));
+  assert(near(detour.side_step.y_m, -0.22));
+  assert(near(detour.pass.x_m, 0.75));
+  assert(near(detour.pass.y_m, -0.22));
+
+  const auto clear = planBlueDetour(
+    camera, {bodyBox("1", 0.5, 0.30)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, 1.2);
+  assert(!clear.active);
+  const Pose2D turned{0.0, 0.0, kPi, true};
+  const auto behind = planBlueDetour(
+    camera, {bodyBox("1", 0.5, 0.0)}, "1", 0.25, turned, 1.0, 0.0, 0.0, 0.25, 1.2);
+  assert(!behind.active);
+  const auto beyond = planBlueDetour(
+    camera, {bodyBox("1", 1.4, 0.0)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, 1.2);
+  assert(!beyond.active);
+}
+
+void testSafeArrivalPolicy()
+{
+  const auto forced = decideSafeArrival(true, 2U, false, false);
+  assert(forced.align);
+  assert(std::string(forced.detail) == "repeat_half_align");
+  const auto first = decideSafeArrival(false, 0U, false, false);
+  assert(first.align);
+  assert(std::string(first.detail) == "align_half");
+  const auto drifted = decideSafeArrival(false, 1U, true, true);
+  assert(drifted.align);
+  assert(std::string(drifted.detail) == "repeat_half_align");
+  const auto centered = decideSafeArrival(false, 1U, true, false);
+  assert(!centered.align);
+  assert(std::string(centered.detail) == "repeat_half_push");
+  const auto unseen = decideSafeArrival(false, 1U, false, false);
+  assert(!unseen.align);
+  assert(std::string(unseen.detail) == "repeat_half_push");
 }
 
 MissionInput freshInput()
@@ -481,6 +654,88 @@ void testGyroDeparture()
   }
 }
 
+void testConfirmSameTrack()
+{
+  MissionConfig cfg;
+  cfg.scatter_enabled = false;
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  in.imu_ready = true;
+  bootToSearch(fsm, in);
+  in.active_vision_task = "seg";
+  in.target_valid = true;
+  in.target_class_id = "0";
+  in.target_norm_x = cfg.cargo_target_x;
+  in.target_norm_y = cfg.cargo_target_y;
+  in.target_track_id = "12";
+  ++in.target_seq;
+  fsm.step(in);
+  in.target_track_id = "13";
+  ++in.target_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::SearchAndServoCargo);
+  ++in.target_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::GraspCargo);
+}
+
+void testDockOffset()
+{
+  CameraProjection camera;
+  camera.y_m = 0.018;
+  // 向左转时同一个地标会向右移。真值由车体系中的刚体变换给出。
+  for (const double yaw : {deg(-33), 0.0, deg(28)}) {
+    for (const double y : {-0.03, 0.04}) {
+      double u, v, target_u, target_v, forward, left;
+      assert(camera.bodyToImageAt(0.52, y, 0, target_u, target_v));
+      for (const double dx : {0.0, 0.45}) {
+        const double dy = -0.3 * dx;
+        const double x_now = dx + std::cos(yaw) * 0.52 - std::sin(yaw) * y;
+        const double y_now = dy + std::sin(yaw) * 0.52 + std::cos(yaw) * y;
+        assert(camera.bodyToImageAt(x_now, y_now, 0, u, v));
+        assert(camera.dockOffset(u, v, target_u, target_v, yaw, forward, left));
+        assert(near(forward, dx) && near(left, dy));
+      }
+    }
+  }
+}
+
+void testDirectHalfApproach()
+{
+  MissionConfig cfg;
+  cfg.scatter_enabled = false;
+  cfg.start_pose.yaw_rad = -deg(30);
+  cfg.safe_zone_pose = {0.80, 0.0, 0.0, true};
+  cfg.servo_kp_zone = 2.20;
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  in.imu_ready = true;
+  bootToSearch(fsm, in);
+  alignCargo(fsm, in, "0");
+  graspLoadedCargo(fsm, in, cfg);
+  passRoi(fsm, in, {box("0", 0.5, 0.8)});
+  in.active_vision_task = "field";
+  in.whole_valid = in.left_valid = true;
+  in.whole_norm_x = cfg.whole_target_x + 0.15;
+  in.whole_norm_y = cfg.whole_target_y;
+  in.field_yaw_error_rad = deg(30);
+  double ref_x, ref_y;
+  assert(cfg.camera.imageToBodyAt(cfg.left_half_target_x, cfg.left_half_target_y, 0, ref_x, ref_y));
+  const double c = std::cos(in.field_yaw_error_rad);
+  const double s = std::sin(in.field_yaw_error_rad);
+  assert(cfg.camera.bodyToImageAt(
+    0.45 + c * ref_x - s * ref_y, 0.15 + s * ref_x + c * ref_y, 0,
+    in.left_norm_x, in.left_norm_y));
+  ++in.field_seq;
+  assert(fsm.step(in).detail == "align_half");
+  ++in.field_seq;
+  const auto approach = fsm.step(in);
+  assert(approach.twist.vx > 0 && approach.twist.vy > 0 && approach.twist.wz > 0);
+  assert(near(approach.twist.vx, 3.0 * approach.twist.vy));
+  assert(near(std::hypot(approach.twist.vx, approach.twist.vy), cfg.servo_max_zone_mps));
+  assert(!fsm.arenaPose().valid);
+}
+
 void testSafeZoneBearing()
 {
   for (const double start_deg : {-45.0, 45.0, -135.0, 135.0}) {
@@ -590,6 +845,7 @@ void retreatToRealign(OmniMissionStateMachine & fsm, MissionInput & in, double d
     if (out.twist.vx < -0.1) {
       saw_back = true;
     }
+    assert(near(out.twist.vy, 0.0));
     in.now_s += kDt;
     assert(in.now_s - t0 < duration + 1.0);
   }
@@ -624,32 +880,43 @@ void confirmHalf(OmniMissionStateMachine & fsm, MissionInput & in, const Mission
 void realignAndLeave(
   OmniMissionStateMachine & fsm, MissionInput & in, Sim & sim, const MissionConfig & cfg)
 {
+  const bool right = fsm.dropSide() == DropSide::Right;
+  const double lateral = right ? cfg.right_half_lateral_offset_m :
+    cfg.left_half_lateral_offset_m;
+  const double psi = cfg.safe_zone_pose.yaw_rad;
+  const double half_x = cfg.safe_zone_pose.x_m - lateral * std::sin(psi);
+  const double half_y = cfg.safe_zone_pose.y_m + lateral * std::cos(psi);
   const auto before = fsm.arenaPose();
   sim.raw_x += 0.12;
   writeRaw(in, sim);
   in.active_vision_task = "field";
+  in.left_valid = !right;
+  in.right_valid = right;
+  in.left_norm_x = cfg.left_half_target_x;
+  in.left_norm_y = cfg.left_half_target_y;
+  in.right_norm_x = cfg.right_half_target_x;
+  in.right_norm_y = cfg.right_half_target_y;
   in.whole_valid = true;
   in.whole_norm_x = 0.20;
   in.whole_norm_y = 0.20;
+  in.field_yaw_error_rad = 0.0;
   ++in.field_seq;
   fsm.step(in);
   const auto drifted = fsm.arenaPose();
   assert(std::hypot(drifted.x_m - before.x_m, drifted.y_m - before.y_m) > 0.05);
-
-  in.whole_norm_x = cfg.whole_target_x;
-  in.whole_norm_y = cfg.whole_target_y;
-  ++in.field_seq;
-  fsm.step(in);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
   fsm.step(in);
   assert(fsm.state() == MissionState::PostDropRealignOdom);
   ++in.field_seq;
   fsm.step(in);
   assert(fsm.state() == MissionState::ReturnToCenter || fsm.state() == MissionState::MissionComplete);
+  in.left_valid = false;
+  in.right_valid = false;
   in.whole_valid = false;
-  syncTranslation(sim, cfg.safe_zone_pose.x_m, cfg.safe_zone_pose.y_m);
+  syncTranslation(sim, half_x, half_y);
   const auto fixed = fsm.arenaPose();
-  assert(near(fixed.x_m, cfg.safe_zone_pose.x_m));
-  assert(near(fixed.y_m, cfg.safe_zone_pose.y_m));
+  assert(near(fixed.x_m, half_x));
+  assert(near(fixed.y_m, half_y));
   const auto sim_pose = arenaOf(sim);
   assert(near(sim_pose.x_m, fixed.x_m, 1e-4));
   assert(near(sim_pose.y_m, fixed.y_m, 1e-4));
@@ -776,6 +1043,12 @@ void testFullDeliveryFlow()
   place(sim, half_x, half_y, half_yaw);
   writeRaw(in, sim);
   presetTask(fsm, in);
+  in.active_vision_task = "seg";
+  in.raw_detections_fresh = true;
+  in.raw_detections.clear();
+  fsm.step(in);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  in.active_vision_task = "field";
   in.left_valid = true;
   in.left_norm_x = cfg.left_half_target_x;
   in.left_norm_y = cfg.left_half_target_y - 0.08;
@@ -814,6 +1087,11 @@ void testFullDeliveryFlow()
   const double right_y = cfg.safe_zone_pose.y_m + right_lateral * std::cos(psi);
   place(sim, right_x, right_y, psi);
   writeRaw(in, sim);
+  in.active_vision_task = "seg";
+  in.raw_detections_fresh = true;
+  in.raw_detections.clear();
+  fsm.step(in);
+  assert(fsm.state() == MissionState::NavToSafeZone);
   confirmHalf(fsm, in, cfg);
   pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
   assert(fsm.rightHalfVisits() == 1U);
@@ -832,6 +1110,16 @@ void testFullDeliveryFlow()
   place(sim, right_x, right_y, psi);
   writeRaw(in, sim);
   presetTask(fsm, in);
+  in.active_vision_task = "seg";
+  in.raw_detections_fresh = true;
+  in.raw_detections.clear();
+  fsm.step(in);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  in.active_vision_task = "field";
+  in.whole_valid = false;
+  in.left_valid = false;
+  in.right_valid = false;
+  ++in.field_seq;
   fsm.step(in);
   assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
   assert(fsm.rightHalfVisits() == 1U);
@@ -1257,7 +1545,7 @@ void testMotionGuards()
   const auto backing = release.step(release_in);
   assert(release.state() == MissionState::BlindPushReleaseRetreat);
   assert(backing.twist.vx < 0.0);
-  assert(backing.twist.vy != 0.0);
+  assert(near(backing.twist.vy, 0.0));
 
   MissionConfig roi_cfg = cfg;
   roi_cfg.roi_enabled = true;
@@ -1334,11 +1622,10 @@ void testStartupLatchNeedsClear()
 std::vector<NormDetection> greenBlocks(int count)
 {
   assert(count >= 1 && count <= 4);
-  const double cx[4] = {0.40, 0.48, 0.55, 0.60};
-  const double cy[4] = {0.72, 0.78, 0.86, 0.92};
+  const double y[4] = {-0.036, -0.012, 0.012, 0.036};
   std::vector<NormDetection> dets;
   for (int i = 0; i < count; ++i) {
-    dets.push_back(box("0", cx[i], cy[i]));
+    dets.push_back(bodyBox("0", 0.159, y[i]));
   }
   return dets;
 }
@@ -1384,9 +1671,23 @@ void loadUntilBlindPush(
   place(sim, half_x, half_y, psi);
   writeRaw(in, sim);
   presetTask(fsm, in);
-  if (fsm.leftHalfVisits() == 0U) {
+  const bool right = fsm.dropSide() == DropSide::Right;
+  const std::uint32_t visits = right ? fsm.rightHalfVisits() : fsm.leftHalfVisits();
+  if (fsm.homePose().valid) {
+    in.active_vision_task = "seg";
+    in.raw_detections_fresh = true;
+    in.raw_detections.clear();
+    fsm.step(in);
+    assert(fsm.state() == MissionState::NavToSafeZone);
+  }
+  if (visits == 0U) {
     confirmHalf(fsm, in, cfg);
   } else {
+    in.active_vision_task = "field";
+    in.whole_valid = false;
+    in.left_valid = false;
+    in.right_valid = false;
+    ++in.field_seq;
     fsm.step(in);
   }
   assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
@@ -1421,6 +1722,448 @@ void deliverBlocksAndReturn(
   assert(fsm.state() == MissionState::SearchAndServoCargo);
 }
 
+void deliverFirstToPostDrop(
+  OmniMissionStateMachine & fsm, MissionInput & in, Sim & sim, const MissionConfig & cfg)
+{
+  loadUntilBlindPush(fsm, in, sim, cfg, greenBlocks(1));
+  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  retreatToRealign(fsm, in, cfg.retreat_duration_s);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+}
+
+void setWholeField(
+  MissionInput & in, const MissionConfig & cfg, double yaw_error_rad)
+{
+  in.active_vision_task = "field";
+  in.left_valid = false;
+  in.right_valid = false;
+  in.whole_valid = true;
+  in.whole_norm_x = cfg.whole_target_x;
+  in.whole_norm_y = cfg.whole_target_y;
+  in.field_yaw_error_rad = yaw_error_rad;
+  ++in.field_seq;
+}
+
+void testPostDropRealignYaw()
+{
+  // 默认仍信任 IMU：IMU 偏 +10° 时按 -10° 纠偏，视觉偏航不参与。
+  {
+    const MissionConfig cfg = originPileConfig();
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    sim.raw_yaw = wrap(sim.raw_yaw + deg(10.0));
+    writeRaw(in, sim);
+    setWholeField(in, cfg, 0.0);
+    const auto out = fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(out.twist.wz < 0.0);
+  }
+
+  // 开启后视觉偏航真正参与伺服，正负方向都应跟随视觉误差。
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.realign_update_yaw = true;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    setWholeField(in, cfg, 0.20);
+    const auto left = fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(left.twist.wz > 0.0);
+    setWholeField(in, cfg, -0.20);
+    const auto right = fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(right.twist.wz < 0.0);
+  }
+
+  // 开启后视觉显示已对齐，即使 IMU 航向偏 +10° 也应确认并用整框重标定航向。
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.realign_update_yaw = true;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    sim.raw_yaw = wrap(sim.raw_yaw + deg(10.0));
+    writeRaw(in, sim);
+    setWholeField(in, cfg, 0.0);
+    fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(near(wrap(fsm.arenaPose().yaw_rad - cfg.safe_zone_pose.yaw_rad), deg(10.0), 1e-9));
+    setWholeField(in, cfg, 0.0);
+    fsm.step(in);
+    assert(fsm.state() == MissionState::ReturnToCenter);
+    assert(near(wrap(fsm.arenaPose().yaw_rad - cfg.safe_zone_pose.yaw_rad), 0.0, 1e-9));
+    assert(near(fsm.arenaPose().x_m, cfg.safe_zone_pose.x_m));
+    assert(near(fsm.arenaPose().y_m, cfg.safe_zone_pose.y_m));
+  }
+
+  // 默认 false、只见整框且对准时，沿用整框复位到安全区中心。
+  {
+    const MissionConfig cfg = originPileConfig();
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    in.active_vision_task = "field";
+    in.left_valid = false;
+    in.right_valid = false;
+    in.whole_valid = true;
+    in.whole_norm_x = cfg.whole_target_x;
+    in.whole_norm_y = cfg.whole_target_y;
+    in.field_yaw_error_rad = 0.0;
+    ++in.field_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    ++in.field_seq;
+    const auto done = fsm.step(in);
+    assert(fsm.state() == MissionState::ReturnToCenter);
+    assert(done.detail == "odom_realigned");
+    assert(near(fsm.arenaPose().x_m, cfg.safe_zone_pose.x_m));
+    assert(near(fsm.arenaPose().y_m, cfg.safe_zone_pose.y_m));
+  }
+}
+
+void testPostDropHalfRealign()
+{
+  const MissionConfig cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  deliverFirstToPostDrop(fsm, in, sim, cfg);
+  assert(fsm.dropSide() == DropSide::Left);
+
+  const double psi = cfg.safe_zone_pose.yaw_rad;
+  const double lateral = cfg.left_half_lateral_offset_m;
+  const double half_x = cfg.safe_zone_pose.x_m - lateral * std::sin(psi);
+  const double half_y = cfg.safe_zone_pose.y_m + lateral * std::cos(psi);
+  const auto before = fsm.arenaPose();
+  const double obs_x = cfg.left_half_target_x + 0.06;
+  const double obs_y = cfg.left_half_target_y - 0.03;
+  double obs_bx = 0.0;
+  double obs_by = 0.0;
+  double target_bx = 0.0;
+  double target_by = 0.0;
+  assert(cfg.camera.imageToBodyAt(obs_x, obs_y, 0.0, obs_bx, obs_by));
+  assert(cfg.camera.imageToBodyAt(
+    cfg.left_half_target_x, cfg.left_half_target_y, 0.0, target_bx, target_by));
+  const double c = std::cos(before.yaw_rad);
+  const double s = std::sin(before.yaw_rad);
+  const double dx_body = target_bx - obs_bx;
+  const double dy_body = target_by - obs_by;
+  const double expected_x = half_x + c * dx_body - s * dy_body;
+  const double expected_y = half_y + s * dx_body + c * dy_body;
+  assert(std::hypot(expected_x - half_x, expected_y - half_y) > 0.02);
+
+  in.active_vision_task = "field";
+  in.left_valid = true;
+  in.right_valid = false;
+  in.left_norm_x = obs_x;
+  in.left_norm_y = obs_y;
+  in.whole_valid = true;
+  in.whole_norm_x = cfg.whole_target_x;
+  in.whole_norm_y = cfg.whole_target_y;
+  in.field_yaw_error_rad = 0.0;
+  ++in.field_seq;
+  const auto first = fsm.step(in);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+  assert(first.detail == "realign_half");
+  assert(near(first.twist.vx, 0.0) && near(first.twist.vy, 0.0));
+
+  // 同一帧不重复计票。
+  fsm.step(in);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+
+  // 只给一整框帧；切换来源后不能借用半区票数。
+  in.left_valid = false;
+  ++in.field_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+
+  // 回到同侧半区，仍需连续两帧新观测。
+  in.left_valid = true;
+  ++in.field_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+  ++in.field_seq;
+  const auto done = fsm.step(in);
+  assert(fsm.state() == MissionState::ReturnToCenter);
+  assert(done.detail == "odom_realigned");
+  assert(near(fsm.arenaPose().x_m, expected_x));
+  assert(near(fsm.arenaPose().y_m, expected_y));
+  assert(near(fsm.homePose().x_m, expected_x));
+  assert(near(fsm.homePose().y_m, expected_y));
+}
+
+void testPostDropHalfRealignYaw()
+{
+  {
+    const MissionConfig cfg = originPileConfig();
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    sim.raw_yaw = wrap(sim.raw_yaw + deg(10.0));
+    writeRaw(in, sim);
+    in.active_vision_task = "field";
+    in.left_valid = true;
+    in.right_valid = false;
+    in.left_norm_x = cfg.left_half_target_x;
+    in.left_norm_y = cfg.left_half_target_y;
+    in.whole_valid = false;
+    in.field_yaw_error_rad = 0.0;
+    ++in.field_seq;
+    const auto out = fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(out.twist.wz < 0.0);
+    assert(near(out.twist.vx, 0.0) && near(out.twist.vy, 0.0));
+  }
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.realign_update_yaw = true;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    in.active_vision_task = "field";
+    in.left_valid = true;
+    in.right_valid = false;
+    in.left_norm_x = cfg.left_half_target_x;
+    in.left_norm_y = cfg.left_half_target_y;
+    in.whole_valid = false;
+    in.field_yaw_error_rad = 0.20;
+    ++in.field_seq;
+    const auto left = fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(left.twist.wz > 0.0);
+    in.field_yaw_error_rad = -0.20;
+    ++in.field_seq;
+    const auto right = fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    assert(right.twist.wz < 0.0);
+  }
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.realign_update_yaw = true;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    sim.raw_yaw = wrap(sim.raw_yaw + deg(10.0));
+    writeRaw(in, sim);
+    in.active_vision_task = "field";
+    in.left_valid = true;
+    in.right_valid = false;
+    in.left_norm_x = cfg.left_half_target_x;
+    in.left_norm_y = cfg.left_half_target_y;
+    in.whole_valid = false;
+    in.field_yaw_error_rad = 0.0;
+    ++in.field_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    ++in.field_seq;
+    const auto done = fsm.step(in);
+    assert(fsm.state() == MissionState::ReturnToCenter);
+    assert(done.detail == "odom_realigned");
+    assert(near(wrap(fsm.arenaPose().yaw_rad - cfg.safe_zone_pose.yaw_rad), 0.0, 1e-9));
+    const double psi = cfg.safe_zone_pose.yaw_rad;
+    const double lateral = cfg.left_half_lateral_offset_m;
+    assert(near(fsm.arenaPose().x_m, cfg.safe_zone_pose.x_m - lateral * std::sin(psi)));
+    assert(near(fsm.arenaPose().y_m, cfg.safe_zone_pose.y_m + lateral * std::cos(psi)));
+  }
+  {
+    const MissionConfig cfg = originPileConfig();
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    // IMU 航向偏 2°，仍在容差内；按实际航向旋转反投影偏移。
+    sim.raw_yaw = wrap(sim.raw_yaw + deg(2.0));
+    writeRaw(in, sim);
+    const double psi = cfg.safe_zone_pose.yaw_rad;
+    const double lateral = cfg.left_half_lateral_offset_m;
+    const double half_x = cfg.safe_zone_pose.x_m - lateral * std::sin(psi);
+    const double half_y = cfg.safe_zone_pose.y_m + lateral * std::cos(psi);
+    const double arena_yaw = wrap(sim.raw_yaw + sim.dpsi);
+    const double yaw_err = wrap(psi - arena_yaw);
+    assert(std::fabs(yaw_err) <= cfg.nav_yaw_tol_rad);
+    const double obs_x = cfg.left_half_target_x + 0.06;
+    const double obs_y = cfg.left_half_target_y - 0.03;
+    double forward = 0.0;
+    double left = 0.0;
+    assert(cfg.camera.dockOffset(
+      obs_x, obs_y, cfg.left_half_target_x, cfg.left_half_target_y, yaw_err, forward, left));
+    const double heading = wrap(psi - yaw_err);
+    const double expected_x = half_x - (std::cos(heading) * forward - std::sin(heading) * left);
+    const double expected_y = half_y - (std::sin(heading) * forward + std::cos(heading) * left);
+    in.active_vision_task = "field";
+    in.left_valid = true;
+    in.right_valid = false;
+    in.left_norm_x = obs_x;
+    in.left_norm_y = obs_y;
+    in.whole_valid = false;
+    in.field_yaw_error_rad = 0.0;
+    ++in.field_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    ++in.field_seq;
+    const auto done = fsm.step(in);
+    assert(fsm.state() == MissionState::ReturnToCenter);
+    assert(done.detail == "odom_realigned");
+    assert(near(fsm.arenaPose().x_m, expected_x));
+    assert(near(fsm.arenaPose().y_m, expected_y));
+    assert(near(wrap(fsm.arenaPose().yaw_rad - arena_yaw), 0.0, 1e-9));
+  }
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.realign_update_yaw = true;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    deliverFirstToPostDrop(fsm, in, sim, cfg);
+    const double psi = cfg.safe_zone_pose.yaw_rad;
+    const double lateral = cfg.left_half_lateral_offset_m;
+    const double half_x = cfg.safe_zone_pose.x_m - lateral * std::sin(psi);
+    const double half_y = cfg.safe_zone_pose.y_m + lateral * std::cos(psi);
+    const double yaw_err = 0.02;
+    const double obs_x = cfg.left_half_target_x + 0.06;
+    const double obs_y = cfg.left_half_target_y - 0.03;
+    double forward = 0.0;
+    double left = 0.0;
+    assert(cfg.camera.dockOffset(
+      obs_x, obs_y, cfg.left_half_target_x, cfg.left_half_target_y, yaw_err, forward, left));
+    const double heading = wrap(psi - yaw_err);
+    const double expected_x = half_x - (std::cos(heading) * forward - std::sin(heading) * left);
+    const double expected_y = half_y - (std::sin(heading) * forward + std::cos(heading) * left);
+    in.active_vision_task = "field";
+    in.left_valid = true;
+    in.right_valid = false;
+    in.left_norm_x = obs_x;
+    in.left_norm_y = obs_y;
+    in.whole_valid = false;
+    in.field_yaw_error_rad = yaw_err;
+    ++in.field_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    ++in.field_seq;
+    const auto done = fsm.step(in);
+    assert(fsm.state() == MissionState::ReturnToCenter);
+    assert(done.detail == "odom_realigned");
+    assert(near(fsm.arenaPose().x_m, expected_x));
+    assert(near(fsm.arenaPose().y_m, expected_y));
+    assert(near(wrap(fsm.arenaPose().yaw_rad - heading), 0.0, 1e-9));
+  }
+}
+
+void testPostDropHalfHoldAndTimeout()
+{
+  const MissionConfig cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  deliverFirstToPostDrop(fsm, in, sim, cfg);
+  const double psi = cfg.safe_zone_pose.yaw_rad;
+  const double lateral = cfg.left_half_lateral_offset_m;
+  const double half_x = cfg.safe_zone_pose.x_m - lateral * std::sin(psi);
+  const double half_y = cfg.safe_zone_pose.y_m + lateral * std::cos(psi);
+  assert(near(fsm.arenaPose().x_m, half_x));
+  assert(near(fsm.arenaPose().y_m, half_y));
+
+  in.active_vision_task = "field";
+  in.left_valid = false;
+  in.right_valid = false;
+  in.whole_valid = false;
+  ++in.field_seq;
+  const auto holding = fsm.step(in);
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+  assert(holding.detail == "realign_seek_frame");
+  assert(near(holding.twist.vx, 0.0) && near(holding.twist.vy, 0.0));
+
+  const auto previous = fsm.homePose();
+  in.now_s += cfg.zone_align_timeout_s;
+  const auto timeout = fsm.step(in);
+  assert(fsm.state() == MissionState::ReturnToCenter);
+  assert(timeout.detail == "realign_timeout");
+  assert(near(fsm.homePose().x_m, previous.x_m));
+  assert(near(fsm.homePose().y_m, previous.y_m));
+  assert(near(fsm.arenaPose().x_m, half_x));
+  assert(near(fsm.arenaPose().y_m, half_y));
+}
+
+void testBlueAvoidanceOnCalibratedApproach()
+{
+  MissionConfig cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  deliverBlocksAndReturn(fsm, in, sim, cfg, greenBlocks(1), 1U);
+
+  alignCargo(fsm, in, "0");
+  graspLoadedCargo(fsm, in, cfg);
+  passRoi(fsm, in, greenBlocks(1));
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  assert(fsm.homePose().valid);
+
+  // 校准后的运送先看 seg：蓝块在去左半区停靠点的直线前方。
+  place(sim, -0.30, -0.02, kPi);
+  writeRaw(in, sim);
+  in.active_vision_task = "seg";
+  in.raw_detections_fresh = true;
+  in.raw_detections = {bodyBox("1", 0.45, 0.06)};
+  const auto first = fsm.step(in);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  assert(first.desired_vision_task == "seg");
+  assert(first.detail == "avoid_blue_side");
+  assert(std::fabs(first.twist.vy) > 0.01);
+  integrate(sim, first.twist, kDt);
+  writeRaw(in, sim);
+  in.now_s += kDt;
+
+  bool reached_field = false;
+  for (int i = 0; i < 300; ++i) {
+    const auto out = fsm.step(in);
+    integrate(sim, out.twist, kDt);
+    writeRaw(in, sim);
+    in.now_s += kDt;
+    if (out.detail == "safe_wait_field") {
+      reached_field = true;
+      const auto pose = fsm.arenaPose();
+      const double dx = pose.x_m - cfg.safe_zone_pose.x_m;
+      const double dy = pose.y_m - (cfg.safe_zone_pose.y_m - cfg.left_half_lateral_offset_m);
+      assert(std::hypot(dx, dy) <= cfg.nav_pos_tol_m);
+      assert(out.desired_vision_task == "field");
+      break;
+    }
+  }
+  assert(reached_field);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+
+  // 绕行后必须用 field 再对准；即使这次复访画面看不到半区，也不能直接盲推。
+  in.active_vision_task = "field";
+  in.whole_valid = false;
+  in.left_valid = false;
+  in.right_valid = false;
+  ++in.field_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::AlignSafeHalfZone);
+  assert(fsm.leftHalfVisits() == 1U);
+}
+
 void testPauseResumesReleaseAndRealign()
 {
   MissionConfig cfg = originPileConfig();
@@ -1450,6 +2193,7 @@ void testPauseResumesReleaseAndRealign()
   const auto retreating = fsm.step(in);
   assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
   assert(retreating.twist.vx < 0.0);
+  assert(near(retreating.twist.vy, 0.0));
   assert(fsm.deliveredTotalCount() == 1U);
   assert(fsm.leftHalfVisits() == 1U);
   retreatToRealign(fsm, in, cfg.retreat_duration_s);
@@ -1517,63 +2261,61 @@ void testCalibratedSearch()
 
 void testPerTripTargetLimit()
 {
-  const NormalizedRoi roi{0.35, 0.66, 0.30, 0.32};
-  CargoIds ids;
-  const auto first_two = RoiVerifier::verifyGripperRoi(
-    greenBlocks(2), roi, 0.25, ids, TripPhase::First, false, 0U, 12U, 3U, 0U, 16U);
+  const auto first_two = verifyRoi(
+    greenBlocks(2), TripPhase::First, false, 0U, 12U, 3U, 0U, 16U);
   assert(first_two.passed);
-  const auto first_over = RoiVerifier::verifyGripperRoi(
-    greenBlocks(4), roi, 0.25, ids, TripPhase::First, false, 0U, 12U, 3U, 0U, 16U);
+  const auto first_over = verifyRoi(
+    greenBlocks(4), TripPhase::First, false, 0U, 12U, 3U, 0U, 16U);
   assert(!first_over.passed);
-  const auto first_quota = RoiVerifier::verifyGripperRoi(
-    greenBlocks(2), roi, 0.25, ids, TripPhase::First, false, 0U, 1U, 3U, 0U, 16U);
+  const auto first_quota = verifyRoi(
+    greenBlocks(2), TripPhase::First, false, 0U, 1U, 3U, 0U, 16U);
   assert(!first_quota.passed);
-  const auto two = RoiVerifier::verifyGripperRoi(
-    greenBlocks(2), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+  const auto two = verifyRoi(
+    greenBlocks(2), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
   assert(two.passed);
   assert(two.reason == nullptr);
   assert(two.drop_side == DropSide::Left);
   assert(two.supply_count == 2U);
 
-  const auto three = RoiVerifier::verifyGripperRoi(
-    greenBlocks(3), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+  const auto three = verifyRoi(
+    greenBlocks(3), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
   assert(three.passed);
   assert(three.reason == nullptr);
   assert(three.drop_side == DropSide::Left);
   assert(three.supply_count == 3U);
 
-  const auto four = RoiVerifier::verifyGripperRoi(
-    greenBlocks(4), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+  const auto four = verifyRoi(
+    greenBlocks(4), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
   assert(!four.passed);
   assert(four.supply_count == 0U);
   assert(four.drop_side == DropSide::None);
   assert(four.reason != nullptr);
   assert(std::string(four.reason) == "per-trip target limit exceeded");
 
-  const auto four_default = RoiVerifier::verifyGripperRoi(
-    greenBlocks(4), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+  const auto four_default = verifyRoi(
+    greenBlocks(4), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
   assert(!four_default.passed);
   assert(four_default.reason != nullptr);
   assert(std::string(four_default.reason) == "per-trip target limit exceeded");
 
   // 单趟上限先于全场补给配额。4 个绿块即使配额也放不下，原因仍是单趟上限。
-  const auto four_before_quota = RoiVerifier::verifyGripperRoi(
-    greenBlocks(4), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
+  const auto four_before_quota = verifyRoi(
+    greenBlocks(4), TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
   assert(!four_before_quota.passed);
   assert(four_before_quota.reason != nullptr);
   assert(std::string(four_before_quota.reason) == "per-trip target limit exceeded");
 
   // 3 个仍在单趟上限内，配额不够时保持原来的配额拒绝。
-  const auto three_quota = RoiVerifier::verifyGripperRoi(
-    greenBlocks(3), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
+  const auto three_quota = verifyRoi(
+    greenBlocks(3), TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
   assert(!three_quota.passed);
   assert(three_quota.reason != nullptr);
   assert(std::string(three_quota.reason) == "supply quota exceeded");
 
   std::vector<NormDetection> blue_with_green = greenBlocks(4);
   blue_with_green.push_back(box("1", 0.50, 0.80));
-  const auto blue_first = RoiVerifier::verifyGripperRoi(
-    blue_with_green, roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+  const auto blue_first = verifyRoi(
+    blue_with_green, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
   assert(!blue_first.passed);
   assert(blue_first.reason != nullptr);
   assert(std::string(blue_first.reason) == "blue in ROI");
@@ -1581,34 +2323,32 @@ void testPerTripTargetLimit()
 
 void testTotalDeliveryLimit()
 {
-  const NormalizedRoi roi{0.35, 0.66, 0.30, 0.32};
-  CargoIds ids;
-  const auto supply_fits = RoiVerifier::verifyGripperRoi(
-    greenBlocks(2), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 12U, 3U, 14U, 16U);
+  const auto supply_fits = verifyRoi(
+    greenBlocks(2), TripPhase::Subsequent, true, 0U, 12U, 3U, 14U, 16U);
   assert(supply_fits.passed);
   assert(supply_fits.supply_count == 2U);
-  const auto supply_over = RoiVerifier::verifyGripperRoi(
-    greenBlocks(2), roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 12U, 3U, 15U, 16U);
+  const auto supply_over = verifyRoi(
+    greenBlocks(2), TripPhase::Subsequent, true, 0U, 12U, 3U, 15U, 16U);
   assert(!supply_over.passed);
   assert(supply_over.reason != nullptr);
   assert(std::string(supply_over.reason) == "total delivery quota exceeded");
 
-  const auto orange_fits = RoiVerifier::verifyGripperRoi(
-    {box("3", 0.50, 0.80)}, roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 12U, 3U, 15U, 16U);
+  const auto orange_fits = verifyRoi(
+    {box("3", 0.50, 0.80)}, TripPhase::Subsequent, true, 0U, 12U, 3U, 15U, 16U);
   assert(orange_fits.passed);
   assert(orange_fits.drop_side == DropSide::Right);
   assert(orange_fits.supply_count == 0U);
-  const auto orange_over = RoiVerifier::verifyGripperRoi(
-    {box("3", 0.50, 0.80)}, roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 12U, 3U, 16U, 16U);
+  const auto orange_over = verifyRoi(
+    {box("3", 0.50, 0.80)}, TripPhase::Subsequent, true, 0U, 12U, 3U, 16U, 16U);
   assert(!orange_over.passed);
   assert(orange_over.reason != nullptr);
   assert(std::string(orange_over.reason) == "total delivery quota exceeded");
 
-  const auto first_trip = RoiVerifier::verifyGripperRoi(
-    {box("0", 0.50, 0.82)}, roi, 0.25, ids, TripPhase::First, true, 0U, 12U, 3U, 15U, 16U);
+  const auto first_trip = verifyRoi(
+    {box("0", 0.50, 0.82)}, TripPhase::First, true, 0U, 12U, 3U, 15U, 16U);
   assert(first_trip.passed);
-  const auto zero_cap = RoiVerifier::verifyGripperRoi(
-    {box("0", 0.50, 0.82)}, roi, 0.25, ids, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 0U);
+  const auto zero_cap = verifyRoi(
+    {box("0", 0.50, 0.82)}, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 0U);
   assert(!zero_cap.passed);
   assert(zero_cap.reason != nullptr);
   assert(std::string(zero_cap.reason) == "total delivery quota exceeded");
@@ -2000,19 +2740,31 @@ void testClampArenaGoal()
 int main()
 {
   testFieldGeometry();
+  testFieldYawProjection();
   testCalibratorMath();
   testRoiRules();
+  testCameraProjectionAndRoiBoundaries();
+  testBlueDetourPlan();
+  testSafeArrivalPolicy();
   testStartupRequiresTelemetry();
   testIdlePauseCancelsAutoStart();
   testDepartureSpin({-1.20, 0.85, deg(-35.0), true});
   testDepartureSpin({1.20, 0.85, deg(-145.0), true});
   testGyroDeparture();
+  testConfirmSameTrack();
+  testDockOffset();
+  testDirectHalfApproach();
   testSafeZoneBearing();
   testFullDeliveryFlow();
   testRoiFailRecovery();
   testPauseDuringDeparture();
   testFaultDoesNotStartMission();
   testPauseAndResetStayIdle();
+  testPostDropRealignYaw();
+  testPostDropHalfRealign();
+  testPostDropHalfRealignYaw();
+  testPostDropHalfHoldAndTimeout();
+  testBlueAvoidanceOnCalibratedApproach();
   testPauseKeepsGripperAck();
   testPauseKeepsMatchClock();
   testCalibratedSearch();

@@ -129,7 +129,8 @@ void SelectNode::modeCallback(const omni_interfaces::msg::VisionTaskState::Const
   clearTarget(msg->header.stamp);
 }
 
-// 运输阶段只调整首趟类别资格；同资格的状态心跳不会重置当前目标。
+// 任务阶段变化立即解锁；运输阶段只调整首趟类别资格。同阶段心跳不会重置当前目标。
+// 伺服超时进入 ROI_FAIL_RECOVERY 再回到搜索也属于阶段变化，旧锁定不会跨阶段保留。
 void SelectNode::missionCallback(
   const omni_interfaces::msg::MissionStatus::ConstSharedPtr & msg)
 {
@@ -140,14 +141,16 @@ void SelectNode::missionCallback(
   // 水位只记录合法状态；拒绝比最近合法状态更旧的消息，同时间的资格变化仍可处理。
   if (stamp < mission_stamp_ns_) {return;}
   mission_stamp_ns_ = stamp;
+  const bool state_changed = !mission_state_ || *mission_state_ != msg->state;
+  mission_state_ = msg->state;
   const bool later = msg->trip_phase == MissionStatus::TRIP_SUBSEQUENT;
   const bool later_changed = selector_->setLaterTransports(later);
   // max_supply_count == 0 时绿/黑立即不可选，与 cargo_policy 的 `< max` 一致。
   const bool quota_reached =
     msg->delivered_supply_count >= static_cast<std::uint32_t>(settings_.max_supply_count);
   const bool quota_changed = selector_->setSupplyQuotaReached(quota_reached);
-  if (!later_changed && !quota_changed) {return;}
-  // 资格变化后清掉按旧规则选出的目标。
+  if (!state_changed && !later_changed && !quota_changed) {return;}
+  // 阶段或资格变化后清掉旧目标与帧历史，等新帧按当前画面重新择优。
   frame_gate_.clear(stamp);
   clearTarget(msg->header.stamp);
 }

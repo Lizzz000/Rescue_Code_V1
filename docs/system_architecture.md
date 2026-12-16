@@ -23,13 +23,27 @@ flowchart LR
 
 `omni_bringup` 的 `bringup.launch.py` 是唯一启动入口，profile 为 `observe`、`teleop`、`autonomy`。`autonomy` 拉起 driver、console、vision、track、select、mission。`use_composable:=true` 时后四者进入 `omni_pipeline_container`。该 launch 始终包含 `omni_description` 的 `description.launch.py`（`robot_state_publisher`）。
 
+### 2.1 模块定位
+
+- `omni_mission`：`src/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 50 ms 调度；`src/fsm/omni_mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、盲推投放、同侧复位和返程。纯逻辑集中在 `include/omni_mission/` 的 `rules/roi_verifier.hpp`、`rules/transport_policy.hpp`、`vision/camera_projection.hpp`、`vision/blue_avoidance.hpp`、`field/field_geometry.hpp`、`field/odometry_calibrator.hpp`。
+- `omni_bringup`：`config_loader.py` 把 yaml 编译成各节点参数，选择出发区和安全区、同步内场颜色，并生成路线预览；`bringup.launch.py` 是唯一启动入口。
+- `omni_console`：Web 控制台显示路线、最近 6 次任务步骤、场地观测摘要和遥测；`tools/ros2_sim_harness.py` 提供路线预览、自检和 WSL2 闭环，输出 trajectory、events 与 summary。
+
 ## 3. 15 状态全向任务状态机（`OmniMissionStateMachine`）
 
 场地坐标以中心物块堆为原点。2027 场地尺寸、出发区和地理围栏见第 4 节。任务从本次串口连接的第一帧有效遥测开始。开局不建立场地坐标。车头朝向物块堆，车体以固定前进速度行驶指定时长。STM32 积分陀螺仪读数，任务层以出发时的航向为基准保持直行，撞散时累加相邻航向差。IMU 未就绪时按指令角速度与时间估算转角。首次抓取前在原地旋转搜索，原始轮速里程计和 IMU 继续上报。
 
-闭爪后只统计新分割帧。ROI 票数按投放侧和补给件数分别累计。目标和场地的多帧确认也按新观测计票。
+搜索时锁定可夹取目标的跟踪 ID。邻块评分更高时保持原目标，丢失前两帧不发旧坐标，第三帧仍未找回才重新选择。蓝块挡路、资格变化或任务状态切换时立即解锁。换 ID 后重新累计对准帧，避免把两个目标的观测合并成一次确认。
 
-首趟运送切到场地视觉。IMU 就绪时沿最短方向转向己方，未见目标时在该方向左右各 45° 内扫描。IMU 未就绪时按出发区方向连续慢转。只看到整框时靠近整框，目标半区出现后以它的中心作平移伺服，并用远边倾斜方向调整朝向。首次对准前不按超时盲推。半区中心和朝向连续达标后，`OdometryCalibrator` 把此刻的原始位姿映射到该半区停靠点及其航向，随后才使用场地里程计。投放后退回整框，视觉复位成功才校正坐标。以后用校准后的里程计返程、巡航并前往半区。全向平移按速度向量长度同比例限速，保持斜向行驶方向。复访同一侧时，若画面显示停靠位置超差，则先视觉修正，否则沿用直接盲推流程。
+闭爪后只统计新分割帧。ROI 票数按投放侧和补给件数分别累计；目标块（绿/黑/橙）必须同时在归一化像素窗口内，并满足相机投影到车体系后的物理夹区（前向 0.08–0.20 m、横向半宽 0.045 m）；蓝块和未知类仍按像素窗口中心或 25% 交叠判定。目标和场地的多帧确认也按新观测计票。
+
+首趟运送切到场地视觉。IMU 引导车头转向己方，进入搜索扇区后只要目标半区可见，就同时转向和平移。只看到整框时先向它靠近，看到目标半区立即切换。未见目标时在己方朝向左右各 45° 内扫描，IMU 未就绪时按出发区方向慢转。
+
+远边两端点反投影到地面后给出偏航角。`CameraProjection::dockOffset` 把实测中心和标定中心投影到地面，将标定向量旋转到当前车体系，再相减得到车心到停靠点的位移。平移速度按距离调节并沿同一方向限速。半区中心和朝向连续达标后才启用场地里程计，首次对准前不按超时盲推。
+
+后续运送使用校准后的里程计直接前往目标半区。开启蓝块避让时，沿途用分割结果规划至多一次侧移和越过，到停靠点后切场地视觉并等新帧。本趟绕过蓝块、首次访问该侧或画面显示偏差时先视觉对准，其他复访沿用直接盲推。
+
+投放后沿车身纵轴直退。只要同侧半区可见，就用该半区停靠点减去当前车心到停靠点的位移，得到实际车心坐标，无需横移回整框。仅整框可见时沿用整框对准。两种观测分别确认，切换时重置计数，超时不更新里程计。默认保留 IMU 航向，开启 `drop.realign_update_yaw` 后才用视觉更新航向。复位完成后直接返回物块堆附近的搜索点。
 
 暂停只把对外状态切到 `IDLE`，保留原状态、子步骤、ROI 票数和在途夹爪回执；恢复时继续缓存阶段计时并保持总比赛时钟。空闲时暂停会取消本次自动启动；重复暂停不覆盖恢复状态。`FAULT_RECOVERY` 中拒绝暂停，软件故障锁存必须先清除，遥控通道不经过状态机。
 
@@ -48,7 +62,7 @@ stateDiagram-v2
   CONFIRM_CARGO_ROI --> NAV_TO_SAFE_ZONE: ROI passed
   CONFIRM_CARGO_ROI --> ROI_FAIL_RECOVERY: ROI failed or timeout
   ROI_FAIL_RECOVERY --> SEARCH_AND_SERVO_CARGO: open, retreat, close
-  NAV_TO_SAFE_ZONE --> ALIGN_SAFE_HALF_ZONE: first visit or visible offset
+  NAV_TO_SAFE_ZONE --> ALIGN_SAFE_HALF_ZONE: first visit, detour or visible offset
   NAV_TO_SAFE_ZONE --> BLIND_PUSH_RELEASE_RETREAT: repeat without visible offset
   ALIGN_SAFE_HALF_ZONE --> BLIND_PUSH_RELEASE_RETREAT: first visual fix or subsequent alignment
   BLIND_PUSH_RELEASE_RETREAT --> POST_DROP_REALIGN_ODOM: push, open, retreat
@@ -65,12 +79,12 @@ stateDiagram-v2
 
 赛场 3000×3000 mm，原点在场地中心，墙在 ±1.50 m。`+X` 向前、`+Y` 向左，航向逆时针为正。官方抽签区 `zone_1` 到 `zone_4` 是四角 300×300 mm 方格，区心相对墙内收 150 mm，出发位在 ±1.35 m。颜色别名与抽签名是同一出发档案：
 
-- `zone_1` / `left_red`（红方，不是蓝内场，`use_blue_interior` false）：起点 `[-1.35, 1.35, -45]`，停靠 `[-0.80, 0.00, 180]`
-- `zone_2` / `right_red`（`use_blue_interior` false）：起点 `[-1.35, -1.35, 45]`，停靠 `[-0.80, 0.00, 180]`
-- `zone_3` / `right_blue`（`use_blue_interior` true）：起点 `[1.35, 1.35, -135]`，停靠 `[0.80, 0.00, 0]`
-- `zone_4` / `left_blue`（`use_blue_interior` true）：起点 `[1.35, -1.35, 135]`，停靠 `[0.80, 0.00, 0]`
+- `zone_1` / `left_red`（`safe_zone: red`）：起点 `[-1.35, 1.35, -45]`，停靠 `[-0.80, 0.00, 180]`
+- `zone_2` / `right_red`（`safe_zone: red`）：起点 `[-1.35, -1.35, 45]`，停靠 `[-0.80, 0.00, 180]`
+- `zone_3` / `right_blue`（`safe_zone: blue`）：起点 `[1.35, 1.35, -135]`，停靠 `[0.80, 0.00, 0]`
+- `zone_4` / `left_blue`（`safe_zone: blue`）：起点 `[1.35, -1.35, 135]`，停靠 `[0.80, 0.00, 0]`
 
-默认 `active_departure_zone` 为 `left_red`，`auto_start` 为 true。所选区的 `use_blue_interior` 写入 `detect_node`，决定场地内部是红底还是蓝底。起点和物块堆位置决定初始航向，也用于计算自动直行时长。每个区均可覆盖速度或时长，详见[部署与调参指南](deployment_and_tuning.md)。
+默认从 `left_red` 自动开始。配置编译器按 `arena.departure_zones` 确定起点，按 `arena.safe_zones` 确定停靠位和半区偏移。`match.safe_zone: auto` 使用起点指定的颜色，手选 `red` 或 `blue` 会同步更新视觉内场颜色、导航和控制台。起点指向物块堆的向量决定初始航向和自动直行时长。每区均可覆盖速度或时长，详见[部署与调参指南](deployment_and_tuning.md)。
 
 紫色安全区是 660×360 mm 的框（`vision.field_w_m` 0.66、`vision.field_h_m` 0.36）。沿纵轴，坡道唇 ±1.14 m，内侧地面 ±1.17 m 至 ±1.47 m，唇到墙 ±1.50 m 的深度是 360 mm。接近停靠 ±0.80 m，在开阔地面、坡道外。`BLIND_PUSH_RELEASE_RETREAT` 以 `drop.blind_push_speed_mps` 0.25 推 `drop.blind_push_duration_s` 1.00 s，名义行程 0.25 m。从 `|x|=0.80` 起到 `|x|=1.05`，车体中心距坡道唇的名义余量为 0.09 m。随后 0.25 m/s 退 1.10 s，即 0.275 m，退过停靠点，再做 `POST_DROP_REALIGN_ODOM`。
 
