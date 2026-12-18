@@ -20,3 +20,5 @@ python tools/sim/ros2_sim_harness.py --preview
 python tools/protocol/serial_codec_cli.py self-test
 python tools/protocol/mock_stm32_chassis.py --self-test
 ```
+
+宿主机脚本还会编译 OC-SORT 核心和跟踪适配层，验证框重叠、检测顺序变化和遮挡恢复。默认从 Linux 的 `/usr/include/eigen3` 或 Windows 编译器安装目录的 `include/eigen3` 读取 Eigen。其他安装位置可将 `EIGEN3_INCLUDE_DIR` 指向包含 `Eigen/Dense` 的目录。未找到头文件时，汇总会标明跳过该组。

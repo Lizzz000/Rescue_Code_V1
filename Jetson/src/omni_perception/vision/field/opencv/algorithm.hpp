@@ -6,7 +6,7 @@
 // 职责：几何、评分和黑带辅助，只给场地实现使用。
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: Apache-2.0
-// 声明给 field.cpp、color.cpp、debug.cpp 共用。实现在 morphology.cpp、geometry.cpp、score.cpp。
+// 声明给 field.cpp、color.cpp、debug.cpp 共用。实现按形态学、几何、评分、黑带和半区划分。
 // 仅声明跨实现文件复用的算法；直线、分边和颜色阈值等局部细节保留在实现内，避免扩大调用边界。
 
 

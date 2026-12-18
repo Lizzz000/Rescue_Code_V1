@@ -283,6 +283,25 @@ def main() -> int:
             before=['-I', 'src/omni_perception', '-I', 'src'],
         )
 
+        # OC-SORT 只需要 Eigen 头文件，不依赖 ROS 或 GoogleTest。
+        eigen = Path(env.get('EIGEN3_INCLUDE_DIR', '/usr/include/eigen3'))
+        if 'EIGEN3_INCLUDE_DIR' not in env and os.name == 'nt':
+            eigen = Path(gxx).parent.parent / 'include/eigen3'
+        if (eigen / 'Eigen/Dense').is_file():
+            core = Path('src/omni_perception/tracking/third_party/ocsort')
+            sources = sorted((JETSON_ROOT / core / 'src').glob('*.cpp'))
+            _compile_and_run(
+                gxx,
+                ['src/omni_perception/test/tracking/test_association_host.cpp',
+                 'src/omni_perception/tracking/tracking.cpp',
+                 *(str(src.relative_to(JETSON_ROOT)) for src in sources)],
+                tmp_dir / 'test_association_host.exe', env,
+                before=['-I', 'src/omni_perception', '-I', 'src', '-I', str(core / 'include'),
+                        '-isystem', str(eigen)],
+            )
+        else:
+            skipped.append('OC-SORT (set EIGEN3_INCLUDE_DIR)')
+
         # 7. omni_perception NVMM 像素与回放（SDK 调用由 stubs 替换）
         for nvmm_name in ('test_nvmm_pixels', 'test_nvmm_replay'):
             _compile_and_run(

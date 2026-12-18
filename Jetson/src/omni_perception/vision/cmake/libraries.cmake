@@ -25,7 +25,8 @@ vision_static_library(vision_field
   vision/field/opencv/morphology.cpp
   vision/field/opencv/geometry.cpp
   vision/field/opencv/halves.cpp
-  vision/field/opencv/score.cpp)
+  vision/field/opencv/score.cpp
+  vision/field/opencv/split.cpp)
 vision_core_target(vision_field)
 target_link_libraries(vision_field PUBLIC ${OpenCV_LIBS})
 add_subdirectory(vision/field/cuda)

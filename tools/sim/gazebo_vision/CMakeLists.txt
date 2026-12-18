@@ -15,7 +15,8 @@ add_executable(gazebo_vision main.cpp
   ${vision}/node/seg_ros.cpp ${vision}/yolo/postprocess.cpp
   ${vision}/field/field.cpp ${vision}/field/color.cpp ${vision}/field/debug.cpp
   ${vision}/field/opencv/morphology.cpp ${vision}/field/opencv/geometry.cpp
-  ${vision}/field/opencv/halves.cpp ${vision}/field/opencv/score.cpp)
+  ${vision}/field/opencv/halves.cpp ${vision}/field/opencv/score.cpp
+  ${vision}/field/opencv/split.cpp)
 target_compile_features(gazebo_vision PRIVATE cxx_std_17)
 target_include_directories(gazebo_vision PRIVATE ${vision} ${ORT_INCLUDE})
 ament_target_dependencies(gazebo_vision rclcpp sensor_msgs vision_msgs omni_interfaces)

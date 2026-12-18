@@ -2,6 +2,13 @@
 
 The upstream MIT license remains in `LICENSE`.
 
+2026-12-18
+
+- Move pairwise IoU and normalized GIoU into `Overlap.cpp`. Precompute areas
+  and write scores in column order with O(N + M) auxiliary space. A pair with
+  a zero-area or inverted box now scores zero. Assignment and motion costs
+  remain in `Association.cpp`.
+
 2026-12-03:
 
 - Read the active detection rows through an Eigen reference so the adapter can

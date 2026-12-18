@@ -458,6 +458,31 @@ void visibleGridEvidence()
   CHECK(field_detail::redInsideGrid(red, purple, quad, cfg, cells, coloured) == stripes);
 }
 
+void asymmetricWallDepth()
+{
+  Group group("Near-wall depth is independent on each side of a perspective grid");
+  auto cfg = productionConfig();
+  cfg.red_grid_cols = 2;
+  cfg.red_grid_rows = 1;
+  const std::vector<cv::Point2f> quad{{128, 0}, {896, 0}, {1024, 256}, {0, 256}};
+  // 远近边宽之比为 3:4，地面深度 t 投影到 y = 768t / (4 - t)。
+  // 一侧始终完整，另一侧让墙沿依次落在采样批次交界前后以及最远端。
+  for (int side : {0, 1}) {
+    for (int step : {64, 58, 57, 56, 49, 48, 32, 0}) {
+      const double depth = step / 64.0;
+      const int wall_y = cvRound(768 * depth / (4 - depth));
+      cv::Mat purple = cv::Mat::zeros(257, 1025, CV_8U);
+      purple(cv::Rect(side * 512, wall_y, 512, purple.rows - wall_y)).setTo(255);
+      cv::Mat red;
+      cv::bitwise_not(purple, red);
+      int cells = 0;
+      const double coverage = field_detail::redInsideGrid(red, purple, quad, cfg, cells);
+      CHECK(coverage == (1.0 + depth) * 0.5);
+      CHECK(cells == (step == 0 ? 1 : 2));
+    }
+  }
+}
+
 void difficultLighting()
 {
   Group group("measured boundaries under glare shadow and low contrast");
@@ -590,6 +615,7 @@ int main()
   negatives();
   shadowSupport();
   visibleGridEvidence();
+  asymmetricWallDepth();
   difficultLighting();
   sideMaterialSupport();
   purplePanelsAreNotGround();
