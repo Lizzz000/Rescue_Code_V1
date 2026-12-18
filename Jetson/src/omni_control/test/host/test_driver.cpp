@@ -160,6 +160,96 @@ std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
   return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
 }
 
+void testStopDiscardsCommands()
+{
+  using namespace std::chrono_literals;
+  const auto t = VelocityArbiter::Clock::now();
+  for (auto stop : {DriveMode::Estop, DriveMode::Disabled}) {
+    for (auto source : {CommandSource::Teleop, CommandSource::Autonomy}) {
+      VelocityArbiter arb;
+      const Twist2D cmd{0.5, -0.2, 1.0};
+      arb.updateTwist(source, cmd, t);
+      assert(arb.sample(t).active_source == source);
+      arb.setDriveMode(stop);
+      arb.sample(t + 10ms);
+      arb.setDriveMode(DriveMode::Auto);
+      assert(arb.sample(t + 15ms).active_source == CommandSource::None);
+      arb.setDriveMode(stop);
+      arb.updateTwist(source, cmd, t + 20ms);
+      arb.setDriveMode(DriveMode::Auto);
+      const auto out = arb.sample(t + 60ms);
+      assert(out.active_source == CommandSource::None);
+      assert(out.velocity.vx_mps == 0 && out.velocity.vy_mps == 0 && out.velocity.wz_rad_s == 0);
+      arb.updateTwist(source, cmd, t + 70ms);
+      assert(arb.sample(t + 70ms).active_source == source);
+    }
+  }
+}
+
+void testShutdownCancelsGripper()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  const auto old_id = session.requestGripper(GripperAction::Close, -50, 1500, t);
+  session.step(t + 10ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  session.shutdownSafe();
+  session.step(t + 500ms, nullptr, nullptr);
+  session.step(t + 510ms, nullptr, nullptr);
+  assert(raw->isOpen() && countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  raw->pushRx(gripperAckFrame(old_id, static_cast<std::uint8_t>(GripperState::Reached)));
+  session.step(t + 520ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_req_id == 0);
+  assert(session.stats().last_gripper_ack_status == GripperState::Idle);
+  const auto id = session.requestGripper(GripperAction::Open, 0, 1500, t + 530ms);
+  assert(id != 0 && id != old_id);
+  session.step(t + 540ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 2);
+}
+
+void testIdleAckDoesNotCancelTimeout()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  const auto id = session.requestGripper(GripperAction::Close, -50, 100, t);
+  session.step(t + 10ms, nullptr, nullptr);
+  raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Idle)));
+  session.step(t + 59ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  session.step(t + 60ms, nullptr, nullptr);
+  session.step(t + 110ms, nullptr, nullptr);
+  session.step(t + 599ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 3);
+  assert(session.stats().last_gripper_ack_status == GripperState::Moving);
+  session.step(t + 600ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Timeout);
+}
+
+void testPlanarRampPreservesDirection()
+{
+  using namespace std::chrono_literals;
+  ArbiterLimits limits;
+  limits.max_acc_vx_mps2 = 1.0;
+  limits.max_acc_vy_mps2 = 3.0;
+  VelocityArbiter arb(limits);
+  const auto t = VelocityArbiter::Clock::now();
+  arb.updateTwist(CommandSource::Autonomy, {0.4, -0.2, 1.0}, t);
+  const auto v = arb.sample(t).velocity;
+  assert(std::fabs(v.vx_mps - 0.01) < 1e-9);
+  assert(std::fabs(v.vy_mps + 0.005) < 1e-9);
+  assert(std::fabs(v.wz_rad_s - 0.06) < 1e-9);
+  arb.updateTwist(CommandSource::Autonomy, {0.01, 0.5, 0}, t + 10ms);
+  assert(std::fabs(arb.sample(t + 10ms).velocity.vy_mps - 0.025) < 1e-9);
+}
+
 void testLinkRequiresFreshTelemetry()
 {
   using namespace std::chrono_literals;
@@ -274,6 +364,10 @@ void testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored()
 
 int main()
 {
+  testStopDiscardsCommands();
+  testShutdownCancelsGripper();
+  testIdleAckDoesNotCancelTimeout();
+  testPlanarRampPreservesDirection();
   testGoldenVectors();
   testOmniVectorClampAndPriority();
   testOmniKinematicsAndWatchdog();

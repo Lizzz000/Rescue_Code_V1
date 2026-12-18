@@ -55,6 +55,7 @@ public:
 
   bool setDriveMode(DriveMode mode);
   DriveMode driveMode() const noexcept { return mode_; }
+  void clearCommands() noexcept;
   void resetRamp() noexcept { last_output_ = {}; }
 
   void updateTwist(CommandSource source, const Twist2D & twist, Clock::time_point now);

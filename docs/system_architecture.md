@@ -8,6 +8,12 @@
   - `omni_system`：唯一启动入口 `bringup.launch.py`（支持 `use_composable:=true` 将全部 4 个 C++ `LifecycleNode` 放入单进程容器）、`lifecycle_manager` 有序启停编排、参数化 URDF 及 Web 控制台。
 - **STM32 端（`STM32/`）**：纯底盘执行器 + 传感器网关——解析 `0x01`/`0x02` 指令、三轮 120° 全向运动学闭环、夹爪执行、250 ms 看门狗保护，以及 100 Hz 上报 `0x10` 遥测与 `0x11` 夹爪回执。
 
+### 底盘指令的生命周期
+
+- `ChassisNode` 仅在控制循环运行时接收速度和夹爪指令。停用节点时调用 `ChassisSession::shutdownSafe()`，清除速度、待发夹爪命令及重试状态。已经发给下位机的动作无法通过清空队列撤回。
+- `VelocityArbiter` 在急停或禁用时清空遥控和自主速度，忽略期间收到的速度。恢复后等待新指令。平移速度按两轴达到目标所需时间的较大值同步插值，角速度单独限加速度。
+- `ChassisSession` 按请求 ID 匹配夹爪回执，停用后保留 ID 计数器。未受理时每隔 50 ms 重发，含首次最多发送 3 次。Idle 不算受理，Moving 停止重发并等待终态，命令超时后另留 500 ms 接收反馈。
+
 ## 2. ROS 2 节点与数据流
 
 ```mermaid

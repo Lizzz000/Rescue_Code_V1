@@ -66,7 +66,7 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
       return create_subscription<geometry_msgs::msg::Twist>(
         topic, rclcpp::QoS(10),
         [this, src](const geometry_msgs::msg::Twist::SharedPtr msg) {
-          if (session_) {
+          if (session_ && loop_timer_) {
             session_->updateTwist(
               src, {msg->linear.x, msg->linear.y, msg->angular.z}, ChassisSession::Clock::now());
           }
@@ -103,10 +103,10 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
       [this](
         const omni_interfaces::srv::GripperCommand::Request::SharedPtr req,
         omni_interfaces::srv::GripperCommand::Response::SharedPtr res) {
-        if (!session_) {
+        if (!session_ || !loop_timer_) {
           res->accepted = false;
           res->req_id = 0U;
-          res->message = "not configured";
+          res->message = "chassis inactive";
           return;
         }
         if (req->action > static_cast<std::uint8_t>(GripperAction::Reset)) {

@@ -11,11 +11,19 @@ VelocityArbiter::VelocityArbiter(ArbiterLimits limits)
 {
 }
 
+void VelocityArbiter::clearCommands() noexcept
+{
+  teleop_ = {};
+  autonomy_ = {};
+  has_last_sample_ = false;
+  resetRamp();
+}
+
 bool VelocityArbiter::setDriveMode(DriveMode mode)
 {
   mode_ = mode;
   if (mode_ == DriveMode::Disabled || mode_ == DriveMode::Estop) {
-    last_output_ = {};
+    clearCommands();
   }
   return true;
 }
@@ -23,6 +31,9 @@ bool VelocityArbiter::setDriveMode(DriveMode mode)
 void VelocityArbiter::updateTwist(
   CommandSource source, const Twist2D & twist, Clock::time_point now)
 {
+  if (mode_ == DriveMode::Disabled || mode_ == DriveMode::Estop) {
+    return;
+  }
   const Twist2D sanitized = clampTwist(twist);
   switch (source) {
     case CommandSource::Teleop:
@@ -67,23 +78,29 @@ ArbitratedCommand VelocityArbiter::sample(Clock::time_point now)
   }
 
   Twist2D target{};
-  if (mode_ == DriveMode::TeleopOnly) {
-    if (isFresh(teleop_, now, limits_.teleop_timeout)) {
-      target = teleop_.twist;
-      out.active_source = CommandSource::Teleop;
-    }
-  } else {  // DriveMode::Auto: Teleop > Autonomy
-    if (isFresh(teleop_, now, limits_.teleop_timeout)) {
-      target = teleop_.twist;
-      out.active_source = CommandSource::Teleop;
-    } else if (isFresh(autonomy_, now, limits_.cmd_timeout)) {
-      target = autonomy_.twist;
-      out.active_source = CommandSource::Autonomy;
-    }
+  if (isFresh(teleop_, now, limits_.teleop_timeout)) {
+    target = teleop_.twist;
+    out.active_source = CommandSource::Teleop;
+  } else if (mode_ == DriveMode::Auto && isFresh(autonomy_, now, limits_.cmd_timeout)) {
+    target = autonomy_.twist;
+    out.active_source = CommandSource::Autonomy;
   }
 
-  last_output_.vx = slewToward(last_output_.vx, target.vx, limits_.max_acc_vx_mps2, dt_s);
-  last_output_.vy = slewToward(last_output_.vy, target.vy, limits_.max_acc_vy_mps2, dt_s);
+  // 用两轴所需时间的较大值同步插值，避免斜向起步或制动时偏离目标方向。
+  const double dx = target.vx - last_output_.vx;
+  const double dy = target.vy - last_output_.vy;
+  const double ax = limits_.max_acc_vx_mps2;
+  const double ay = limits_.max_acc_vy_mps2;
+  const double ramp_s = std::max(ax > 0 ? std::abs(dx) / ax : 0.0,
+    ay > 0 ? std::abs(dy) / ay : 0.0);
+  if (ramp_s <= dt_s) {
+    last_output_.vx = target.vx;
+    last_output_.vy = target.vy;
+  } else {
+    const double fraction = dt_s / ramp_s;
+    last_output_.vx += dx * fraction;
+    last_output_.vy += dy * fraction;
+  }
   last_output_.wz = slewToward(last_output_.wz, target.wz, limits_.max_acc_wz_rad_s2, dt_s);
   last_output_ = clampTwist(last_output_);
 

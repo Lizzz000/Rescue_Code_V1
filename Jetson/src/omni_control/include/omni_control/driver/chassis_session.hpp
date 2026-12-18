@@ -70,6 +70,8 @@ public:
     double chassis_radius_m, double wheel_radius_m);
 
 private:
+  bool acceptGripperAck(const GripperAck & ack);
+  void serviceGripper(Clock::time_point now);
   bool sendBytes(const std::vector<std::uint8_t> & bytes);
 
   std::unique_ptr<SerialPort> port_;
@@ -81,11 +83,16 @@ private:
   bool reconnect_attempted_{false};
 
   std::uint32_t next_req_id_{1U};
-  std::optional<GripperCmd> pending_gripper_;
-  Clock::time_point last_gripper_tx_{};
-  Clock::time_point gripper_req_start_{};
-  std::chrono::milliseconds gripper_timeout_{0};
-  int gripper_retries_{0};
+  struct GripperTransaction
+  {
+    GripperCmd command{};
+    GripperState status{GripperState::Idle};
+    Clock::time_point deadline{};
+    Clock::time_point next_send{};
+    int attempts_left{0};
+    bool acknowledged{false};
+  };
+  GripperTransaction gripper_;
 
   int unlock_burst_remaining_{0};
   bool prev_watchdog_latched_{false};
@@ -93,8 +100,6 @@ private:
 
   Stm32Telemetry latest_telemetry_{};
   std::optional<Clock::time_point> last_telemetry_rx_;
-  std::uint32_t last_gripper_req_id_{0U};
-  GripperState last_gripper_ack_status_{GripperState::Idle};
   CommandSource active_source_{CommandSource::None};
   std::uint64_t rx_frames_{0U};
   std::uint64_t tx_frames_{0U};

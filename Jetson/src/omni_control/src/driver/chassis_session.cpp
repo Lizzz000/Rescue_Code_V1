@@ -35,15 +35,13 @@ std::uint32_t ChassisSession::requestGripper(
   cmd.action = action;
   cmd.target_deg = target_deg;
   cmd.timeout_ms = effective_timeout_ms;
-  pending_gripper_ = cmd;
-  last_gripper_req_id_ = cmd.req_id;
-  last_gripper_ack_status_ = GripperState::Moving;
-  last_gripper_tx_ = now - std::chrono::milliseconds(100);
-  gripper_req_start_ = now;
-  // 串口丢了即时 ACK 时，在命令超时后再留 500 ms，避免状态永远停在 Moving。
-  gripper_timeout_ =
-    std::chrono::milliseconds(effective_timeout_ms) + std::chrono::milliseconds(500);
-  gripper_retries_ = 3;
+  gripper_ = {};
+  gripper_.command = cmd;
+  gripper_.status = GripperState::Moving;
+  gripper_.next_send = now;
+  // 给即时 ACK 丢失后的遥测回执留 500 ms。
+  gripper_.deadline = now + std::chrono::milliseconds(effective_timeout_ms + 500);
+  gripper_.attempts_left = 3;
   return cmd.req_id;
 }
 
@@ -66,7 +64,9 @@ void ChassisSession::shutdownSafe()
     }
     port_->close();
   }
-  arbiter_.resetRamp();
+  arbiter_.clearCommands();
+  active_source_ = CommandSource::None;
+  gripper_ = {};
   unlock_burst_remaining_ = 0;
   prev_watchdog_latched_ = false;
   last_telemetry_rx_.reset();
@@ -172,14 +172,14 @@ void ChassisSession::step(
           latest_telemetry_ = st;
           last_telemetry_rx_ = now;
           // 下位机可能只回一帧即时 Moving，终态写在 0x10 里。
-          if (last_gripper_req_id_ != 0U && !pending_gripper_.has_value() &&
-            last_gripper_ack_status_ == GripperState::Moving &&
+          if (gripper_.acknowledged &&
+            gripper_.status == GripperState::Moving &&
             (st.gripper_state == GripperState::Reached ||
             st.gripper_state == GripperState::Stalled ||
             st.gripper_state == GripperState::Timeout ||
             st.gripper_state == GripperState::Rejected))
           {
-            last_gripper_ack_status_ = st.gripper_state;
+            gripper_.status = st.gripper_state;
           }
           if (on_telemetry) {
             on_telemetry(st);
@@ -187,24 +187,10 @@ void ChassisSession::step(
         }
       } else if (frame.msg_id == ChassisProtocol::kMsgGripperAck) {
         GripperAck ack;
-        if (ChassisProtocol::decodeGripperAck(frame, ack) &&
-          static_cast<std::uint8_t>(ack.status) <= static_cast<std::uint8_t>(GripperState::Rejected))
+        if (ChassisProtocol::decodeGripperAck(frame, ack) && acceptGripperAck(ack) &&
+          on_gripper_ack)
         {
-          if (last_gripper_req_id_ != 0U && ack.req_id != last_gripper_req_id_) {
-            continue;
-          }
-          last_gripper_req_id_ = ack.req_id;
-          last_gripper_ack_status_ = ack.status;
-          // Idle 不算受理。Moving 和任何终态都说明 STM32 已经收到这一帧 0x02。
-          if (pending_gripper_.has_value() && pending_gripper_->req_id == ack.req_id &&
-            ack.status != GripperState::Idle)
-          {
-            pending_gripper_.reset();
-            gripper_retries_ = 0;
-          }
-          if (on_gripper_ack) {
-            on_gripper_ack(ack);
-          }
+          on_gripper_ack(ack);
         }
       }
     }
@@ -229,21 +215,36 @@ void ChassisSession::step(
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
   }
 
-  if (last_gripper_ack_status_ == GripperState::Moving && gripper_timeout_.count() > 0 &&
-    (now - gripper_req_start_) >= gripper_timeout_)
-  {
-    pending_gripper_.reset();
-    gripper_retries_ = 0;
-    last_gripper_ack_status_ = GripperState::Timeout;
-  }
+  serviceGripper(now);
+}
 
-  if (pending_gripper_.has_value() && gripper_retries_ > 0 &&
-    (now - last_gripper_tx_) >= std::chrono::milliseconds(50))
+bool ChassisSession::acceptGripperAck(const GripperAck & ack)
+{
+  if (gripper_.command.req_id == 0U || ack.req_id != gripper_.command.req_id ||
+    ack.status == GripperState::Idle || ack.status > GripperState::Rejected)
   {
-    sendBytes(ChassisProtocol::encodeGripper(*pending_gripper_));
-    last_gripper_tx_ = now;
-    --gripper_retries_;
+    return false;
   }
+  gripper_.status = ack.status;
+  gripper_.acknowledged = true;
+  return true;
+}
+
+void ChassisSession::serviceGripper(Clock::time_point now)
+{
+  if (gripper_.status != GripperState::Moving) {
+    return;
+  }
+  if (now >= gripper_.deadline) {
+    gripper_.status = GripperState::Timeout;
+    return;
+  }
+  if (gripper_.acknowledged || gripper_.attempts_left == 0 || now < gripper_.next_send) {
+    return;
+  }
+  sendBytes(ChassisProtocol::encodeGripper(gripper_.command));
+  gripper_.next_send = now + std::chrono::milliseconds(50);
+  --gripper_.attempts_left;
 }
 
 SessionStats ChassisSession::stats() const
@@ -256,8 +257,8 @@ SessionStats ChassisSession::stats() const
   s.crc_errors = parser_.crcErrors();
   s.active_source = active_source_;
   s.drive_mode = arbiter_.driveMode();
-  s.last_gripper_req_id = last_gripper_req_id_;
-  s.last_gripper_ack_status = last_gripper_ack_status_;
+  s.last_gripper_req_id = gripper_.command.req_id;
+  s.last_gripper_ack_status = gripper_.status;
   s.last_error = last_error_;
   return s;
 }
