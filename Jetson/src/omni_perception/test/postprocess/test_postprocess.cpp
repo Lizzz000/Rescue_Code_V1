@@ -180,10 +180,39 @@ void emptyAndUnknownClass()
   truncated.features = 4;
   CHECK(processor.run(truncated, opt, unknown.names, labels).empty());
   CHECK(cv::countNonZero(labels) == 0);
+  // 有框但行内放不下掩膜系数，不能跨行取数。
+  truncated.features = 6;
+  CHECK(processor.run(truncated, opt, unknown.names, labels).empty());
+  CHECK(cv::countNonZero(labels) == 0);
   auto missing = unknown.input();
   missing.detections = nullptr;
   CHECK(processor.run(missing, opt, unknown.names, labels).empty());
   CHECK(cv::countNonZero(labels) == 0);
+}
+
+void denseBudgetAndTies()
+{
+  SegPostprocessor processor;
+  for (bool e2e : {false, true}) {
+    Frame f(e2e, 1024, {64, 64}, {64, 64}, 3);
+    // 高分重复框不能耗尽预算，同分保留原行及其掩膜系数。
+    for (std::size_t i = 0; i < 1021; ++i) {
+      f.row(i, 1, 1, 16, 16, .9f, 0);
+    }
+    f.row(1021, 1, 1, 16, 16, .9f, 1);
+    f.row(1022, 30, 30, 16, 16, .7f, 0);
+    f.row(1023, 48, 48, 16, 16, .7f, 0);
+    SegOptions opt;
+    opt.max_detections = 3;
+    opt.mask_scale = 1;
+    opt.want_instance_masks = true;
+    const auto result = compare(processor, f, opt);
+    CHECK(result.size() == 3 && result[1].class_id == 1 && result[2].bbox.x == 30);
+    opt.max_detections = 1;
+    compare(processor, f, opt);
+    opt.max_detections = 1024;
+    compare(processor, f, opt);
+  }
 }
 
 void randomizedEquivalence()
@@ -216,6 +245,7 @@ int main()
   geometryAndNms();
   masksAndOwnership();
   emptyAndUnknownClass();
+  denseBudgetAndTies();
   randomizedEquivalence();
   std::cout << "postprocess: " << passed << " passed, " << failed << " failed\n";
   return failed ? 1 : 0;

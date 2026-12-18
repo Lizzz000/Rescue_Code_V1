@@ -7,7 +7,7 @@
 add_library(vision_yolo_headers INTERFACE)
 target_include_directories(vision_yolo_headers INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/.. ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(vision_yolo_headers INTERFACE ${OpenCV_LIBS})
-add_library(vision_postprocess STATIC postprocess.cpp)
+add_library(vision_postprocess STATIC postprocess.cpp candidates.cpp)
 target_compile_features(vision_postprocess PUBLIC cxx_std_17)
 set_target_properties(vision_postprocess PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(vision_postprocess PUBLIC vision_yolo_headers)

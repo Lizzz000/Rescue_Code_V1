@@ -21,7 +21,8 @@ if(TARGET vision_camera)
   target_link_libraries(test_capture_startup PRIVATE vision_camera)
 else()
   target_sources(test_capture_startup PRIVATE
-    ../../vision/camera/camera.cpp ../../vision/camera/gstreamer/gstreamer.cpp ../../vision/camera/neon/i420.cpp
+    ../../vision/camera/camera.cpp ../../vision/camera/gstreamer/gstreamer.cpp
+    ../../vision/camera/gstreamer/sample_pixels.cpp ../../vision/camera/neon/i420.cpp
     ../../vision/camera/v4l2_controls.cpp)
   target_compile_definitions(test_capture_startup PRIVATE VISION_ENABLE_NVMM=0)
 endif()

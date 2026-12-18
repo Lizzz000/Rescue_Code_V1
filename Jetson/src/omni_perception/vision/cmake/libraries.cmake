@@ -12,6 +12,7 @@ vision_static_library(vision_camera
   vision/camera/camera.cpp
   vision/camera/v4l2_controls.cpp
   vision/camera/gstreamer/gstreamer.cpp
+  vision/camera/gstreamer/sample_pixels.cpp
   vision/camera/neon/i420.cpp)
 vision_core_target(vision_camera)
 target_link_libraries(vision_camera PUBLIC ${OpenCV_LIBS} Threads::Threads

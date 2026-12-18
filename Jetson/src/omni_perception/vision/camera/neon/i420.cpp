@@ -109,13 +109,12 @@ inline ColourTerms colourTerms(const unsigned char * u, const unsigned char * v)
 inline uint8x16_t neonChannel(
   const std::array<int32x4_t, 4> & scaled, const std::array<int32x4_t, 4> & terms)
 {
-  const auto first = vcombine_s16(
-    vqmovn_s32(vshrq_n_s32(vaddq_s32(scaled[0], terms[0]), kShift)),
-    vqmovn_s32(vshrq_n_s32(vaddq_s32(scaled[1], terms[1]), kShift)));
-  const auto second = vcombine_s16(
-    vqmovn_s32(vshrq_n_s32(vaddq_s32(scaled[2], terms[2]), kShift)),
-    vqmovn_s32(vshrq_n_s32(vaddq_s32(scaled[3], terms[3]), kShift)));
-  return vcombine_u8(vqmovun_s16(first), vqmovun_s16(second));
+  // 舍入偏置已含在色度项中。ADDHN 直接取和的高 16 位，剩余 4 位在饱和到字节时移除。
+  const auto first = vaddhn_high_s32(
+    vaddhn_s32(scaled[0], terms[0]), scaled[1], terms[1]);
+  const auto second = vaddhn_high_s32(
+    vaddhn_s32(scaled[2], terms[2]), scaled[3], terms[3]);
+  return vqshrun_high_n_s16(vqshrun_n_s16(first, kShift - 16), second, kShift - 16);
 }
 
 inline void neonRow(

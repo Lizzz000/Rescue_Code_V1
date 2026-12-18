@@ -347,6 +347,7 @@ def main() -> int:
                 [
                     'src/omni_perception/test/postprocess/test_postprocess.cpp',
                     'src/omni_perception/vision/yolo/postprocess.cpp',
+                    'src/omni_perception/vision/yolo/candidates.cpp',
                 ],
                 tmp_dir / 'test_postprocess.exe',
                 env,

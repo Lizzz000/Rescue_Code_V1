@@ -1,4 +1,5 @@
 #include "yolo/postprocess.hpp"
+#include "yolo/candidates.hpp"
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
 #include <algorithm>
@@ -27,48 +28,6 @@ Letterbox letterboxFor(const cv::Size & src, const cv::Size & input)
 }
 
 namespace {
-inline bool decodeBoxCorners(
-  double x0, double y0, double x1, double y1,
-  const cv::Size & image, double gain, double pad_x, double pad_y, BBox2i & box)
-{
-  if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1) ||
-    x1 <= x0 || y1 <= y0)
-  {return false;}
-  x0 = (x0 - pad_x) / gain;
-  y0 = (y0 - pad_y) / gain;
-  x1 = (x1 - pad_x) / gain;
-  y1 = (y1 - pad_y) / gain;
-  if (x1 <= 0 || y1 <= 0 || x0 >= image.width || y0 >= image.height)
-  {return false;}
-  const int left = std::min(image.width - 1,
-    static_cast<int>(std::lround(std::clamp(x0, 0.0, static_cast<double>(image.width)))));
-  const int top = std::min(image.height - 1,
-    static_cast<int>(std::lround(std::clamp(y0, 0.0, static_cast<double>(image.height)))));
-  const int right = static_cast<int>(std::lround(std::clamp(x1, 0.0,
-      static_cast<double>(image.width))));
-  const int bottom = static_cast<int>(std::lround(std::clamp(y1, 0.0,
-      static_cast<double>(image.height))));
-  if (right <= left || bottom <= top) {return false;}
-  box = BBox2i{left, top, right - left, bottom - top};
-  return true;
-}
-
-// 解码 end-to-end 行的前六项。类号和置信度合法后才写入交付结果。
-inline bool decodeEndToEndBox(
-  const float * row, const cv::Size & image,
-  double gain, double pad_x, double pad_y,
-  BBox2i & box, int & class_id, float & confidence)
-{
-  const double cls = row[5];
-  if (!std::isfinite(row[4]) || !std::isfinite(cls) || row[4] < 0 || row[4] > 1 ||
-    cls < 0 || cls > std::numeric_limits<int>::max() || std::trunc(cls) != cls ||
-    !decodeBoxCorners(row[0], row[1], row[2], row[3], image, gain, pad_x, pad_y, box))
-  {return false;}
-  class_id = static_cast<int>(cls);
-  confidence = row[4];
-  return true;
-}
-
 /// 将类别编号映射为 mono8 标签；先用宽整数相加，避免大类别编号溢出。
 inline int maskLabelFor(int class_id, int label_offset)
 {
@@ -161,15 +120,18 @@ public:
 
     // 尺寸不同仍复用容量；各算子在当前尺寸视图内写入，不初始化或复制旧 scratch。
     cv::Mat probability = probability_buffer_.view(roi.height, roi.width, CV_32F);
-    cv::Mat resized = resized_buffer_.view(output_size.height, output_size.width, CV_32F);
     cv::Mat binary = binary_buffer_.view(output_size.height, output_size.width, CV_8UC1);
     cv::multiply(cropped, -1.0, probability, 1.0, CV_32F);
     cv::exp(probability, probability);
     cv::add(probability, 1.0, probability, cv::noArray(), CV_32F);
     cv::divide(1.0, probability, probability, CV_32F);
     probability_buffer_.verifyView(probability);
-    cv::resize(probability, resized, output_size, 0, 0, cv::INTER_LINEAR);
-    resized_buffer_.verifyView(resized);
+    cv::Mat resized = probability;
+    if (probability.size() != output_size) {
+      resized = resized_buffer_.view(output_size.height, output_size.width, CV_32F);
+      cv::resize(probability, resized, output_size, 0, 0, cv::INTER_LINEAR);
+      resized_buffer_.verifyView(resized);
+    }
     // 1x1 数组与标量在部分 OpenCV 版本存在形状歧义，显式处理单像素。
     if (resized.total() == 1) {
       binary.at<std::uint8_t>(0, 0) = resized.at<float>(0, 0) > 0.5f ? 255 : 0;
@@ -250,49 +212,6 @@ private:
   ScratchBuffer legacy_scaled_buffer_;
 };
 
-/// 当前主机输出中的候选；掩膜系数只借用，不进入跨线程结果。
-struct Candidate
-{
-  float conf{0.0f};
-  int cls{0};
-  BBox2i box{};
-  cv::Rect2d letterbox_box{};  // 两种布局的 NMS 均使用未裁剪、未取整的 letterbox 坐标。
-  const float * coeff{nullptr};
-};
-
-// 两种布局共用原 legacy 的同类别 greedy NMS；置信度降序，同分保留解码顺序。
-// 每个候选最多比较 max_detections 个已保留框，达到输出预算立即停止。
-void limitCandidates(std::vector<Candidate> & candidates, const SegOptions & options)
-{
-  std::stable_sort(candidates.begin(), candidates.end(),
-    [](const Candidate & a, const Candidate & b) {return a.conf > b.conf;});
-  const std::size_t maximum = static_cast<std::size_t>(std::max(1, options.max_detections));
-  std::size_t kept = 0;
-  for (std::size_t i = 0; i < candidates.size() && kept < maximum; ++i) {
-    const Candidate & candidate = candidates[i];
-    const auto & box = candidate.letterbox_box;
-    bool suppressed = false;
-    for (std::size_t j = 0; j < kept; ++j) {
-      const Candidate & previous = candidates[j];
-      if (candidate.cls != previous.cls) {continue;}
-      const auto & other = previous.letterbox_box;
-      const double width = std::min(box.x + box.width, other.x + other.width) -
-        std::max(box.x, other.x);
-      const double height = std::min(box.y + box.height, other.y + other.height) -
-        std::max(box.y, other.y);
-      if (width <= 0 || height <= 0) {continue;}
-      const double intersection = width * height;
-      const double area = box.area() + other.area() - intersection;
-      if (area > 0 && intersection / area > options.iou_threshold) {
-        suppressed = true;
-        break;
-      }
-    }
-    if (!suppressed) {candidates[kept++] = candidate;}
-  }
-  candidates.resize(kept);
-}
-
 // 保留 legacy 原有去 padding 区域，后续按原图插值再裁到实例框。
 cv::Rect legacyMaskContent(
   const Letterbox & lb, const cv::Size & input, const cv::Size & prototype)
@@ -317,7 +236,7 @@ cv::Rect legacyMaskContent(
 struct SegPostprocessor::Workspace
 {
   MaskWorkspace mask;
-  std::vector<Candidate> candidates;
+  yolo_detail::CandidateDecoder decoder;
   std::vector<float> legacy_coefficients;
 };
 
@@ -349,51 +268,14 @@ std::vector<SegDetection> SegPostprocessor::run(
 
   // 画幅、变换和行跨度属于整张张量；每个检测只校验模型输出的数值。
   if (!out0 || !std::isfinite(pad_x) || !std::isfinite(pad_y) ||
-    (end_to_end && output.features < 6))
+    proto_count_ < 0 || (end_to_end && (output.features < 6 ||
+      (need_masks && output.prototypes && output.features - 6 < static_cast<std::size_t>(proto_count_)))))
   {return {};}
-  const std::size_t rows = output.rows;
-  auto & candidates = workspace_->candidates;
-  candidates.clear();
-  candidates.reserve(std::min<std::size_t>(rows, 64));
-  if (end_to_end) {
-    const std::size_t stride = output.features;
-    for (std::size_t i = 0; i < rows; ++i) {
-      const float * row = out0 + i * stride;
-      if (row[4] < options.conf_threshold) {continue;}
-      Candidate candidate;
-      if (!decodeEndToEndBox(row, image_size, gain, pad_x, pad_y,
-          candidate.box, candidate.cls, candidate.conf)) {continue;}
-      candidate.letterbox_box = cv::Rect2d(row[0], row[1],
-        static_cast<double>(row[2]) - row[0], static_cast<double>(row[3]) - row[1]);
-      candidate.coeff = row + 6;
-      candidates.push_back(candidate);
-    }
-  } else {
-    const int classes = static_cast<int>(output.features) - 4 - proto_count_;
-    for (std::size_t i = 0; i < rows; ++i) {
-      Candidate candidate;
-      bool valid_scores = classes > 0;
-      for (int cls = 0; cls < classes; ++cls) {
-        const float score = out0[(static_cast<std::size_t>(4) + cls) * rows + i];
-        if (!std::isfinite(score) || score < 0 || score > 1) {valid_scores = false; break;}
-        if (cls == 0 || score > candidate.conf) {candidate.conf = score; candidate.cls = cls;}
-      }
-      if (!valid_scores || candidate.conf < options.conf_threshold) {continue;}
-      const double center_x = out0[i], center_y = out0[rows + i];
-      const double width = out0[2 * rows + i], height = out0[3 * rows + i];
-      const double left = center_x - width * 0.5, top = center_y - height * 0.5;
-      if (!decodeBoxCorners(left, top, left + width, top + height, image_size,
-          gain, pad_x, pad_y, candidate.box)) {continue;}
-      candidate.letterbox_box = cv::Rect2d(left, top, width, height);
-      candidate.coeff = out0 + (static_cast<std::size_t>(4) + classes) * rows + i;
-      candidates.push_back(candidate);
-    }
-  }
-  limitCandidates(candidates, options);
+  const auto & candidates = workspace_->decoder.select(output, options);
 
   std::vector<SegDetection> results;
   results.reserve(candidates.size());
-  for (const Candidate & candidate : candidates) {
+  for (const auto & candidate : candidates) {
     SegDetection detection;
     detection.confidence = candidate.conf;
     detection.class_id = candidate.cls;
@@ -418,7 +300,7 @@ std::vector<SegDetection> SegPostprocessor::run(
   // 置信度升序写入标签图，高分实例覆盖重叠区域。
   for (std::size_t count = mask_count; count > 0; --count) {
     const std::size_t index = count - 1;
-    const Candidate & candidate = candidates[index];
+    const auto & candidate = candidates[index];
     SegDetection & detection = results[index];
     cv::Mat binary;
     cv::Rect destination;
@@ -433,7 +315,7 @@ std::vector<SegDetection> SegPostprocessor::run(
         destination.size());
     } else {
       for (std::size_t i = 0; i < legacy_coefficients.size(); ++i) {
-        legacy_coefficients[i] = candidate.coeff[i * rows];
+        legacy_coefficients[i] = candidate.coeff[i * output.rows];
       }
       binary = workspace_->mask.renderLegacy(prototypes, legacy_coefficients.data(),
         proto_size_, legacy_content, image_size, detection.bbox, mask_frame);

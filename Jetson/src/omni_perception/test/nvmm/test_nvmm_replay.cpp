@@ -39,6 +39,25 @@ bool called(std::initializer_list<std::string_view> expected)
   return std::equal(expected.begin(), expected.end(), calls.begin(), calls.end());
 }
 
+void checkRowWidths()
+{
+  // 非对齐起点，源行末尾无填充，覆盖整块、连续两块及所有尾部长度。
+  for (int pixels = 2; pixels <= 47; ++pixels) {
+    std::vector<std::uint8_t> input(1 + 3 * pixels);
+    for (std::size_t i = 1; i < input.size(); ++i) {
+      input[i] = static_cast<std::uint8_t>(i * 37);
+    }
+    std::vector<std::uint8_t> output(1 + 4 * pixels + 16, sentinel);
+    auto expected = output;
+    for (int x = 0; x < pixels; ++x) {
+      std::copy_n(input.data() + 1 + 3 * x, 3, expected.data() + 1 + 4 * x);
+      expected[1 + 4 * x + 3] = 0;
+    }
+    vision_camera::detail::copyBgrToBgrxRow(input.data() + 1, output.data() + 1, pixels);
+    check(output == expected, "非对齐 BGRx 行保持通道顺序和边界字节");
+  }
+}
+
 void expectFailure(
   Failure injected, std::string_view diagnostic, std::initializer_list<std::string_view> expected)
 {
@@ -109,6 +128,7 @@ int NvBufSurfaceDestroy(NvBufSurface * surface)
 
 int main()
 {
+  checkRowWidths();
   std::string error = "previous error";
   auto result = vision_camera::uploadReplayBgr(source.data(), width, height, source_pitch, error);
   check(result && result->numFilled == 1 && error.empty(), "交付一个填充完整的 NVMM 表面");

@@ -12,7 +12,7 @@ find_library(ORT_LIB onnxruntime HINTS ${ORT_ROOT}/lib REQUIRED)
 
 set(vision ${CMAKE_CURRENT_SOURCE_DIR}/../../../Jetson/src/omni_perception/vision)
 add_executable(gazebo_vision main.cpp
-  ${vision}/node/seg_ros.cpp ${vision}/yolo/postprocess.cpp
+  ${vision}/node/seg_ros.cpp ${vision}/yolo/postprocess.cpp ${vision}/yolo/candidates.cpp
   ${vision}/field/field.cpp ${vision}/field/color.cpp ${vision}/field/debug.cpp
   ${vision}/field/opencv/morphology.cpp ${vision}/field/opencv/geometry.cpp
   ${vision}/field/opencv/halves.cpp ${vision}/field/opencv/score.cpp

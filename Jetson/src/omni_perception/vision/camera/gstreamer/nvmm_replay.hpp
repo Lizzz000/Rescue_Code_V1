@@ -7,8 +7,35 @@
 #include <string>
 
 #include <nvbufsurface.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace vision_camera {
+namespace detail {
+
+inline void copyBgrToBgrxRow(const std::uint8_t * source, std::uint8_t * row, int width)
+{
+#if defined(__aarch64__)
+  // 只加载完整的 16 个 BGR 像素，行尾可能没有任何可读填充。
+  for (; width >= 16; width -= 16) {
+    const auto bgr = vld3q_u8(source);
+    const uint8x16x4_t bgrx{{bgr.val[0], bgr.val[1], bgr.val[2], vdupq_n_u8(0)}};
+    vst4q_u8(row, bgrx);
+    source += 48;
+    row += 64;
+  }
+#endif
+  for (; width > 0; --width) {
+    row[0] = source[0];
+    row[1] = source[1];
+    row[2] = source[2];
+    row[3] = 0;
+    row += 4;
+    source += 3;
+  }
+}
+}  // namespace detail
 
 // 文件回放的 CPU BGR 帧上传到与生产推理兼容的 BGRx 表面。调用方持有源像素直到返回。
 inline std::shared_ptr<NvBufSurface> uploadReplayBgr(
@@ -67,14 +94,7 @@ inline std::shared_ptr<NvBufSurface> uploadReplayBgr(
     for (int y = 0; y < height; ++y) {
       const auto * source = data + static_cast<std::size_t>(y) * stride;
       auto * row = destination + static_cast<std::size_t>(y) * pitch;
-      for (int x = 0; x < width; ++x) {
-        row[0] = source[0];
-        row[1] = source[1];
-        row[2] = source[2];
-        row[3] = 0;
-        row += 4;
-        source += 3;
-      }
+      detail::copyBgrToBgrxRow(source, row, width);
     }
     synced = NvBufSurfaceSyncForDevice(surface.get(), 0, 0) == 0;
   }
