@@ -3,7 +3,7 @@
   <name>omni_recorder</name>
   <version>0.3.1</version>
   <description>Independent C++ camera stream and PC preview/MP4 recording console.</description>
-  <maintainer email="li@todo.todo">li</maintainer>
+  <maintainer email="dev@gc-rescue.local">GC Rescue</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <build_depend>pkg-config</build_depend>

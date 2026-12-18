@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""ROS 2 operator console node for 3-wheel omnidirectional chassis."""
+from __future__ import annotations
+
+from collections import deque
+from pathlib import Path
+import time
+
+from omni_system.teleop_state import TeleopState
+from omni_system.web_server import ConsoleWebServer
+
+
+def _resolve_web_root() -> Path:
+    """安装后的 share/web 优先，源码树回退到包目录旁的 web。"""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        installed = Path(get_package_share_directory('omni_system')) / 'web'
+        if installed.is_dir():
+            return installed
+    except Exception:
+        pass
+    return Path(__file__).resolve().parent.parent / 'web'
+
+
+try:
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+    from geometry_msgs.msg import Twist
+    from sensor_msgs.msg import CompressedImage
+    from omni_interfaces.msg import (
+        ChassisTelemetry,
+        FieldObservation,
+        LifecycleSummary,
+        MissionStatus,
+        VisionTaskState,
+    )
+    from omni_interfaces.srv import (
+        GripperCommand,
+        LifecycleControl,
+        MissionControl,
+        SetDriveMode,
+    )
+    from std_srvs.srv import Trigger
+except ImportError:
+    Node = object
+    Twist = CompressedImage = ChassisTelemetry = FieldObservation = None
+    LifecycleSummary = MissionStatus = VisionTaskState = None
+    GripperCommand = LifecycleControl = MissionControl = SetDriveMode = Trigger = None
+    rclpy = QoSProfile = ReliabilityPolicy = DurabilityPolicy = None
+
+
+class OmniConsoleNode(Node):
+    def __init__(self) -> None:
+        super().__init__('system_console_node')
+        host = str(self.declare_parameter('web_host', '127.0.0.1').value)
+        port = int(self.declare_parameter('web_port', 8092).value)
+        open_deg = float(self.declare_parameter('gripper_open_deg', 0.0).value)
+        close_deg = float(self.declare_parameter('gripper_close_deg', -50.0).value)
+        max_linear = float(self.declare_parameter('max_linear_mps', 0.80).value)
+        max_wz = float(self.declare_parameter('max_wz_rad_s', 3.50).value)
+
+        self.teleop = TeleopState(max_linear=max_linear, max_wz=max_wz)
+        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel/teleop', 10)
+        self.mode_client = self.create_client(SetDriveMode, '/chassis/set_drive_mode')
+        self.gripper_client = self.create_client(GripperCommand, '/chassis/gripper_command')
+        self.clear_wd_client = self.create_client(Trigger, '/chassis/clear_watchdog')
+        self.mission_client = self.create_client(MissionControl, '/mission/control')
+        self.lifecycle_client = (
+            self.create_client(LifecycleControl, '/system/lifecycle_command')
+            if LifecycleControl is not None else None
+        )
+
+        self.web = ConsoleWebServer(
+            self.teleop,
+            web_root=_resolve_web_root(),
+            host=host,
+            port=port,
+            gripper_open_deg=open_deg,
+            gripper_close_deg=close_deg,
+        )
+
+        self.web.update_telemetry({'safe_zone': self.declare_parameter('safe_zone', '').value})
+        self.recent_steps = deque(maxlen=6)
+        self.create_subscription(ChassisTelemetry, '/chassis/telemetry', self._on_telemetry, 10)
+        transient_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(MissionStatus, '/mission/status', self._on_mission, transient_qos)
+        if LifecycleSummary is not None:
+            self.create_subscription(
+                LifecycleSummary, '/system/lifecycle_status', self._on_lifecycle, transient_qos)
+        if CompressedImage is not None and QoSProfile is not None:
+            preview_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
+            self.create_subscription(
+                CompressedImage, '/detect_node/preview', self._on_preview, preview_qos)
+            self.create_subscription(
+                FieldObservation, '/detect_node/field/results', self._on_field, preview_qos)
+        if VisionTaskState is not None and QoSProfile is not None:
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(VisionTaskState, '/detect_node/active_task', self._on_task, qos)
+
+        self.web.start()
+        self.create_timer(0.05, self._on_tick)
+
+    def _report_action_error(self, message: str) -> None:
+        self.get_logger().warn(message)
+        self.web.update_telemetry({'last_action_error': message})
+
+    def _attach_result_logger(self, future, label: str) -> None:
+        def _done(fut) -> None:
+            try:
+                res = fut.result()
+            except Exception as exc:
+                self._report_action_error(f'{label} failed: {exc}')
+                return
+            if res is None:
+                self._report_action_error(f'{label}: empty response')
+                return
+            ok = getattr(res, 'accepted', getattr(res, 'success', True))
+            if not ok:
+                detail = getattr(res, 'message', 'rejected')
+                self._report_action_error(f'{label} rejected: {detail}')
+            else:
+                self.web.update_telemetry({'last_action_error': ''})
+        future.add_done_callback(_done)
+
+    def _on_telemetry(self, msg) -> None:
+        self.web.update_telemetry({
+            'link_online': bool(msg.link_online),
+            'imu_ready': bool(msg.imu_ready),
+            'last_error': str(msg.last_error),
+            'crc_errors': int(msg.crc_errors),
+            'battery_v': round(float(msg.battery_v), 2),
+            'gripper_pos_deg': round(float(msg.gripper_pos_deg), 1),
+            'watchdog_latched': bool(msg.watchdog_latched),
+            'motor_fault': bool(msg.motor_fault),
+            'drive_mode': int(msg.drive_mode),
+            'active_source': int(msg.active_source),
+            'odom': {'x': round(msg.odom_x_m, 3), 'y': round(msg.odom_y_m, 3), 'yaw': round(msg.yaw_rad, 3)},
+        })
+
+    def _on_lifecycle(self, msg) -> None:
+        nodes = [
+            {'name': name, 'state': label}
+            for name, label in zip(msg.node_names, msg.state_labels)
+        ]
+        self.web.update_telemetry({
+            'lifecycle': {
+                'all_active': bool(msg.all_active),
+                'nodes': nodes,
+                'last_event': str(msg.last_event),
+            },
+        })
+
+    def _on_mission(self, msg) -> None:
+        step = f'{msg.state_name}  {msg.detail}'.rstrip()
+        if not self.recent_steps or self.recent_steps[0][1] != step:
+            self.recent_steps.appendleft((time.strftime('%H:%M:%S'), step))
+        self.web.update_telemetry({
+            'recent_steps': list(self.recent_steps),
+            'drop_side': int(msg.drop_side),
+            'locked_cargo_class': str(msg.locked_cargo_class),
+            'mission_state': str(msg.state_name),
+            'mission_detail': str(msg.detail),
+            'departure_zone': str(msg.departure_zone),
+            'holding_cargo': bool(msg.holding_cargo),
+            'delivered_supply': int(msg.delivered_supply_count),
+            'delivered': int(msg.delivered_total_count),
+            'left_half_visits': int(msg.left_half_visits),
+            'right_half_visits': int(msg.right_half_visits),
+            'arena_pose': {
+                'x': round(float(msg.arena_x_m), 3),
+                'y': round(float(msg.arena_y_m), 3),
+                'yaw': round(float(msg.arena_yaw_rad), 3),
+            },
+        })
+
+    def _on_task(self, msg) -> None:
+        status = {'vision_task': str(msg.task)}
+        if msg.task != 'field':
+            status['field'] = None
+        self.web.update_telemetry(status)
+
+    def _on_field(self, msg) -> None:
+        self.web.update_telemetry({'field': {
+            'quality': msg.quality,
+            'reason': msg.reason or msg.hold_reason,
+            'committed': msg.valid and msg.committed,
+            'whole': msg.whole_center.valid,
+            'left': msg.left_center.valid,
+            'right': msg.right_center.valid,
+            'measured_edges': msg.measured_edges,
+        }})
+
+    def _on_preview(self, msg) -> None:
+        self.web.update_preview_jpeg(bytes(msg.data))
+
+    def _call_drive_mode(self, mode: int) -> None:
+        if SetDriveMode is None or not self.mode_client.service_is_ready():
+            self._report_action_error('drive_mode service unavailable')
+            return
+        req = SetDriveMode.Request()
+        req.mode = int(mode)
+        self._attach_result_logger(self.mode_client.call_async(req), 'drive_mode')
+
+    def _call_gripper(self, action: int, target_deg: float) -> None:
+        if GripperCommand is None or not self.gripper_client.service_is_ready():
+            self._report_action_error('gripper service unavailable')
+            return
+        req = GripperCommand.Request()
+        req.action = int(action)
+        req.target_deg = float(target_deg)
+        req.timeout_ms = 1500
+        self._attach_result_logger(self.gripper_client.call_async(req), 'gripper')
+
+    def _call_clear_wd(self) -> None:
+        if Trigger is None or not self.clear_wd_client.service_is_ready():
+            self._report_action_error('clear_watchdog service unavailable')
+            return
+        self._attach_result_logger(
+            self.clear_wd_client.call_async(Trigger.Request()), 'clear_watchdog')
+
+    def _call_mission(self, command: int) -> None:
+        if MissionControl is None or not self.mission_client.service_is_ready():
+            self._report_action_error('mission service unavailable')
+            return
+        req = MissionControl.Request()
+        req.command = int(command)
+        self._attach_result_logger(self.mission_client.call_async(req), 'mission')
+
+    def _call_lifecycle(self, command: int, target_node: str) -> None:
+        if LifecycleControl is None or self.lifecycle_client is None or not self.lifecycle_client.service_is_ready():
+            self._report_action_error('lifecycle service unavailable')
+            return
+        req = LifecycleControl.Request()
+        req.command = int(command)
+        req.target_node = str(target_node)
+        self._attach_result_logger(self.lifecycle_client.call_async(req), 'lifecycle')
+
+    def _on_tick(self) -> None:
+        for kind, payload in self.web.poll_actions():
+            try:
+                if kind == 'drive_mode':
+                    self._call_drive_mode(payload)
+                elif kind == 'gripper':
+                    action, target_deg = payload
+                    self._call_gripper(action, target_deg)
+                elif kind == 'clear_watchdog':
+                    self._call_clear_wd()
+                elif kind == 'mission':
+                    self._call_mission(payload)
+                elif kind == 'lifecycle':
+                    cmd, target = payload
+                    self._call_lifecycle(cmd, target)
+            except Exception as exc:
+                self._report_action_error(f'action {kind} error: {exc}')
+        cmd = self.teleop.sample_to_publish(time.monotonic())
+        if cmd is None:
+            return
+        msg = Twist()
+        msg.linear.x = cmd.vx
+        msg.linear.y = cmd.vy
+        msg.angular.z = cmd.wz
+        self.cmd_pub.publish(msg)
+
+    def destroy_node(self) -> None:
+        self.web.stop()
+        super().destroy_node()
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = OmniConsoleNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

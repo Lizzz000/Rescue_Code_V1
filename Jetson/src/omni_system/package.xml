@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>omni_system</name>
+  <version>2.0.0</version>
+  <description>System bringup, parameterized URDF, ROS 2 Jazzy lifecycle manager, and operator web console for Rescue_omni.</description>
+  <maintainer email="dev@gc-rescue.local">GC Rescue</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>lifecycle_msgs</exec_depend>
+  <exec_depend>omni_interfaces</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclcpp_components</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

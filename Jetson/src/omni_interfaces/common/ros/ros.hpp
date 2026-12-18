@@ -85,6 +85,8 @@ struct RecognitionRosConversion
 #include <stdexcept>
 #include <string>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 
 namespace rescue
@@ -97,20 +99,54 @@ public:
 };
 
 // 生产值只能由统一配置提供；不在节点声明中维护另一套数字默认值。
-template<class T>
+template<class T, class NodeT>
 T declareRequired(
-  rclcpp::Node & node, const char * name,
+  NodeT & node, const char * name,
   const rcl_interfaces::msg::ParameterDescriptor & descriptor =
     rcl_interfaces::msg::ParameterDescriptor{})
 {
   // 类型由模板固定，值取 ROS override；未提供值或类型不符均转为可定位的配置错误。
   // 这里只声明单项参数，不代替统一装配层的范围、路径与跨节点连接校验。
   try {
-    return node.declare_parameter<T>(name, descriptor);
+    if (node.has_parameter(name)) {
+      T value{};
+      if (node.get_parameter(name, value)) {
+        return value;
+      }
+      throw std::runtime_error("parameter exists with incompatible type");
+    }
+    return node.template declare_parameter<T>(name, descriptor);
   } catch (const std::exception & error) {
     throw ConfigurationError(std::string("required parameter '") + name + "': " + error.what());
   }
 }
+
+namespace qos
+{
+inline rclcpp::QoS transientLocalQos(std::size_t depth = 1)
+{
+  return rclcpp::QoS(depth).reliable().transient_local();
+}
+
+inline rclcpp::QoS sensorDataQos(std::size_t depth = 1)
+{
+  return rclcpp::SensorDataQoS().keep_last(depth);
+}
+
+inline rclcpp::PublisherOptions noIntraProcessPubOptions()
+{
+  rclcpp::PublisherOptions opts;
+  opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+  return opts;
+}
+
+inline rclcpp::SubscriptionOptions noIntraProcessSubOptions()
+{
+  rclcpp::SubscriptionOptions opts;
+  opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+  return opts;
+}
+}  // namespace qos
 }  // namespace rescue
 
 // ---- 运行入口 ----
@@ -136,6 +172,12 @@ struct RuntimeRole
 {
   const char * name;
   int (*run)(int, char **);
+};
+
+struct LifecycleRole
+{
+  const char * name;
+  int (*run)(int, char **, bool managed);
 };
 
 // SIGINT 可在节点已加入 ROS 图、但仍创建服务时关闭 context。
@@ -168,7 +210,62 @@ int runNodeRole(int argc, char ** argv)
     std::cerr << "runtime failure\n";
     result = 1;
   }
-  rclcpp::shutdown();
+  if (rclcpp::ok()) {rclcpp::shutdown();}
+  return result;
+}
+
+// Jazzy LifecycleNode 独立入口：--managed 保持 unconfigured 由 lifecycle_manager 编排；
+// 否则自动 configure + activate，退出前自动 deactivate + cleanup。
+template<class LifecycleNodeT>
+int runLifecycleRole(int argc, char ** argv, bool managed = false)
+{
+  int result = 0;
+  try {
+    rclcpp::init(argc, argv);
+    auto node = std::make_shared<LifecycleNodeT>();
+    if (!managed) {
+      const auto configured = node->configure();
+      if (configured.id() != lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
+        std::cerr << "configuration: lifecycle configure failed for " << node->get_name() << '\n';
+        if (rclcpp::ok()) {rclcpp::shutdown();}
+        return 2;
+      }
+      const auto activated = node->activate();
+      if (activated.id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+        std::cerr << "runtime: lifecycle activate failed for " << node->get_name() << '\n';
+        node->cleanup();
+        if (rclcpp::ok()) {rclcpp::shutdown();}
+        return 1;
+      }
+    }
+    if (rclcpp::ok()) {
+      rclcpp::executors::SingleThreadedExecutor executor;
+      executor.add_node(node->get_node_base_interface());
+      executor.spin();
+    }
+    const auto cur = node->get_current_state().id();
+    if (cur == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+      node->deactivate();
+    }
+    if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
+      node->cleanup();
+    }
+  } catch (const ConfigurationError & error) {
+    std::cerr << "configuration: " << error.what() << '\n';
+    result = 2;
+  } catch (const rclcpp::exceptions::RCLError & error) {
+    if (!isShutdownContextError(error)) {
+      std::cerr << "runtime ROS failure: " << error.what() << '\n';
+      result = 1;
+    }
+  } catch (const std::exception & error) {
+    std::cerr << "runtime failure: " << error.what() << '\n';
+    result = 1;
+  } catch (...) {
+    std::cerr << "runtime failure\n";
+    result = 1;
+  }
+  if (rclcpp::ok()) {rclcpp::shutdown();}
   return result;
 }
 
@@ -219,6 +316,60 @@ inline int dispatchRuntime(int argc, char ** argv, std::initializer_list<Runtime
       // 保留 argv[argc] 的空指针约定；角色拒绝发生在这一初始化边界之前。
       ros_arguments.push_back(nullptr);
       return role.run(static_cast<int>(ros_arguments.size() - 1), ros_arguments.data());
+    }
+  }
+  std::cerr << "configuration: unsupported --role '" << selected << "'\n";
+  return 2;
+}
+
+// 支持 --role <name> [--managed] [--ros-args ...] 的生命周期入口分发。
+inline int dispatchLifecycleRuntime(
+  int argc, char ** argv, std::initializer_list<LifecycleRole> roles)
+{
+  std::string selected;
+  bool managed = false;
+  std::vector<char *> ros_arguments;
+  if (argc > 0) {ros_arguments.push_back(argv[0]);}
+  bool ros_section = false;
+  bool seen_role = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string argument(argv[i]);
+    if (argument == "--ros-args") {ros_section = true;}
+    if (!ros_section && argument == "--role") {
+      if (seen_role || i + 1 >= argc) {
+        std::cerr << "configuration: --role must occur once with a value\n";
+        return 2;
+      }
+      seen_role = true;
+      selected = argv[++i];
+    } else if (!ros_section && argument == "--managed") {
+      managed = true;
+    } else if (!ros_section && argument == "--help") {
+      std::cout << "Required: --role <";
+      const char * separator = "";
+      for (const auto & role : roles) {
+        std::cout << separator << role.name;
+        separator = "|";
+      }
+      std::cout << "> [--managed] [--ros-args ...]\n";
+      return 0;
+    } else if (!ros_section) {
+      std::cerr << "configuration: unknown runtime argument '" << argument << "'\n";
+      return 2;
+    } else {
+      ros_arguments.push_back(argv[i]);
+    }
+  }
+  if (selected.empty()) {
+    std::cerr << "configuration: --role is required\n";
+    return 2;
+  }
+  for (const auto & role : roles) {
+    if (selected == role.name) {
+      std::signal(SIGINT, SIG_DFL);
+      std::signal(SIGTERM, SIG_DFL);
+      ros_arguments.push_back(nullptr);
+      return role.run(static_cast<int>(ros_arguments.size() - 1), ros_arguments.data(), managed);
     }
   }
   std::cerr << "configuration: unsupported --role '" << selected << "'\n";

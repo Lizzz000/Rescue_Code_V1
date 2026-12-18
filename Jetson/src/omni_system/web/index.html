@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GC Rescue Omni Console</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111827; color: #e5e7eb; margin: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card { background: #1f2937; border-radius: 10px; padding: 16px; min-width: 0; }
+    #route { color: #93c5fd; font-weight: 600; }
+    #offline-banner { display: none; background: #991b1b; color: #fee2e2; padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-weight: 600; }
+    #action-err { color: #fca5a5; font-size: 0.9rem; min-height: 1.2em; }
+    #steps { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+    #status { max-height: 24rem; }
+    button { margin: 4px; padding: 8px 12px; border-radius: 6px; border: none; cursor: pointer; background: #2563eb; color: #fff; }
+    button.danger { background: #dc2626; }
+    button.warn { background: #d97706; }
+    pre { background: #0f172a; padding: 12px; border-radius: 6px; overflow: auto; }
+    img { width: 100%; border-radius: 8px; background: #0f172a; }
+  </style>
+</head>
+<body>
+  <h2>GC Rescue 三轮全向控制台</h2>
+  <div id="offline-banner">控制台连接已断开，正在重连...</div>
+  <p id="action-err"></p>
+  <div class="grid">
+    <div class="card">
+      <h3>底盘模式 &amp; 夹爪</h3>
+      <button onclick="post('/api/drive_mode', {mode: 2})">AUTO</button>
+      <button onclick="post('/api/drive_mode', {mode: 1})">TELEOP_ONLY</button>
+      <button onclick="post('/api/drive_mode', {mode: 0})">DISABLE</button>
+      <button class="danger" onclick="post('/api/drive_mode', {mode: 3})">ESTOP</button><br>
+      <button onclick="post('/api/gripper', {action: 1, target_deg: gripperOpenDeg})">张开夹爪</button>
+      <button onclick="post('/api/gripper', {action: 2, target_deg: gripperCloseDeg})">闭合夹爪</button>
+      <button onclick="post('/api/clear_watchdog', {})">解除看门狗</button>
+    </div>
+    <div class="card">
+      <h3>任务控制 (WASD 平移, Q/E 旋转)</h3>
+      <button onclick="post('/api/mission', {command: 1})">START</button>
+      <button onclick="post('/api/mission', {command: 2})">PAUSE</button>
+      <button onclick="post('/api/mission', {command: 3})">RESET</button>
+      <button onclick="post('/api/mission', {command: 4})">CLEAR_FAULT</button>
+      <p id="route">等待任务状态</p>
+      <h4>最近步骤 · 最新在上</h4>
+      <pre id="steps">—</pre>
+    </div>
+    <div class="card">
+      <h3>Lifecycle 生命周期</h3>
+      <button onclick="post('/api/lifecycle', {command: 1, target_node: ''})">全部激活</button>
+      <button class="warn" onclick="post('/api/lifecycle', {command: 2, target_node: ''})">全部停用</button>
+      <button class="danger" onclick="post('/api/lifecycle', {command: 3, target_node: ''})">全部复位</button>
+      <pre id="lifecycle">—</pre>
+    </div>
+    <div class="card">
+      <h3>实时遥测</h3>
+      <pre id="status">loading...</pre>
+    </div>
+    <div class="card">
+      <h3>视觉预览</h3>
+      <p id="vision"></p>
+      <img id="preview" alt="preview">
+    </div>
+  </div>
+  <script>
+    let gripperOpenDeg = 0.0;
+    let gripperCloseDeg = -50.0;
+
+    async function post(url, body) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          document.getElementById('action-err').textContent = data.error || ('HTTP ' + res.status);
+        }
+      } catch (err) {
+        document.getElementById('action-err').textContent = '请求失败: ' + err.message;
+      }
+    }
+    const keyMap = {
+      KeyW: [0.40, 0, 0], KeyS: [-0.40, 0, 0],
+      KeyA: [0, 0.40, 0], KeyD: [0, -0.40, 0],
+      KeyQ: [0, 0, 1.4], KeyE: [0, 0, -1.4]
+    };
+    const held = new Set();
+    let repeatTimer = null;
+
+    function sendHeld() {
+      let vx = 0, vy = 0, wz = 0;
+      held.forEach((code) => {
+        const value = keyMap[code];
+        if (!value) return;
+        vx += value[0];
+        vy += value[1];
+        wz += value[2];
+      });
+      post('/api/teleop', {vx, vy, wz});
+    }
+
+    function startRepeat() {
+      if (repeatTimer !== null) return;
+      repeatTimer = setInterval(() => {
+        if (held.size === 0) return;
+        sendHeld();
+      }, 100);
+    }
+
+    function stopAll() {
+      held.clear();
+      if (repeatTimer !== null) {
+        clearInterval(repeatTimer);
+        repeatTimer = null;
+      }
+      post('/api/release', {});
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (!keyMap[e.code] || e.repeat) return;
+      held.add(e.code);
+      sendHeld();
+      startRepeat();
+    });
+    window.addEventListener('keyup', (e) => {
+      if (!held.has(e.code)) return;
+      held.delete(e.code);
+      if (held.size === 0) stopAll();
+      else sendHeld();
+    });
+    window.addEventListener('blur', stopAll);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopAll();
+    });
+
+    let polling = false;
+    setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      try {
+        const res = await fetch('/api/status', { signal: ctrl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const {recent_steps = [], ...status} = await res.json();
+        document.getElementById('offline-banner').style.display = 'none';
+        if (typeof status.gripper_open_deg === 'number') gripperOpenDeg = status.gripper_open_deg;
+        if (typeof status.gripper_close_deg === 'number') gripperCloseDeg = status.gripper_close_deg;
+        document.getElementById('action-err').textContent = status.last_action_error || '';
+        const side = ['待定', '左半区', '右半区'][status.drop_side] || '待定';
+        const imu = status.imu_ready ? 'IMU 就绪' : 'IMU 未就绪';
+        if (status.departure_zone) {
+          document.getElementById('route').textContent =
+            `${status.departure_zone} → ${status.safe_zone} · ${side} · 已投 ${status.delivered} · ${imu}`;
+        }
+        document.getElementById('steps').textContent =
+          recent_steps.map(([time, step]) => time + '  ' + step).join('\n') || '—';
+        const lc = status.lifecycle || {};
+        const lcLines = (lc.nodes || []).map((n) => `${n.name}: ${n.state}`);
+        if (lc.last_event) lcLines.push('event: ' + lc.last_event);
+        document.getElementById('lifecycle').textContent = lcLines.join('\n') || '—';
+        const field = status.field;
+        let vision = status.vision_task === 'field' ? '等待安全区观测' : '物块分割';
+        if (status.vision_task === 'field' && field) {
+          const areas = [field.whole && '整框', field.left && '左区', field.right && '右区'];
+          const seen = field.committed ? areas.filter(Boolean).join(' / ') : '未确认';
+          vision = `${seen} · 实测 ${field.measured_edges}/4 边 · ${field.reason || field.quality}`;
+        }
+        document.getElementById('vision').textContent = vision;
+        document.getElementById('status').textContent = JSON.stringify(status, null, 2);
+        if (status.has_preview) {
+          document.getElementById('preview').src = '/api/preview.jpg?t=' + Date.now();
+        }
+      } catch (_err) {
+        document.getElementById('offline-banner').style.display = 'block';
+      } finally {
+        clearTimeout(timer);
+        polling = false;
+      }
+    }, 250);
+  </script>
+</body>
+</html>

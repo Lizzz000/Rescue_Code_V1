@@ -14,7 +14,7 @@ std::string random_id();
 // 同目录临时文件关闭后替换收据；不承诺断电持久性。
 void atomic_json(const std::filesystem::path& path, const nlohmann::json& value);
 struct ConsoleOptions {
-  std::filesystem::path output_dir = "D:/A1_Workspace/GC_Rescue/MP4";
+  std::filesystem::path output_dir = "recordings";
   std::string camera_host = "127.0.0.1";
   int camera_port = 18091, port = 8090, min_free_mib = 1024;
 };

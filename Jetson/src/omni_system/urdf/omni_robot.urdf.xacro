@@ -1,0 +1,113 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="rescue_omni_robot">
+  <xacro:arg name="chassis_radius" default="0.160"/>
+  <xacro:arg name="wheel_radius" default="0.038"/>
+  <xacro:arg name="camera_x" default="0.05"/>
+  <xacro:arg name="camera_y" default="0.0"/>
+  <xacro:arg name="camera_z" default="0.25"/>
+  <xacro:arg name="camera_pitch_rad" default="0.7167464"/>
+
+  <xacro:property name="chassis_radius" value="$(arg chassis_radius)"/>
+  <xacro:property name="chassis_height" value="0.095"/>
+  <xacro:property name="wheel_radius" value="$(arg wheel_radius)"/>
+  <xacro:property name="wheel_width" value="0.026"/>
+
+  <link name="base_footprint"/>
+
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 ${chassis_height * 0.5}" rpy="0 0 0"/>
+      <geometry>
+        <cylinder radius="${chassis_radius}" length="${chassis_height}"/>
+      </geometry>
+    </visual>
+  </link>
+
+  <joint name="base_footprint_to_base_link" type="fixed">
+    <parent link="base_footprint"/>
+    <child link="base_link"/>
+    <origin xyz="0 0 ${wheel_radius}" rpy="0 0 0"/>
+  </joint>
+
+  <!--
+    轮子局部 +X 沿径向向外，+Z 向上，+Y 为切向。
+    圆柱默认轴是 Z，rpy 把可视圆柱转到径向 +X。
+    关节轴取径向 -X。正关节速度是绕 -X 的正转，接地点 (0, 0, -r) 的线速度为
+    omega x r = (0, -w*r, 0)，轮缘向局部 -Y，车体被推向局部 +Y。
+    ChassisSession::wheelVelocitiesRadS 的正轮速是 v_i / r，
+    v_i = -sin(theta)*vx + cos(theta)*vy + R*wz。
+    前轮正 v_i 对应车体 +vy（局部 +Y），与这个关节正方向一致。
+  -->
+  <link name="wheel_front_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
+      <geometry>
+        <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="wheel_front_joint" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_front_link"/>
+    <origin xyz="${chassis_radius} 0.0 0.0" rpy="0 0 0"/>
+    <axis xyz="-1 0 0"/>
+  </joint>
+
+  <link name="wheel_left_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
+      <geometry>
+        <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="wheel_left_joint" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_left_link"/>
+    <origin xyz="${-0.5 * chassis_radius} ${0.8660254 * chassis_radius} 0.0" rpy="0 0 2.0943951"/>
+    <axis xyz="-1 0 0"/>
+  </joint>
+
+  <link name="wheel_right_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
+      <geometry>
+        <cylinder radius="${wheel_radius}" length="${wheel_width}"/>
+      </geometry>
+    </visual>
+  </link>
+  <joint name="wheel_right_joint" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_right_link"/>
+    <origin xyz="${-0.5 * chassis_radius} ${-0.8660254 * chassis_radius} 0.0" rpy="0 0 -2.0943951"/>
+    <axis xyz="-1 0 0"/>
+  </joint>
+
+  <link name="imu_link"/>
+  <joint name="base_to_imu" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0.0 0.0 0.045" rpy="0 0 0"/>
+  </joint>
+
+  <link name="gripper_link"/>
+  <joint name="base_to_gripper" type="fixed">
+    <parent link="base_link"/>
+    <child link="gripper_link"/>
+    <origin xyz="0.175 0.0 0.020" rpy="0 0 0"/>
+  </joint>
+
+  <link name="camera_link"/>
+  <joint name="base_to_camera" type="fixed">
+    <parent link="base_link"/>
+    <child link="camera_link"/>
+    <origin xyz="$(arg camera_x) $(arg camera_y) ${$(arg camera_z) - wheel_radius}" rpy="0.0 $(arg camera_pitch_rad) 0.0"/>
+  </joint>
+
+  <link name="camera_optical_frame"/>
+  <joint name="camera_to_optical" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
+  </joint>
+</robot>

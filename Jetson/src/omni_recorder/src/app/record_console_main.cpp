@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
       const std::string key = argv[i];
       if (key == "--help") {
         std::cout << "record_console: PC preview and H264 MP4 recording (libx264)\n"
-          "--output-dir D:/A1_Workspace/GC_Rescue/MP4 --port 8090\n"
+          "--output-dir recordings --port 8090\n"
           "--camera-host 127.0.0.1 --camera-port 18091 --min-free-mib 1024\n";
         return 0;
       }
@@ -84,9 +84,20 @@ int main(int argc, char** argv) {
     });
     server.Get(R"(/files/([A-Za-z0-9_.-]+\.mp4))", [&](const httplib::Request& req, httplib::Response& res) {
       const auto name = req.matches[1].str();
+      constexpr std::string_view kPartial = ".partial.mp4";
+      if (name.size() >= kPartial.size() &&
+          name.compare(name.size() - kPartial.size(), kPartial.size(), kPartial) == 0) {
+        res.status = 404;
+        return;
+      }
       const auto path = output / name;
-      if (!std::filesystem::is_regular_file(path) || std::filesystem::canonical(path).parent_path() != output) { res.status = 404; return; }
-      res.set_file_content(path.u8string(), "video/mp4");
+      std::error_code ec;
+      const auto canon = std::filesystem::canonical(path, ec);
+      if (ec || !std::filesystem::is_regular_file(canon, ec) || ec || canon.parent_path() != output) {
+        res.status = 404;
+        return;
+      }
+      res.set_file_content(canon.u8string(), "video/mp4");
     });
     auto control = [&](bool start, const httplib::Request& req, httplib::Response& res) {
       try {

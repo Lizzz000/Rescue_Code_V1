@@ -2,12 +2,12 @@
 
 ## 1. TensorRT 引擎准备
 
-将训练导出的 FP16 引擎放到 [Jetson/Models/](../Jetson/Models/README.md) 下的 `seg.fp16.trt`（或使用 `ros2 run omni_vision vision_engine_build` 从 ONNX 构建）。
+将训练导出的 FP16 引擎放到 [Jetson/models/](../Jetson/models/README.md) 下的 `seg.fp16.trt`（或使用 `ros2 run omni_perception vision_engine_build` 从 ONNX 构建）。
 
 ## 2. udev 固定串口别名
 
 ```bash
-sudo cp Jetson/src/omni_driver/udev/99-omni-chassis.rules /etc/udev/rules.d/
+sudo cp Jetson/src/omni_control/udev/99-omni-chassis.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
@@ -19,29 +19,29 @@ source /opt/ros/jazzy/setup.bash
 colcon build --base-paths src --packages-skip omni_recorder --cmake-args -DBUILD_TESTING=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 source install/local_setup.bash
 
-# 推荐使用 use_composable:=true 启用 vision/track/select/mission 单进程零拷贝通信
-ros2 launch omni_bringup bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyUSB0 baudrate:=921600 departure_zone:=zone_1
+# 推荐使用 use_composable:=true 启用全部 4 个 C++ Lifecycle 节点的单进程零拷贝容器
+ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyUSB0 baudrate:=921600 departure_zone:=zone_1
 ```
 
 ### 上车前核对路线
 
-在 `Jetson/` 下运行。前两条只打印配置，第三条启动节点并等待控制台的 START。
+在仓库根目录运行第一条打印配置，在 `Jetson/` 下运行后两条启动节点并等待控制台的 START。
 
 ```bash
-python3 tools/ros2_sim_harness.py --preview
-ros2 launch omni_bringup bringup.launch.py preview:=true departure_zone:=2 safe_zone:=blue
-ros2 launch omni_bringup bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false
+python3 tools/sim/ros2_sim_harness.py --preview
+ros2 launch omni_system bringup.launch.py preview:=true departure_zone:=2 safe_zone:=blue
+ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false
 ```
 
-| 想调整的项 | 临时启动参数 | [robot.yaml](../Jetson/src/omni_bringup/config/robot.yaml) 中的默认配置 |
+| 想调整的项 | 临时启动参数 | [robot.yaml](../Jetson/src/omni_system/config/robot.yaml) 中的默认配置 |
 | --- | --- | --- |
 | 出发区 | `departure_zone:=2`，也接受 `zone_2` 或 `right_red` | `match.active_departure_zone` |
 | 安全区 | `safe_zone:=auto` 随起点，`red` 指向 −X，`blue` 指向 +X | `match.safe_zone` |
 | 等待手动开始 | `auto_start:=false` | `match.auto_start` 默认为 true |
 
-启动参数优先，留空使用 YAML。手选安全区会同时改变搜区方向、停靠位、对方围栏和视觉内场颜色，起点与直行时长保持不变。对侧组合用于单独调试。预览中的转角相对摆车航向，实际搜区还要扣除找块时已转过的角度。Python 预览读取源码，ROS 默认读取安装目录。现场改源码后可传 `config:=$PWD/src/omni_bringup/config/robot.yaml`。
+启动参数优先，留空使用 YAML。手选安全区会同时改变搜区方向、停靠位、对方围栏和视觉内场颜色，起点与直行时长保持不变。对侧组合用于单独调试。预览中的转角相对摆车航向，实际搜区还要扣除找块时已转过的角度。Python 预览读取源码，ROS 默认读取安装目录。现场改源码后可传 `config:=$PWD/src/omni_system/config/robot.yaml`。
 
-`profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘和夹爪，`profile:=autonomy` 运行全流程。`use_composable:=true` 将 vision、track、select、mission 放入同一进程。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
+`profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘和夹爪（不依赖 `omni_perception` 构建），`profile:=autonomy` 运行全流程。`use_composable:=true` 将 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node` 放入同一容器进程并由 `lifecycle_manager` 有序激活。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
 
 控制台默认在 `http://127.0.0.1:8092`。顶部显示出发区、安全区、投放侧、已投数和 IMU，并保留最近 6 次任务步骤；视觉卡显示当前任务以及 field 的整框/左区/右区、实测边数和原因。出现停滞时，先看这些摘要，再对照 `/mission/status` 的 `state_name`、`detail`、`active_vision_task` 和对应输入。
 
@@ -54,16 +54,15 @@ ros2 launch omni_bringup bringup.launch.py departure_zone:=2 safe_zone:=auto aut
 | 蓝块没有绕行或触发太晚 | 确认 `active_vision_task` 为 `seg`；核对 `/detect_node/seg/detections` 的蓝块框、相机投影和 `control.blue_avoid`；控制台最近步骤看 `waiting_for_seg`、`avoid_blue_side`、`avoid_blue_pass`、`safe_wait_field` |
 | 仿真与实车视觉不一致 | 闭环仿真用编译后的 `mission_params`（`image_width`/`image_height`、`camera_*`、`cargo_center_height_m`）建相机，分割、场地图和 `roi` 诊断共用；现场仍需标定实际相机。 |
 
-没有下位机时，可以在 Jetson 上用虚拟串口把 15 个任务状态跑通：
+没有下位机时，可以在 Jetson 上用虚拟串口把 15 个任务状态跑通（在仓库根目录执行模拟器）：
 
 ```bash
-cd Jetson
-python3 tools/mock_stm32_chassis.py
+python3 tools/protocol/mock_stm32_chassis.py
 # 终端会打印从设备路径，例如 /dev/pts/4
-ros2 launch omni_bringup bringup.launch.py profile:=autonomy serial_device:=/dev/pts/4
+ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/pts/4
 ```
 
-然后打开 Web 控制台和 RViz。模拟器按 100 Hz 积分三轮全向里程计，250 ms 无速度指令会锁存看门狗，连续 3 帧 `DISABLE` 解锁；夹爪先回 `MOVING`，约 250 ms 后张开回 `REACHED`、闭合抓物回 `STALLED`。Windows 上没有 pty，用 `python tools/mock_stm32_chassis.py --self-test` 做内存环回。
+然后打开 Web 控制台和 RViz。模拟器按 100 Hz 积分三轮全向里程计，250 ms 无速度指令会锁存看门狗，连续 3 帧 `DISABLE` 解锁；夹爪先回 `MOVING`，约 250 ms 后张开回 `REACHED`、闭合抓物回 `STALLED`。Windows 上没有 pty，用 `python tools/protocol/mock_stm32_chassis.py --self-test` 做内存环回。
 
 ## 4. 关键校准项
 
@@ -73,7 +72,7 @@ ros2 launch omni_bringup bringup.launch.py profile:=autonomy serial_device:=/dev
 - **陀螺仪**只提供相对转角。把车头朝向中心后再启动，核对 `/chassis/telemetry` 的 `imu_ready`，左转时 `yaw_rad` 应增大（跨 ±π 时回绕）。直行时保持出发航向，撞散时累计实测转角，接近一圈时减速。IMU 未就绪时直行和撞散按时间执行，搜区按出发方向选择连续慢转的方向。
 - **首次搜区**用初始朝向加上实测转角，沿最短方向转到己方朝向，上限为 `control.safe_search_wz_rad_s`（1.50 rad/s）。若没看到目标，用 `control.scan_wz_rad_s`（0.45 rad/s）在己方朝向两侧各 `control.safe_search_half_angle_deg`（45°）范围内往复扫描。首次定位前不使用里程计的 x、y。
 - **首次定位**：进入己方搜索扇区后，目标半区可见就直接对准该半区，同时转向和靠近。只有整框时先向它靠近。首次朝向误差由整框/目标半区远边两端点经 `camera.projection` 反投影到地面 z=0 后按 `atan2(右x−左x, 左y−右y)` 求出；只有反投影不可用时才回退原像素斜率。相机需要能看到远处安全区，且车头正对时远边应在图像中水平。确认帧数由 `drop.zone_align_confirm_frames` 控制；首次对准前不会因超时盲推，丢失半区会重新寻找。确认后用半区停靠点建立场地坐标，后续返程和运送使用里程计。
-- **紫框与红蓝内场阈值**：在 [robot_advanced.yaml](../Jetson/src/omni_bringup/config/robot_advanced.yaml) 的 `vision.field` 调整。紫框为 `purple_hue_range_deg` `[-80, -15]`、`purple_chroma_ratio_min` `0.5`、`purple_L_range` `[8, 96]`；红内场为 `red_hue_range_deg` `[-12, 46]`、`red_chroma_ratio_min` `0.6`、`red_L_min` `15`；蓝内场为 `blue_hue_range_deg` `[-140, -80]`、`blue_chroma_ratio_min` `0.6`、`blue_L_min` `12`。`use_blue_interior` 由出发区和安全区决定，由 `match.safe_zone` / 出发区的 `safe_zone` / launch 的 `safe_zone:=` 同步，通常不要只手改 `robot_advanced.yaml` 的 `use_blue_interior`。两种内场共用 `red_inside_min` `0.15`、`red_cells_min` `4`、`red_outside_max` `0.25`、`red_cell_min` `0.10`，提交门槛为 `min_total_score` `0.45`、`min_purple_score` `0.28`。
+- **紫框与红蓝内场阈值**：在 [robot_advanced.yaml](../Jetson/src/omni_system/config/robot_advanced.yaml) 的 `vision.field` 调整。紫框为 `purple_hue_range_deg` `[-80, -15]`、`purple_chroma_ratio_min` `0.5`、`purple_L_range` `[8, 96]`；红内场为 `red_hue_range_deg` `[-12, 46]`、`red_chroma_ratio_min` `0.6`、`red_L_min` `15`；蓝内场为 `blue_hue_range_deg` `[-140, -80]`、`blue_chroma_ratio_min` `0.6`、`blue_L_min` `12`。`use_blue_interior` 由出发区和安全区决定，由 `match.safe_zone` / 出发区的 `safe_zone` / launch 的 `safe_zone:=` 同步，通常不要只手改 `robot_advanced.yaml` 的 `use_blue_interior`。两种内场共用 `red_inside_min` `0.15`、`red_cells_min` `4`、`red_outside_max` `0.25`、`red_cell_min` `0.10`，提交门槛为 `min_total_score` `0.45`、`min_purple_score` `0.28`。
 - **相机投影**：`camera.projection` 同时用于夹爪物理区匹配、蓝块投影和场地远边偏航，不只是视觉预览。上车后填写实测 `fx, fy, cx, cy`、镜头相对底盘中心的前左上坐标、向下俯角和物块中心高度；图像尺寸应与 `shared.image` 一致，切换分辨率时同步换算内参。先在已知距离核对投影，再调 `control.cargo_target_xy` 和 `control.cargo_align_tol_xy`。闭环仿真也读取同一组编译后的 `mission_params` 建相机，分割、场地图和 `roi` 诊断共用；无参 `--self-test` 保留独立基准。现场仍需标定实际相机。
 - **夹取物理区**：闭爪后把检测框中心投影到车体，目标块的前向范围由 `gripper.roi.forward_range_m`（仿真相机标定 8–20 cm）限定，横向视觉半宽由 `half_width_m`（默认 4.5 cm）限定。仿真物理夹取横向只有 ±3.5 cm，而三块夹紧后展示在 ±4 cm，所以识别半宽取 4.5 cm，不能直接用 3.5 cm；夹爪前方的块（例如投影前向约 0.201 m）在物理区外，不应计件。仿真的机械夹位、夹取区和裁判规则是物理真值，不随相机投影配置改变。
 - **蓝块避让与到点切帧**：`control.blue_avoid` 中 `enabled` 开关避让，`clearance_m` 是车心到块心的间距（默认 0.25 m，含车体与物块半径），`lookahead_m` 是前视距离（1.20 m），`min_confidence` 是蓝块检测门槛。已校准的运送先保持 seg；在去半区停靠点的直线前方发现阻挡蓝块时，每趟最多绕行一次：先侧移到间距外的横向位置，再沿原方向越过，之后继续用 seg 到停靠点。到停靠点后才切 field，并等待一帧新的场地观测；本趟绕过蓝块时到点必须视觉对准，不能直接盲推。关闭 `enabled` 时该段直接用 field 前往停靠点。
@@ -114,7 +113,7 @@ ros2 launch omni_bringup bringup.launch.py profile:=autonomy serial_device:=/dev
 
 ## 7. 配置加载与 mission_node 参数
 
-配置路径是 `Jetson/src/omni_bringup/config/robot.yaml`。`omni_bringup.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量, ...]` 列表。仓库配置约定不写空列表，编译阶段也会拒绝展开后的空列表。
+配置路径是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量, ...]` 列表。仓库配置约定不写空列表，编译阶段也会拒绝展开后的空列表。
 
 编译进 `mission_node` 的 ROS 参数名（不是 yaml 里的点分路径）包括：`max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`。对应的 yaml 键是 `match.max_targets_per_trip`、`match.operator_clear_required`、`match.match_duration_s`、`arena.arena_half_extent_m`、`arena.avoid_opponent_safe_zone`、`gripper.wait_timeout_s`。
 
@@ -122,21 +121,21 @@ ros2 launch omni_bringup bringup.launch.py profile:=autonomy serial_device:=/dev
 
 ## 8. WSL2 与 Jetson 闭环
 
-Jetson 实车按第 3 节启动。WSL2 Ubuntu 24.04 或 Linux 上可在 `Jetson/` 下使用 ROS 2 Jazzy 单独验证闭环，无需相机、TensorRT 和实体底盘。
+Jetson 实车按第 3 节启动。WSL2 Ubuntu 24.04 或 Linux 上可在仓库根目录与 `Jetson/` 下使用 ROS 2 Jazzy 单独验证闭环，无需相机、TensorRT 和实体底盘。
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-colcon build --base-paths src --packages-up-to omni_mission omni_driver omni_tracking
-source install/setup.bash
+colcon build --base-paths Jetson/src --build-base Jetson/build --install-base Jetson/install --packages-up-to omni_control omni_perception omni_system --cmake-args -DOMNI_ENABLE_VISION=OFF
+source Jetson/install/setup.bash
 # 默认：裁判通过后提前结束
-python3 tools/ros2_sim_harness.py --ros2-closed-loop --zone 2 --safe-zone auto \
-  --install-prefix "$PWD/install" --log-dir /tmp/omni-zone2
+python3 tools/sim/ros2_sim_harness.py --ros2-closed-loop --zone 2 --safe-zone auto \
+  --install-prefix "$PWD/Jetson/install" --log-dir /tmp/omni-zone2
 # 整场：等到 MISSION_COMPLETE 再评分
-python3 tools/ros2_sim_harness.py --ros2-closed-loop --zone 2 --safe-zone blue --full-match \
-  --install-prefix "$PWD/install" --log-dir /tmp/omni-zone2-blue
+python3 tools/sim/ros2_sim_harness.py --ros2-closed-loop --zone 2 --safe-zone blue --full-match \
+  --install-prefix "$PWD/Jetson/install" --log-dir /tmp/omni-zone2-blue
 # Gazebo Harmonic，带窗口运行时在 --gazebo 后加 --gui
-python3 tools/ros2_sim_harness.py --gazebo --zone 2 --safe-zone auto \
-  --install-prefix "$PWD/install" --log-dir /tmp/omni-gz-zone2
+python3 tools/sim/ros2_sim_harness.py --gazebo --zone 2 --safe-zone auto \
+  --install-prefix "$PWD/Jetson/install" --log-dir /tmp/omni-gz-zone2
 ```
 
 Gazebo 模式需要 Jazzy 环境中的 `gz sim`、`gz.transport13` 和 `gz.msgs10`。默认无头，`--gui` 需要可用的图形桌面或 WSLg。脚本在独立分区启动场地，等车体位姿和速度通道就绪后启动比赛，结束时关闭本次 Gazebo。比赛使用墙钟计时，运行期间请保持 Gazebo 实时播放。日志目录另存 `rescue_field.sdf` 和 `gz_sim.log`。单独打开 SDF 只能看初始场地，完整任务请用上面的命令。
@@ -146,11 +145,11 @@ Gazebo 模式需要 Jazzy 环境中的 `gz sim`、`gz.transport13` 和 `gz.msgs1
 要检查轮地接触、夹爪碰撞和虚拟相机，可在上述 ROS 环境中单独构建仿真视觉程序。需要 Gazebo Transport 13、OpenCV 和 ONNX Runtime 的 C++ 开发文件。将 `ORT_ROOT` 指向含 `include/` 和 `lib/` 的目录，`MODEL` 指向已有的静态输入 YOLO26-seg 模型，首个输出形状为 `[1,300,38]`。
 
 ```bash
-cmake -S tools/gazebo_vision -B build/gazebo_vision \
+cmake -S tools/sim/gazebo_vision -B Jetson/build/gazebo_vision \
   -DORT_ROOT="$ORT_ROOT" -DCMAKE_BUILD_TYPE=Release
-cmake --build build/gazebo_vision -j4
-python3 tools/ros2_sim_harness.py --onnx "$MODEL" --zone 1 --safe-zone red \
-  --full-match --install-prefix "$PWD/install" --log-dir /tmp/omni-gz-physical
+cmake --build Jetson/build/gazebo_vision -j4
+python3 tools/sim/ros2_sim_harness.py --onnx "$MODEL" --zone 1 --safe-zone red \
+  --full-match --install-prefix "$PWD/Jetson/install" --log-dir /tmp/omni-gz-physical
 ```
 
 `--onnx` 启用 `gazebo_wheels`，三轮由独立关节驱动，轴向低摩擦近似全向轮滚子。夹爪和物块由接触力推动，航向来自仿真 IMU。相机图像经 CPU 推理，复用实车后处理和场地识别。查 `camera.csv` 和每十帧保存的图像可对照 `events.jsonl` 中的目标切换。裁判按开爪时的物块位置计分。
@@ -165,14 +164,14 @@ python3 tools/ros2_sim_harness.py --onnx "$MODEL" --zone 1 --safe-zone red \
 
 闭环仿真用编译后的 `mission_params` 中的 `image_width`/`image_height`、`camera_*` 和 `cargo_center_height_m` 构造同一个相机，供分割、场地观测与 `roi` 诊断共用；改 `camera.projection` 或 `shared.image` 后模拟画面会同步变化。无参 `--self-test` 仍使用独立基准；仿真机械夹位、夹取区和裁判规则不随视觉配置改变。现场仍需标定实际相机。
 
-`Jetson/src/` 里的包是 `omni_interfaces`、`omni_description`、`omni_driver`、`omni_vision`、`omni_tracking`、`omni_mission`、`omni_console`、`omni_recorder`、`omni_bringup`。Launch 文件只有 `Jetson/src/omni_bringup/launch/bringup.launch.py`，以及它包含的 `Jetson/src/omni_description/launch/description.launch.py`。
+`Jetson/src/` 里的包是 `omni_interfaces`、`omni_perception`、`omni_control`、`omni_system`、`omni_recorder`。Launch 文件只有 `Jetson/src/omni_system/launch/bringup.launch.py`。
 
-无下位机时的闭环只在 Linux 上成立（WSL2 或 Jetson）：先跑 `Jetson/tools/mock_stm32_chassis.py`，把它打印的 pty 从设备填进 `serial_device`。这个脚本只模拟底盘，验证视觉闭环需要真实视觉输入或上面的场地仿真。Windows 没有 pty，不能做这套串口闭环。
+无下位机时的闭环只在 Linux 上成立（WSL2 或 Jetson）：先跑 `tools/protocol/mock_stm32_chassis.py`，把它打印的 pty 从设备填进 `serial_device`。这个脚本只模拟底盘，验证视觉闭环需要真实视觉输入或上面的场地仿真。Windows 没有 pty，不能做这套串口闭环。
 
 主机配置测试在仓库根目录执行：
 
 ```bash
-python Jetson/src/omni_bringup/test/test_bringup_config.py
+python Jetson/src/omni_system/test/test_system_config.py
 ```
 
-期望最后一行是 `test_bringup_config PASSED`。
+期望最后一行是 `test_system_config PASSED`。

@@ -1,22 +1,20 @@
-# Rescue_omni — Jetson ROS 2 上位机工作区
+# Rescue_omni — Jetson ROS 2 Jazzy 上位机工作区
 
-## 功能包清单（`src/`）
+## 功能包清单（`src/`，5 个精简功能包）
 
 | 包名 | 职责 |
 | --- | --- |
-| `omni_interfaces` | 统一消息、服务与共享纯 C++ 头文件（`common/`） |
-| `omni_description` | 三轮 120° 全向 URDF/Xacro 模型与 TF 树 |
-| `omni_driver` | `ChassisSession` + 3-DOF `VelocityArbiter`（矢量限幅与三轮逆解） |
-| `omni_vision` | GStreamer NVMM 零拷贝采集 + TensorRT YOLO Seg + CUDA/OpenCV Lab 场地识别 |
-| `omni_tracking` | OC-SORT 多目标跟踪与安全目标选择 |
-| `omni_mission` | 15 状态全向自主搬运状态机（定时出发，首次视觉对准后启用场地里程计） |
-| `omni_console` | 非抢串口 Web 控制台（`http://127.0.0.1:8092/`，支持 WASD+QE 与 MJPEG 预览） |
-| `omni_recorder` | 独立相机录制与回放工具 |
-| `omni_bringup` | 全量必选参数编译与 `observe / teleop / autonomy` 启动入口 |
+| `omni_interfaces` | 统一消息、服务（含 `LifecycleSummary` / `LifecycleControl`）与纯 C++ / Jazzy Lifecycle 公共头文件（`common/`） |
+| `omni_perception` | `DetectNode`（GStreamer NVMM + TensorRT YOLO Seg + CUDA/OpenCV 场地识别）与融合 `TargetTrackerNode`（OC-SORT 跟踪 + 安全目标选择，零跳转） |
+| `omni_control` | `ChassisNode`（串口 v2 + 3-DOF `VelocityArbiter`）与 `MissionNode`（15 状态全向自主搬运状态机，单通道 `/cmd_vel/autonomy`） |
+| `omni_system` | 统一配置编译、参数化 URDF/Xacro、ROS 2 Jazzy `lifecycle_manager` 编排、Web 控制台（`http://127.0.0.1:8092/`，WASD+QE 与 JPEG 快照预览）与 `bringup.launch.py` |
+| `omni_recorder` | 独立相机 MJPEG 推流与 PC 端 H.264 MP4 录制工具 |
 
-## 宿主机无硬件校验
+模型目录位于 [`models/`](models/README.md)。
+
+## 宿主机无硬件校验（仓库根目录执行）
 
 ```bash
 python tools/run_host_tests.py
-python tools/serial_codec_cli.py self-test
+python tools/protocol/serial_codec_cli.py self-test
 ```

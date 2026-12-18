@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""ROS 2 Jazzy Lifecycle Manager and pure-Python coordinator for Rescue_omni."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import threading
+import time
+from typing import Callable
+
+try:
+    import rclpy
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from lifecycle_msgs.srv import ChangeState, GetState
+    from omni_interfaces.msg import LifecycleSummary
+    from omni_interfaces.srv import LifecycleControl
+except ImportError:
+    rclpy = None
+    ReentrantCallbackGroup = MultiThreadedExecutor = None
+    Node = object
+    DurabilityPolicy = QoSProfile = ReliabilityPolicy = None
+    ChangeState = GetState = None
+    LifecycleSummary = LifecycleControl = None
+
+
+STATE_UNCONFIGURED = 1
+STATE_INACTIVE = 2
+STATE_ACTIVE = 3
+STATE_FINALIZED = 4
+
+TRANSITION_CONFIGURE = 1
+TRANSITION_CLEANUP = 2
+TRANSITION_ACTIVATE = 3
+TRANSITION_DEACTIVATE = 4
+
+STATE_LABELS = {
+    0: 'unknown',
+    STATE_UNCONFIGURED: 'unconfigured',
+    STATE_INACTIVE: 'inactive',
+    STATE_ACTIVE: 'active',
+    STATE_FINALIZED: 'finalized',
+}
+
+
+@dataclass
+class ManagedNodeStatus:
+    name: str
+    state_id: int = 0
+    state_label: str = 'unknown'
+
+
+class LifecycleCoordinator:
+    """Deterministic lifecycle transition planner (pure Python, testable without ROS)."""
+
+    def __init__(self, managed_nodes: list[str] | tuple[str, ...]) -> None:
+        self.managed_nodes = [str(n) for n in managed_nodes if str(n)]
+        self.states: dict[str, int] = {name: STATE_UNCONFIGURED for name in self.managed_nodes}
+        self.last_event: str = 'initialized'
+
+    def set_state(self, node_name: str, state_id: int) -> None:
+        if node_name in self.states:
+            self.states[node_name] = int(state_id)
+
+    def all_active(self) -> bool:
+        return bool(self.managed_nodes) and all(
+            self.states.get(n, 0) == STATE_ACTIVE for n in self.managed_nodes
+        )
+
+    def summary_rows(self) -> tuple[list[str], list[int], list[str]]:
+        names = list(self.managed_nodes)
+        ids = [self.states.get(n, 0) for n in names]
+        labels = [STATE_LABELS.get(i, 'unknown') for i in ids]
+        return names, ids, labels
+
+    def _targets(self, target_node: str, reverse: bool = False) -> list[str]:
+        if target_node:
+            if target_node not in self.states:
+                raise ValueError(f'unknown managed node: {target_node!r}')
+            return [target_node]
+        return list(reversed(self.managed_nodes)) if reverse else list(self.managed_nodes)
+
+    def bring_up(
+        self,
+        transition_fn: Callable[[str, int], bool],
+        get_state_fn: Callable[[str], int] | None = None,
+        target_node: str = '',
+    ) -> tuple[bool, str]:
+        for name in self._targets(target_node, reverse=False):
+            if get_state_fn is not None:
+                cur = get_state_fn(name)
+                if cur > 0:
+                    self.states[name] = cur
+            cur = self.states.get(name, STATE_UNCONFIGURED)
+            if cur == STATE_ACTIVE:
+                continue
+            if cur == STATE_UNCONFIGURED:
+                if not transition_fn(name, TRANSITION_CONFIGURE):
+                    self.last_event = f'configure failed: {name}'
+                    return False, self.last_event
+                self.states[name] = STATE_INACTIVE
+                cur = STATE_INACTIVE
+            if cur == STATE_INACTIVE:
+                if not transition_fn(name, TRANSITION_ACTIVATE):
+                    self.last_event = f'activate failed: {name}'
+                    return False, self.last_event
+                self.states[name] = STATE_ACTIVE
+        self.last_event = f'activated {target_node or "all"}'
+        return True, self.last_event
+
+    def bring_down(
+        self,
+        transition_fn: Callable[[str, int], bool],
+        get_state_fn: Callable[[str], int] | None = None,
+        target_node: str = '',
+        cleanup: bool = True,
+    ) -> tuple[bool, str]:
+        for name in self._targets(target_node, reverse=True):
+            if get_state_fn is not None:
+                cur = get_state_fn(name)
+                if cur > 0:
+                    self.states[name] = cur
+            cur = self.states.get(name, STATE_UNCONFIGURED)
+            if cur == STATE_ACTIVE:
+                if not transition_fn(name, TRANSITION_DEACTIVATE):
+                    self.last_event = f'deactivate failed: {name}'
+                    return False, self.last_event
+                self.states[name] = STATE_INACTIVE
+                cur = STATE_INACTIVE
+            if cleanup and cur == STATE_INACTIVE:
+                if not transition_fn(name, TRANSITION_CLEANUP):
+                    self.last_event = f'cleanup failed: {name}'
+                    return False, self.last_event
+                self.states[name] = STATE_UNCONFIGURED
+        self.last_event = f'deactivated {target_node or "all"}'
+        return True, self.last_event
+
+    def reset(
+        self,
+        transition_fn: Callable[[str, int], bool],
+        get_state_fn: Callable[[str], int] | None = None,
+        target_node: str = '',
+    ) -> tuple[bool, str]:
+        ok, msg = self.bring_down(transition_fn, get_state_fn, target_node=target_node, cleanup=True)
+        if not ok:
+            return False, msg
+        return self.bring_up(transition_fn, get_state_fn, target_node=target_node)
+
+
+class LifecycleManagerNode(Node):
+    """ROS 2 Jazzy Lifecycle Manager orchestrating managed C++ nodes."""
+
+    def __init__(self) -> None:
+        super().__init__('lifecycle_manager_node')
+        managed = list(self.declare_parameter('managed_nodes', ['chassis_node']).value)
+        self._autostart = bool(self.declare_parameter('autostart', True).value)
+        self._timeout_s = float(self.declare_parameter('service_timeout_s', 5.0).value)
+        self.coordinator = LifecycleCoordinator(managed)
+        self._lock = threading.Lock()
+        self._cb_group = ReentrantCallbackGroup()
+        self._executor: MultiThreadedExecutor | None = None
+
+        self._change_clients = {
+            name: self.create_client(
+                ChangeState, f'/{name}/change_state', callback_group=self._cb_group)
+            for name in self.coordinator.managed_nodes
+        }
+        self._get_clients = {
+            name: self.create_client(
+                GetState, f'/{name}/get_state', callback_group=self._cb_group)
+            for name in self.coordinator.managed_nodes
+        }
+
+        status_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._status_pub = self.create_publisher(
+            LifecycleSummary, '/system/lifecycle_status', status_qos)
+        self._ctrl_srv = self.create_service(
+            LifecycleControl, '/system/lifecycle_command', self._on_control,
+            callback_group=self._cb_group)
+        self._boot_done = False
+        self._boot_timer = self.create_timer(
+            0.25, self._on_boot_tick, callback_group=self._cb_group)
+        self._poll_timer = self.create_timer(
+            1.0, self._on_poll_tick, callback_group=self._cb_group)
+
+    def attach_executor(self, executor: MultiThreadedExecutor) -> None:
+        self._executor = executor
+
+    def _await_future(self, future, timeout_s: float, pump_executor: bool) -> bool:
+        if not pump_executor or self._executor is None:
+            done = threading.Event()
+            future.add_done_callback(lambda _: done.set())
+            return done.wait(timeout=timeout_s)
+        deadline = time.monotonic() + timeout_s
+        while not future.done() and time.monotonic() < deadline:
+            self._executor.spin_once(timeout_sec=0.05)
+        return future.done()
+
+    def _call_change_state(self, node_name: str, transition_id: int, pump: bool = False) -> bool:
+        client = self._change_clients[node_name]
+        if not client.wait_for_service(timeout_sec=self._timeout_s):
+            self.get_logger().error(f'Lifecycle service /{node_name}/change_state unavailable')
+            return False
+        req = ChangeState.Request()
+        req.transition.id = int(transition_id)
+        future = client.call_async(req)
+        if not self._await_future(future, self._timeout_s, pump):
+            self.get_logger().error(f'Lifecycle /{node_name}/change_state timed out')
+            return False
+        res = future.result()
+        return bool(res and res.success)
+
+    def _call_get_state(self, node_name: str, pump: bool = False) -> int:
+        client = self._get_clients[node_name]
+        if not client.wait_for_service(timeout_sec=min(1.0, self._timeout_s)):
+            return 0
+        future = client.call_async(GetState.Request())
+        if not self._await_future(future, min(1.0, self._timeout_s), pump):
+            return 0
+        res = future.result()
+        return int(res.current_state.id) if res else 0
+
+    def _publish_summary(self) -> None:
+        names, ids, labels = self.coordinator.summary_rows()
+        msg = LifecycleSummary()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.node_names = names
+        msg.state_ids = ids
+        msg.state_labels = labels
+        msg.all_active = self.coordinator.all_active()
+        msg.last_event = self.coordinator.last_event
+        self._status_pub.publish(msg)
+
+    def _on_boot_tick(self) -> None:
+        if self._boot_done:
+            return
+        self._boot_done = True
+        self._boot_timer.cancel()
+        with self._lock:
+            if self._autostart:
+                ok, msg = self.coordinator.bring_up(
+                    self._call_change_state, self._call_get_state)
+                if ok:
+                    self.get_logger().info(f'Lifecycle autostart complete: {msg}')
+                else:
+                    self.get_logger().error(f'Lifecycle autostart failed: {msg}')
+            self._publish_summary()
+
+    def _on_poll_tick(self) -> None:
+        with self._lock:
+            self._publish_summary()
+
+    def _on_control(self, req, res):
+        target = str(req.target_node).strip()
+        with self._lock:
+            try:
+                if req.command == LifecycleControl.Request.CMD_ACTIVATE:
+                    ok, msg = self.coordinator.bring_up(
+                        self._call_change_state, self._call_get_state, target_node=target)
+                elif req.command == LifecycleControl.Request.CMD_DEACTIVATE:
+                    ok, msg = self.coordinator.bring_down(
+                        self._call_change_state, self._call_get_state,
+                        target_node=target, cleanup=False)
+                elif req.command == LifecycleControl.Request.CMD_RESET:
+                    ok, msg = self.coordinator.reset(
+                        self._call_change_state, self._call_get_state, target_node=target)
+                else:
+                    ok, msg = False, f'invalid lifecycle command: {req.command}'
+            except ValueError as exc:
+                ok, msg = False, str(exc)
+            res.accepted = bool(ok)
+            res.message = str(msg)
+            self._publish_summary()
+        return res
+
+    def shutdown_managed(self) -> None:
+        with self._lock:
+            self.coordinator.bring_down(
+                lambda n, t: self._call_change_state(n, t, pump=True),
+                lambda n: self._call_get_state(n, pump=True),
+                cleanup=True,
+            )
+            self._publish_summary()
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = LifecycleManagerNode()
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
+    node.attach_executor(executor)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            node.shutdown_managed()
+        except Exception:
+            pass
+        executor.shutdown()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -91,7 +91,9 @@ int run_camera(const CameraOptions& o) {
   try { while (!interrupted.load()) {
     error = camera.poll_error();
     if (!error.empty() || server_done) break;
-    if (monotonic_ns() - touched.load() > std::uint64_t(o.idle_seconds) * 1000000000ULL) break;
+    const auto last = touched.load();
+    const auto now = monotonic_ns();
+    if (now > last && (now - last) > std::uint64_t(o.idle_seconds) * 1000000000ULL) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   } } catch (...) { server.stop(); camera.stop(); network.join(); throw; }
   if (server_done && error.empty()) error = "camera HTTP server stopped unexpectedly";

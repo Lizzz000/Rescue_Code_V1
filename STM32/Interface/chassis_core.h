@@ -58,16 +58,46 @@ typedef struct ChassisCoreState
 
 static inline int16_t ChassisCore_SaturateI16(float value)
 {
-    long rounded = lroundf(value);
+    long rounded = 0L;
+    if (isnan(value))
+    {
+        return 0;
+    }
+    if (value >= 32767.0f)
+    {
+        return 32767;
+    }
+    if (value <= -32768.0f)
+    {
+        return -32768;
+    }
+    rounded = lroundf(value);
     if (rounded > 32767L)
     {
-        rounded = 32767L;
+        return 32767;
     }
     if (rounded < -32768L)
     {
-        rounded = -32768L;
+        return -32768;
     }
     return (int16_t)rounded;
+}
+
+static inline int32_t ChassisCore_SaturateI32(float value)
+{
+    if (isnan(value))
+    {
+        return 0;
+    }
+    if (value >= 2147483520.0f)
+    {
+        return INT32_MAX;
+    }
+    if (value <= -2147483648.0f)
+    {
+        return INT32_MIN;
+    }
+    return (int32_t)llroundf(value);
 }
 
 static inline float ChassisCore_WrapAngle(float rad)
@@ -140,7 +170,7 @@ static inline void ChassisCore_ForwardKinematics(
     }
 }
 
-static inline void ChassisCore_RefreshTelemetry(ChassisCoreState *st, uint32_t now_ms, ChassisTelemetryFrame *out)
+static inline void ChassisCore_RefreshTelemetry(const ChassisCoreState *st, uint32_t now_ms, ChassisTelemetryFrame *out)
 {
     if ((st == NULL) || (out == NULL))
     {
@@ -148,8 +178,8 @@ static inline void ChassisCore_RefreshTelemetry(ChassisCoreState *st, uint32_t n
     }
     memset(out, 0, sizeof(*out));
     out->stamp_ms = now_ms;
-    out->odom_x_mm = (int32_t)lroundf(st->x_mm);
-    out->odom_y_mm = (int32_t)lroundf(st->y_mm);
+    out->odom_x_mm = ChassisCore_SaturateI32(st->x_mm);
+    out->odom_y_mm = ChassisCore_SaturateI32(st->y_mm);
     out->yaw_mrad = ChassisCore_SaturateI16(st->yaw_rad * 1000.0f);
     out->vx_mmps = ChassisCore_SaturateI16(st->meas_vx_mmps);
     out->vy_mmps = ChassisCore_SaturateI16(st->meas_vy_mmps);
@@ -215,7 +245,8 @@ static inline void ChassisCore_QueueFrame(ChassisCoreState *st, const uint8_t *f
     st->tx_len += len;
 }
 
-static inline void ChassisCore_QueueGripperAck(ChassisCoreState *st, uint8_t status)
+static inline void ChassisCore_QueueGripperAckFor(
+    ChassisCoreState *st, uint32_t req_id, uint8_t status, int16_t pos_01deg)
 {
     ChassisGripperAckFrame ack;
     uint8_t bytes[16];
@@ -224,17 +255,26 @@ static inline void ChassisCore_QueueGripperAck(ChassisCoreState *st, uint8_t sta
     {
         return;
     }
-    ack.req_id = st->gripper_req_id;
+    ack.req_id = req_id;
     ack.status = status;
-    ack.gripper_pos_01deg = st->gripper_pos_01deg;
+    ack.gripper_pos_01deg = pos_01deg;
     len = ChassisProtocol_EncodeGripperAck(&ack, bytes);
     ChassisCore_QueueFrame(st, bytes, len);
+}
+
+static inline void ChassisCore_QueueGripperAck(ChassisCoreState *st, uint8_t status)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    ChassisCore_QueueGripperAckFor(st, st->gripper_req_id, status, st->gripper_pos_01deg);
 }
 
 static inline void ChassisCore_CompleteGripper(
     ChassisCoreState *st, uint8_t terminal_status, int16_t pos_01deg)
 {
-    if (st == NULL)
+    if ((st == NULL) || (st->gripper_busy == 0U))
     {
         return;
     }
@@ -246,7 +286,12 @@ static inline void ChassisCore_CompleteGripper(
 
 static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const ChassisVelocityCmd *cmd, uint32_t now_ms)
 {
-    const uint8_t latched = (uint8_t)((st->flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U);
+    uint8_t latched = 0U;
+    if ((st == NULL) || (cmd == NULL))
+    {
+        return;
+    }
+    latched = (uint8_t)((st->flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U);
     st->last_cmd_ms = now_ms;
     st->cmd_seen = 1U;
     if (latched)
@@ -316,19 +361,37 @@ static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisG
         return;
     }
     pos = st->gripper_pos_01deg;
+    if (cmd->action > CHASSIS_GRIPPER_RESET)
+    {
+        if (st->gripper_busy != 0U)
+        {
+            ChassisCore_QueueGripperAckFor(st, cmd->req_id, CHASSIS_GRIPPER_REJECTED, pos);
+            return;
+        }
+        st->gripper_req_id = cmd->req_id;
+        st->gripper_action = cmd->action;
+        st->gripper_target_01deg = cmd->target_01deg;
+        st->gripper_start_ms = now_ms;
+        st->gripper_timeout_ms = timeout_ms;
+        st->gripper_state = CHASSIS_GRIPPER_REJECTED;
+        ChassisCore_QueueGripperAck(st, CHASSIS_GRIPPER_REJECTED);
+        return;
+    }
+    status = CHASSIS_GRIPPER_MOVING;
+    if (st->gripper_hook != NULL)
+    {
+        status = st->gripper_hook(st->gripper_user, cmd, &pos);
+    }
+    if ((status == CHASSIS_GRIPPER_REJECTED) && (st->gripper_busy != 0U))
+    {
+        ChassisCore_QueueGripperAckFor(st, cmd->req_id, CHASSIS_GRIPPER_REJECTED, st->gripper_pos_01deg);
+        return;
+    }
     st->gripper_req_id = cmd->req_id;
     st->gripper_action = cmd->action;
     st->gripper_target_01deg = cmd->target_01deg;
     st->gripper_start_ms = now_ms;
     st->gripper_timeout_ms = timeout_ms;
-    if (cmd->action <= CHASSIS_GRIPPER_RESET)
-    {
-        status = CHASSIS_GRIPPER_MOVING;
-        if (st->gripper_hook != NULL)
-        {
-            status = st->gripper_hook(st->gripper_user, cmd, &pos);
-        }
-    }
     st->gripper_pos_01deg = pos;
     st->gripper_state = status;
     st->gripper_busy = (status == CHASSIS_GRIPPER_MOVING) ? 1U : 0U;
@@ -402,14 +465,12 @@ static inline void ChassisCore_Tick1kHz(
 static inline size_t ChassisCore_BuildTelemetryFrame(
     const ChassisCoreState *st, uint32_t now_ms, uint8_t *out_bytes)
 {
-    ChassisCoreState copy;
     ChassisTelemetryFrame frame;
     if ((st == NULL) || (out_bytes == NULL))
     {
         return 0U;
     }
-    copy = *st;
-    ChassisCore_RefreshTelemetry(&copy, now_ms, &frame);
+    ChassisCore_RefreshTelemetry(st, now_ms, &frame);
     return ChassisProtocol_EncodeTelemetry(&frame, out_bytes);
 }
 

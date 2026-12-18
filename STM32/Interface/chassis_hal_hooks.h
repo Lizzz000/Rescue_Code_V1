@@ -39,7 +39,12 @@ uint8_t ChassisActuator_ExecuteGripper(const ChassisGripperCmd *cmd);
 void ChassisHal_ReportGripperResult(
     uint32_t req_id, uint8_t terminal_status, int16_t gripper_pos_01deg);
 
-/** Non-blocking UART DMA transmit primitive implemented by STM32 BSP. */
+/**
+ * Non-blocking UART DMA transmit primitive implemented by STM32 BSP.
+ * CONTRACT: Must synchronously copy `bytes[0..len)` into a BSP-owned TX ring/DMA buffer
+ * before returning. Callers may pass stack-allocated or reused buffers (`g_core.tx_frame`).
+ * All `ChassisCore_*` calls must be serialized (single task or critical section).
+ */
 size_t ChassisHal_UartDmaSend(const uint8_t *bytes, size_t len);
 
 #ifdef __cplusplus

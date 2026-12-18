@@ -33,7 +33,7 @@ STM32/
 
 1. **串口参数**：`921600 bps, 8N1`，推荐 USART RX DMA + IDLE 中断接收，TX DMA 发送。
 2. **1 kHz 控制周期** (`ChassisHal_Tick1kHz`)：执行三轮电机闭环与 250 ms 看门狗检测；超时立即零速刹车并置位 `CHASSIS_FLAG_WATCHDOG_LATCHED` (`bit 1`)。
-3. **看门狗解锁握手**：锁存后仅当连续收到 **3 帧 `mode = CHASSIS_MODE_DISABLE (0)`** 时清除 `WATCHDOG_LATCHED`（Jetson 端 `omni_driver` 会自动执行解锁）。
+3. **看门狗解锁握手**：锁存后仅当连续收到 **3 帧 `mode = CHASSIS_MODE_DISABLE (0)`** 时清除 `WATCHDOG_LATCHED`（Jetson 端 `omni_control` 会自动执行解锁）。
 4. **100 Hz 遥测周期** (`ChassisHal_Tick100Hz`)：打包发送 28 B `0x10` 帧。
 5. **夹爪回执**：收到 `0x02` 时立即回复一次 `0x11`。受理并开始运动回 `MOVING (1)`，非法指令回 `REJECTED (5)`。到达终态 `REACHED (2)`、`STALLED (3)` 或 `TIMEOUT (4)` 时，同步更新 `0x10` 的 `gripper_state`，并调用 `ChassisHal_ReportGripperResult` 再发送一帧终态 `0x11`。业务结构体含对齐填充，禁止直接 `memcpy` 到串口，必须使用 `ChassisProtocol_Encode*` / `Decode*`。
 
@@ -54,6 +54,8 @@ void App_Init(void)
 
 void App_OnUartBytes(const uint8_t *bytes, size_t len, uint32_t now_ms)
 {
+    /* 契约要求：所有 ChassisCore_* 调用必须串行化（同一任务或临界区）；
+     * UartDma_Send 必须在返回前将 bytes 拷贝进 BSP 发送环形缓冲区，不可直接挂接调用者栈/结构体指针。 */
     ChassisCore_OnRxBytes(&g_core, bytes, len, now_ms);
     if (g_core.tx_len > 0U) {
         UartDma_Send(g_core.tx_frame, g_core.tx_len); /* 即时 0x11 */

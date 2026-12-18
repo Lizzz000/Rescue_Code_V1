@@ -2,11 +2,18 @@
 Jetson/build/
 Jetson/install/
 Jetson/log/
+Jetson/recordings/
+compile_commands.json
 .cache/
+.pytest_cache/
 __pycache__/
 *.py[cod]
+*.onnx
 *.trt
 *.engine
+*.timing.cache
+*.calib
+*.partial*
 
 # STM32 firmware build artifacts (for future STM32 development)
 STM32/build/

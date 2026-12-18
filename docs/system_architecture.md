@@ -2,32 +2,37 @@
 
 ## 1. 硬件与软件边界
 
-- **Jetson 端（`Jetson/`）**：负责 GStreamer NVMM 零拷贝采集、TensorRT YOLO Seg、CUDA/OpenCV Lab 场地几何识别、OC-SORT 跟踪选择、15 状态全向自主搬运状态机、3-DOF 矢量限幅速度仲裁及 Web 控制台（支持 `use_composable:=true` 单进程零拷贝容器）。
+- **Jetson 端（`Jetson/`，ROS 2 Jazzy + `rclcpp_lifecycle`）**：
+  - `omni_perception`：GStreamer NVMM 零拷贝采集、TensorRT YOLO Seg、CUDA/OpenCV Lab 场地几何识别（`DetectNode`），以及融合 OC-SORT 跟踪与安全选块的 `TargetTrackerNode`（零 ROS 跳转）。
+  - `omni_control`：15 状态全向自主搬运状态机（`MissionNode`，单通道 `/cmd_vel/autonomy` + 单调时钟）、串口 v2 通信与 3-DOF 矢量限幅速度仲裁（`ChassisNode`，`Estop > Teleop > Autonomy`）。
+  - `omni_system`：唯一启动入口 `bringup.launch.py`（支持 `use_composable:=true` 将全部 4 个 C++ `LifecycleNode` 放入单进程容器）、`lifecycle_manager` 有序启停编排、参数化 URDF 及 Web 控制台。
 - **STM32 端（`STM32/`）**：纯底盘执行器 + 传感器网关——解析 `0x01`/`0x02` 指令、三轮 120° 全向运动学闭环、夹爪执行、250 ms 看门狗保护，以及 100 Hz 上报 `0x10` 遥测与 `0x11` 夹爪回执。
 
 ## 2. ROS 2 节点与数据流
 
 ```mermaid
 flowchart LR
-  CAM["USB Camera (GStreamer NVMM)"] --> VIS["omni_vision (DetectNode)"]
-  VIS -->|"/detect_node/seg/detections"| TRK["omni_tracking (TrackNode -> SelectNode)"]
-  VIS -->|"/detect_node/seg/detections"| MIS["omni_mission (15-State FSM)"]
+  CAM["USB Camera (GStreamer NVMM)"] --> VIS["omni_perception::DetectNode (Lifecycle)"]
+  VIS -->|"/detect_node/seg/detections"| TRK["omni_perception::TargetTrackerNode (Lifecycle)"]
+  VIS -->|"/detect_node/seg/detections"| MIS["omni_control::MissionNode (Lifecycle)"]
   VIS -->|"/detect_node/field/results"| MIS
-  TRK -->|"/select_node/target"| MIS
-  MIS -->|"/cmd_vel/servo & /cmd_vel/nav"| DRV["omni_driver (3-DOF VelocityArbiter)"]
-  CON["omni_console (Web Teleop + MJPEG)"] -->|"/cmd_vel/teleop (lease only)"| DRV
+  TRK -->|"/target_tracker_node/target"| MIS
+  MIS -->|"/cmd_vel/autonomy"| DRV["omni_control::ChassisNode (Lifecycle)"]
+  CON["omni_system console_node (Web Teleop + JPEG)"] -->|"/cmd_vel/teleop (lease only)"| DRV
+  LCM["omni_system lifecycle_manager"] -.->|"configure / activate / deactivate"| DRV & VIS & TRK & MIS
   DRV <-->|"USB-to-Serial v2 921600bps"| STM["STM32 Pure Actuator"]
   DRV -->|"/chassis/telemetry"| MIS
   DRV -->|"/chassis/telemetry"| CON
 ```
 
-`omni_bringup` 的 `bringup.launch.py` 是唯一启动入口，profile 为 `observe`、`teleop`、`autonomy`。`autonomy` 拉起 driver、console、vision、track、select、mission。`use_composable:=true` 时后四者进入 `omni_pipeline_container`。该 launch 始终包含 `omni_description` 的 `description.launch.py`（`robot_state_publisher`）。
+`omni_system` 的 `bringup.launch.py` 是唯一启动入口，profile 为 `observe`、`teleop`、`autonomy`。`autonomy` 拉起 `chassis_node`、`console_node`、`detect_node`、`target_tracker_node`、`mission_node`、`robot_state_publisher` 及 `lifecycle_manager`。`use_composable:=true` 时 4 个 C++ `LifecycleNode` 全部进入 `omni_pipeline_container`（`transient_local` 话题统一关闭进程内投递以兼容容器外订阅）。
 
 ### 2.1 模块定位
 
-- `omni_mission`：`src/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 50 ms 调度；`src/fsm/omni_mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、盲推投放、同侧复位和返程。纯逻辑集中在 `include/omni_mission/` 的 `rules/roi_verifier.hpp`、`rules/transport_policy.hpp`、`vision/camera_projection.hpp`、`vision/blue_avoidance.hpp`、`field/field_geometry.hpp`、`field/odometry_calibrator.hpp`。
-- `omni_bringup`：`config_loader.py` 把 yaml 编译成各节点参数，选择出发区和安全区、同步内场颜色，并生成路线预览；`bringup.launch.py` 是唯一启动入口。
-- `omni_console`：Web 控制台显示路线、最近 6 次任务步骤、场地观测摘要和遥测；`tools/ros2_sim_harness.py` 提供路线预览、自检和 WSL2 闭环，输出 trajectory、events 与 summary。
+- `omni_control`：`src/mission/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 50 ms 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变）；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、盲推投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
+- `omni_perception`：`vision/` 负责 GStreamer NVMM 采集、TensorRT 分割与 CUDA/OpenCV 场地识别；`tracking/` 负责 OC-SORT 跟踪与 `TargetSelector` 单目标选择，并在 `TargetTrackerNode` 中同步完成，不经过额外 ROS 序列化跳转。
+- `omni_system`：`config_loader.py` 把 yaml 编译成各节点参数及 URDF xacro 参数（选择出发区和安全区、同步内场颜色并生成路线预览）；`lifecycle_manager.py` 按 `chassis_node -> detect_node -> target_tracker_node -> mission_node` 顺序激活并在退出时逆序停用清理；`console_node.py` 提供 Web 控制台（含 4 Hz JPEG 快照预览、遥测与 Lifecycle 控制）。
+- `tools/sim/ros2_sim_harness.py` 提供路线预览、自检和 WSL2 闭环，输出 trajectory、events 与 summary。
 
 ## 3. 15 状态全向任务状态机（`OmniMissionStateMachine`）
 
@@ -102,12 +107,12 @@ stateDiagram-v2
 
 `first_trip_single_green` 为 true 时，首趟必须恰好一块绿；为 false 时首趟只要求至少一块绿且不能夹黑/橙，仍受单趟和总件数配额约束。`operator_clear_required` 为 false 时，启动夹爪连续失败两次会降级出发，软件锁存故障在健康保持 0.5 s 后自动恢复；为 true 时必须先清除锁存。`ClearFault` 只在 `FAULT_RECOVERY` 中接受，空闲时发送不会预存。启动夹爪失败后的第一次抓取会先确认张开。`match_duration_s` 为 180.0：离开 `IDLE` 后的 180 s 比赛时钟，到时直接 `MISSION_COMPLETE`。时钟、单趟件数、拾取预算、投放总件数是四件不同的事。
 
-配置文件是 `Jetson/src/omni_bringup/config/robot.yaml`。`omni_bringup.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量]` 列表。`compile_node_params` 发给 `mission_node` 的 ROS 参数名包括 `max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`。
+配置文件是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量]` 列表。`compile_node_params` 发给 `mission_node` 的 ROS 参数名包括 `max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`。
 
 ## 6. 闭环运行边界
 
-在 Jetson 上使用 `ros2 launch omni_bringup bringup.launch.py`。WSL2 的模拟闭环直接启动驱动、跟踪、选择和任务节点，用模拟相机和伪串口替代设备，详见[部署指南](deployment_and_tuning.md#8-wsl2-与-jetson-闭环)。
+在 Jetson 上使用 `ros2 launch omni_system bringup.launch.py`。WSL2 的模拟闭环直接启动驱动、融合跟踪选择和任务节点，用模拟相机和伪串口替代设备，详见[部署指南](deployment_and_tuning.md#8-wsl2-与-jetson-闭环)。
 
-包为 `omni_interfaces`、`omni_description`、`omni_driver`、`omni_vision`、`omni_tracking`、`omni_mission`、`omni_console`、`omni_recorder`、`omni_bringup`。Launch 只有 `Jetson/src/omni_bringup/launch/bringup.launch.py` 和 `Jetson/src/omni_description/launch/description.launch.py`。
+包为 `omni_interfaces`、`omni_perception`、`omni_control`、`omni_system`、`omni_recorder`。Launch 入口为 `Jetson/src/omni_system/launch/bringup.launch.py`。
 
-无下位机时，Linux（WSL2 或 Jetson）用 `Jetson/tools/mock_stm32_chassis.py` 的 pty 把串口闭环接上：模拟器按 100 Hz 积分三轮里程计并回夹爪，`serial_device` 指向该从设备。Windows 没有 pty，只做内存环回自检。场地与限额是否按上面的数编译进节点，在仓库根目录执行 `python Jetson/src/omni_bringup/test/test_bringup_config.py`，期望输出 `test_bringup_config PASSED`。
+无下位机时，Linux（WSL2 或 Jetson）在仓库根目录用 `tools/protocol/mock_stm32_chassis.py` 的 pty 把串口闭环接上：模拟器按 100 Hz 积分三轮全向里程计并回夹爪，`serial_device` 指向该从设备。Windows 没有 pty，只做内存环回自检。场地与限额是否按上面的数编译进节点，在仓库根目录执行 `python Jetson/src/omni_system/test/test_system_config.py`，期望输出 `test_system_config PASSED`。
