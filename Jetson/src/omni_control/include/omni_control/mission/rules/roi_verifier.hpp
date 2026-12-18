@@ -31,6 +31,7 @@ struct RoiVerdict
   DropSide drop_side{DropSide::None};
   std::uint32_t supply_count{0U};
   const char * reason{nullptr};
+  bool blue_present{false};
 };
 
 // 夹爪在车体系下的有效范围。入口由图像投影到物块中心高度后匹配。
@@ -97,7 +98,7 @@ struct RoiVerifier
     }
 
     if (const char * rejection = cargo::combinationRejection(counts)) {
-      return {false, DropSide::None, 0U, rejection};
+      return {false, DropSide::None, 0U, rejection, counts.blue > 0U};
     }
 
     const std::uint32_t supply = counts.green + counts.black;

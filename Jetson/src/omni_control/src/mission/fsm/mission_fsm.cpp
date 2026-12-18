@@ -460,10 +460,7 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
       scatter_inited_ = false;
       turn_inited_ = false;
       accum_turn_rad_ = 0.0;
-      roi_entry_det_seq_ = 0U;
-      roi_counted_seq_ = 0U;
-      roi_sampled_ = 0U;
-      roi_pass_votes_.clear();
+      roi_confirmation_.reset(0U);
       return_close_finished_ = false;
       fault_healthy_since_s_ = -1.0;
       scan_dir_ = 1.0;

@@ -1,13 +1,12 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <utility>
 #include <string>
 #include <vector>
 
 #include "omni_control/mission/field/odometry_calibrator.hpp"
 #include "omni_control/mission/rules/cargo_policy.hpp"
+#include "omni_control/mission/rules/roi_confirmation.hpp"
 #include "omni_control/mission/rules/roi_verifier.hpp"
 #include "omni_control/mission/vision/blue_avoidance.hpp"
 
@@ -379,10 +378,7 @@ private:
   double accum_turn_rad_{0.0};
   double last_turn_yaw_{0.0};
 
-  std::uint32_t roi_entry_det_seq_{0U};
-  std::uint32_t roi_counted_seq_{0U};
-  std::uint32_t roi_sampled_{0U};
-  std::map<std::pair<DropSide, std::uint32_t>, std::uint32_t> roi_pass_votes_;
+  RoiConfirmation roi_confirmation_;
   bool return_close_finished_{false};
 
   double fault_healthy_since_s_{-1.0};

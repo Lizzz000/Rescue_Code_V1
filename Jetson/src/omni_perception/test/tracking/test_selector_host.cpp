@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <limits>
 #include <string>
 
 namespace {
@@ -153,6 +154,49 @@ void checkBlueBlockUnlocksImmediately()
   assert(selector.select({green, orange, blue}) == 1u);
 }
 
+// 重复 ID 按输入顺序保留最后一个合规框，输出原始检测索引。
+void checkLockWithDuplicateIds()
+{
+  auto selector = makeSelector(0.10, true);
+  const auto green = makeBox(7, 500, 800, "0");
+  auto last_safe = makeBox(24, 750, 800, "0");
+  last_safe.id = green.id;
+  auto blocked = makeBox(31, 200, 800, "0");
+  blocked.id = green.id;
+  const auto blue = makeBox(42, 200, 800, "1");
+  assert(selector.select({green}) == 7u);
+  assert(selector.select({green, last_safe, blocked, blue}) == 24u);
+  assert(selector.select({last_safe, green, blocked, blue}) == 7u);
+}
+
+// 锁定复核仍拒绝计算溢出的代价，并在同一帧选择其他安全目标。
+void checkLockRejectsNonfiniteCost()
+{
+  SelectionPolicy policy;
+  policy.lateral_weight = std::numeric_limits<double>::max();
+  TargetSelector selector(1000, 1000, 0.05, {0, 2, 3}, 1, policy);
+  const auto green = makeBox(7, 500, 800, "0");
+  auto overflowing = makeBox(24, 3000, 800, "0");
+  overflowing.id = green.id;
+  const auto orange = makeBox(42, 500, 300, "3");
+  assert(selector.select({green}) == 7u);
+  assert(selector.select({green, overflowing, orange}) == 7u);
+  assert(selector.select({overflowing, orange}) == 42u);
+}
+
+// 同 ID 的检测仍存在但类别失去首趟资格时立即重选。
+void checkLockRejectsIneligibleClass()
+{
+  auto selector = makeSelector(0.05, true);
+  selector.setLaterTransports(false);
+  const auto green = makeBox(7, 500, 800, "0");
+  auto black = makeBox(24, 500, 800, "2");
+  black.id = green.id;
+  const auto other_green = makeBox(42, 500, 400, "0");
+  assert(selector.select({green}) == 7u);
+  assert(selector.select({black, other_green}) == 42u);
+}
+
 // 任务阶段切换立即清锁；新阶段按当前画面重新择优，不沿用旧 ID。
 void checkPhaseChangeClearsLock()
 {
@@ -180,6 +224,9 @@ int main()
   checkLockedTargetStaysOverBetterNeighbour();
   checkLockLostAndPersistentLoss();
   checkBlueBlockUnlocksImmediately();
+  checkLockWithDuplicateIds();
+  checkLockRejectsNonfiniteCost();
+  checkLockRejectsIneligibleClass();
   checkPhaseChangeClearsLock();
   std::cout << "test_selector_host PASSED\n";
   return 0;

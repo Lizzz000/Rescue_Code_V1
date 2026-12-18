@@ -157,10 +157,7 @@ void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput 
     if (result == GripperWait::Success) {
       gripper_is_closed_ = true;
       enterState(MissionState::ConfirmCargoRoi, in.now_s);
-      roi_entry_det_seq_ = in.raw_detections_seq;
-      roi_counted_seq_ = in.raw_detections_seq;
-      roi_sampled_ = 0U;
-      roi_pass_votes_.clear();
+      roi_confirmation_.reset(in.raw_detections_seq);
       out.detail = "confirm_roi";
     } else if (result == GripperWait::Failed) {
       clearGripper(out);
@@ -185,40 +182,34 @@ void OmniMissionStateMachine::confirmCargo(const MissionInput & in, MissionOutpu
     out.detail = "roi_bypassed";
     return;
   }
-  if (in.raw_detections_seq > roi_entry_det_seq_ &&
-    in.raw_detections_seq != roi_counted_seq_)
-  {
-    roi_counted_seq_ = in.raw_detections_seq;
-    ++roi_sampled_;
-    const NormalizedRoi roi{cfg_.roi_x, cfg_.roi_y, cfg_.roi_w, cfg_.roi_h};
-    const RoiVerdict verdict = RoiVerifier::verifyGripperRoi(
-      in.raw_detections, roi, cfg_.camera, cfg_.gripper_region, cfg_.roi_min_confidence,
-      cfg_.cargo_ids, trip_phase_,
-      cfg_.first_trip_single_green, delivered_supply_count_, cfg_.max_supply_count,
-      cfg_.max_targets_per_trip, delivered_total_count_, cfg_.max_total_deliveries);
-    if (verdict.reason != nullptr && std::string(verdict.reason) == "blue in ROI") {
-      enterState(MissionState::RoiFailRecovery, in.now_s);
-      out.detail = "blue in ROI";
-      return;
-    }
-    if (verdict.passed) {
-      auto & votes = roi_pass_votes_[{verdict.drop_side, verdict.supply_count}];
-      ++votes;
-      if (cfg_.roi_min_pass_frames > 0U && votes >= cfg_.roi_min_pass_frames) {
-        acceptCargo(verdict.drop_side, verdict.supply_count, in.now_s);
-        out.detail = "roi_passed";
-        return;
-      }
-    }
-    if (roi_sampled_ >= cfg_.roi_confirm_frames) {
-      enterState(MissionState::RoiFailRecovery, in.now_s);
-      out.detail = verdict.reason != nullptr ? verdict.reason : "roi_rejected";
-      return;
-    }
-  }
   if ((in.now_s - phase_start_s_) >= cfg_.roi_timeout_s) {
     enterState(MissionState::RoiFailRecovery, in.now_s);
     out.detail = "roi_timeout";
+    return;
+  }
+  const bool usable = in.raw_detections_fresh && in.active_vision_task == "seg";
+  if (!roi_confirmation_.takeFrame(in.raw_detections_seq, usable)) {
+    return;
+  }
+  const NormalizedRoi roi{cfg_.roi_x, cfg_.roi_y, cfg_.roi_w, cfg_.roi_h};
+  const RoiVerdict verdict = RoiVerifier::verifyGripperRoi(
+    in.raw_detections, roi, cfg_.camera, cfg_.gripper_region, cfg_.roi_min_confidence,
+    cfg_.cargo_ids, trip_phase_,
+    cfg_.first_trip_single_green, delivered_supply_count_, cfg_.max_supply_count,
+    cfg_.max_targets_per_trip, delivered_total_count_, cfg_.max_total_deliveries);
+  if (verdict.blue_present) {
+    enterState(MissionState::RoiFailRecovery, in.now_s);
+    out.detail = verdict.reason;
+    return;
+  }
+  if (roi_confirmation_.recordVote(verdict, cfg_.roi_min_pass_frames)) {
+    acceptCargo(verdict.drop_side, verdict.supply_count, in.now_s);
+    out.detail = "roi_passed";
+    return;
+  }
+  if (roi_confirmation_.sampled() >= cfg_.roi_confirm_frames) {
+    enterState(MissionState::RoiFailRecovery, in.now_s);
+    out.detail = verdict.reason != nullptr ? verdict.reason : "roi_rejected";
   }
 }
 

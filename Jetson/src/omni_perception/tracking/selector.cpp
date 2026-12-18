@@ -199,15 +199,21 @@ double crowding(const NormBox & candidate, const std::vector<NormBox> & cargo, d
   return density;
 }
 
-double selectionCost(
-  const NormBox & candidate, const std::vector<NormBox> & cargo, const SelectionPolicy & policy)
+std::optional<double> safeSelectionCost(
+  const NormBox & candidate, const std::vector<NormBox> & cargo,
+  const std::vector<NormBox> & blues, double blue_distance, const SelectionPolicy & policy)
 {
+  if (!candidate.selectable || blockedByBlue(candidate, blues, blue_distance)) {
+    return std::nullopt;
+  }
   const double depth = policy.reference.y - candidate.bottom;
   // 纵深是带符号差值，横向偏离取绝对值；不计算欧氏距离或裁剪有限画外底边。
   const double lateral = std::abs(candidate.x - policy.reference.x);
-  return depth + policy.lateral_weight * lateral +
+  const double cost = depth + policy.lateral_weight * lateral +
          policy.crowding_weight * crowding(candidate, cargo, policy.crowding_radius) -
          policy.points_weight * candidate.class_points;
+  if (!std::isfinite(cost)) {return std::nullopt;}
+  return cost;
 }
 
 bool smallerTrackId(const std::string & left, const std::string & right)
@@ -283,31 +289,16 @@ std::optional<std::size_t> TargetSelector::select(const RecognitionDetections & 
   for (const auto & detection : input) {
     acceptDetection(detection, accepted);
   }
-  struct Scored {
-    const RecognitionDetection * detection{nullptr};
-    double cost{0.0};
-  };
-  Scored best;
-  const RecognitionDetection * locked_safe = nullptr;
-  bool locked_present = false;
-  // 蓝色障碍和首趟类别限制先决定资格，评分只比较能夹取的候选。
-  for (const auto & candidate : accepted.cargo) {
-    if (candidate.detection->id == locked_id_) {locked_present = true;}
-    if (!candidate.selectable) {continue;}
-    if (blockedByBlue(candidate, accepted.blues, blue_distance_)) {continue;}
-    const double cost = selectionCost(candidate, accepted.cargo, policy_);
-    if (!std::isfinite(cost)) {continue;}
-    const Scored scored{candidate.detection, cost};
-    // 重复 ID 仍是独立记录，锁定目标保留最后一个安全匹配。
-    if (scored.detection->id == locked_id_) {locked_safe = scored.detection;}
-    if (!best.detection || cost + 1e-12 < best.cost ||
-      (std::abs(cost - best.cost) <= 1e-12 &&
-      smallerTrackId(scored.detection->id, best.detection->id))) {best = scored;}
-  }
   if (!locked_id_.empty()) {
-    if (locked_safe) {
-      missed_frames_ = 0U;
-      return locked_safe->input_index;
+    bool locked_present = false;
+    // 从后往前复核锁定 ID，重复 ID 保留最后一个安全且代价有限的匹配。
+    for (auto it = accepted.cargo.rbegin(); it != accepted.cargo.rend(); ++it) {
+      if (it->detection->id != locked_id_) {continue;}
+      locked_present = true;
+      if (safeSelectionCost(*it, accepted.cargo, accepted.blues, blue_distance_, policy_)) {
+        missed_frames_ = 0U;
+        return it->detection->input_index;
+      }
     }
     if (locked_present) {
       // 目标还在画面里但被蓝块挡住或不再合规，立即解锁，不占用丢失等待帧。
@@ -321,11 +312,27 @@ std::optional<std::size_t> TargetSelector::select(const RecognitionDetections & 
       clearLock();
     }
   }
-  if (!best.detection) {
+
+  // 只有无锁或锁定失效时才全量计算拥挤代价并重新择优。
+  const RecognitionDetection * best = nullptr;
+  double best_cost = 0.0;
+  for (const auto & candidate : accepted.cargo) {
+    const auto cost = safeSelectionCost(
+      candidate, accepted.cargo, accepted.blues, blue_distance_, policy_);
+    if (!cost) {continue;}
+    if (!best || *cost + 1e-12 < best_cost ||
+      (std::abs(*cost - best_cost) <= 1e-12 &&
+      smallerTrackId(candidate.detection->id, best->id)))
+    {
+      best = candidate.detection;
+      best_cost = *cost;
+    }
+  }
+  if (!best) {
     clearLock();
     return std::nullopt;
   }
-  locked_id_ = best.detection->id;
+  locked_id_ = best->id;
   missed_frames_ = 0U;
-  return best.detection->input_index;
+  return best->input_index;
 }

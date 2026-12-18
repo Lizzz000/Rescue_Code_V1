@@ -603,6 +603,12 @@ void graspLoadedCargo(
   assert(false);
 }
 
+void nextDetectionFrame(MissionInput & in)
+{
+  ++in.raw_detections_seq;
+  in.raw_detections_fresh = true;
+}
+
 void passRoi(
   OmniMissionStateMachine & fsm, MissionInput & in, const std::vector<NormDetection> & dets)
 {
@@ -610,10 +616,10 @@ void passRoi(
   in.raw_detections = dets;
   fsm.step(in);
   assert(fsm.state() == MissionState::ConfirmCargoRoi);
-  ++in.raw_detections_seq;
+  nextDetectionFrame(in);
   fsm.step(in);
   assert(fsm.state() == MissionState::ConfirmCargoRoi);
-  ++in.raw_detections_seq;
+  nextDetectionFrame(in);
   fsm.step(in);
 }
 
@@ -1209,7 +1215,7 @@ void testRoiFailRecovery()
       fsm.step(in);
     } else {
       for (int i = 0; i < 3; ++i) {
-        ++in.raw_detections_seq;
+        nextDetectionFrame(in);
         in.raw_detections = dets;
         fsm.step(in);
       }
@@ -1568,7 +1574,7 @@ void testMotionGuards()
   roi_in.gripper_state = GripperFeedback::Reached;
   roi.step(roi_in);
   assert(roi.state() == MissionState::ConfirmCargoRoi);
-  ++roi_in.raw_detections_seq;
+  nextDetectionFrame(roi_in);
   roi_in.raw_detections = {box("1", 0.50, 0.82)};
   roi.step(roi_in);
   assert(roi.state() == MissionState::RoiFailRecovery);
@@ -2236,7 +2242,7 @@ void testTotalDeliveryGate()
   in.raw_detections = greenBlocks(2);
   MissionOutput out;
   for (int i = 0; i < 3; ++i) {
-    ++in.raw_detections_seq;
+    nextDetectionFrame(in);
     out = fsm.step(in);
   }
   assert(fsm.state() == MissionState::RoiFailRecovery);
@@ -2358,6 +2364,59 @@ void testTotalDeliveryLimit()
   assert(std::string(zero_cap.reason) == "total delivery quota exceeded");
 }
 
+void testRoiFrameOrder()
+{
+  RoiConfirmation window;
+  window.reset(UINT32_MAX - 1U);
+  assert(!window.takeFrame(UINT32_MAX - 1U, true));
+  assert(window.takeFrame(UINT32_MAX, true));
+  assert(window.takeFrame(0U, true));
+  assert(!window.takeFrame(UINT32_MAX, true));
+  assert(!window.takeFrame(1U, false));
+  assert(!window.takeFrame(1U, true));
+  assert(window.sampled() == 2U);
+}
+
+void testRoiFrameWindow()
+{
+  const auto cfg = originPileConfig();
+  for (bool late : {false, true}) {
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+    alignCargo(fsm, in, "0");
+    in.raw_detections_seq = UINT32_MAX - 2U;
+    graspLoadedCargo(fsm, in, cfg);
+    in.raw_detections = greenBlocks(1);
+    nextDetectionFrame(in);
+    fsm.step(in);
+    fsm.step(in);
+    assert(fsm.state() == MissionState::ConfirmCargoRoi);
+
+    nextDetectionFrame(in);
+    if (late) {
+      in.now_s += cfg.roi_timeout_s + 0.01;
+      const auto out = fsm.step(in);
+      assert(out.detail == "roi_timeout");
+      assert(fsm.state() == MissionState::RoiFailRecovery);
+      continue;
+    }
+    in.raw_detections_fresh = false;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::ConfirmCargoRoi);
+    nextDetectionFrame(in);
+    assert(in.raw_detections_seq == 0U);
+    in.active_vision_task = "field";
+    fsm.step(in);
+    in.active_vision_task = "seg";
+    fsm.step(in);
+    assert(fsm.state() == MissionState::ConfirmCargoRoi);
+    nextDetectionFrame(in);
+    fsm.step(in);
+    assert(fsm.state() == MissionState::NavToSafeZone);
+  }
+}
+
 void testRoiAgreement()
 {
   const auto cfg = originPileConfig();
@@ -2372,18 +2431,18 @@ void testRoiAgreement()
 
     // 同一侧数量不同，或左右侧不同，都不能拼成两票。第三帧与第一帧一致时放行。
     in.raw_detections = greenBlocks(1);
-    ++in.raw_detections_seq;
+    nextDetectionFrame(in);
     fsm.step(in);
     if (change_side) {
       in.raw_detections = {box("3", 0.50, 0.80)};
     } else {
       in.raw_detections = greenBlocks(2);
     }
-    ++in.raw_detections_seq;
+    nextDetectionFrame(in);
     fsm.step(in);
     assert(fsm.state() == MissionState::ConfirmCargoRoi);
     in.raw_detections = greenBlocks(1);
-    ++in.raw_detections_seq;
+    nextDetectionFrame(in);
     fsm.step(in);
     assert(fsm.state() == MissionState::NavToSafeZone);
     assert(fsm.dropSide() == DropSide::Left);
@@ -2418,7 +2477,7 @@ void testMultiBlockDeliveryCounts()
   graspLoadedCargo(fsm, in, cfg);
   passRoi(fsm, in, greenBlocks(4));
   assert(fsm.state() == MissionState::ConfirmCargoRoi);
-  ++in.raw_detections_seq;
+  nextDetectionFrame(in);
   const auto rejected = fsm.step(in);
   assert(fsm.state() == MissionState::RoiFailRecovery);
   assert(rejected.detail == "per-trip target limit exceeded");
@@ -2831,6 +2890,8 @@ int main()
   testMotionGuards();
   testPerTripTargetLimit();
   testTotalDeliveryLimit();
+  testRoiFrameOrder();
+  testRoiFrameWindow();
   testRoiAgreement();
   testMultiBlockDeliveryCounts();
   testOpenGripperStallDoesNotDeliver();
