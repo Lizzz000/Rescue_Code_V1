@@ -83,6 +83,7 @@ std::string configuredPath(const NodeT & node, const char * name)
 namespace omni_perception
 {
 
+// 视觉检测生命周期节点：管理相机采集、分割推理、安全区检测与结果发布。
 DetectNode::DetectNode(const rclcpp::NodeOptions & options)
 : rclcpp_lifecycle::LifecycleNode("detect_node", options)
 {
@@ -647,16 +648,23 @@ bool DetectNode::publishField(const DetectFrame & frame, const FieldResult & run
   header.frame_id = frame_id_;
 
   auto processed = prepareProcessed(frame, header);
+  const bool want_results = field_results_pub_ && field_results_pub_->is_activated() &&
+    field_results_pub_->get_subscription_count() > 0;
+  const bool want_preview = previewReady();
   std::unique_ptr<omni_interfaces::msg::FieldObservation> observation;
-  if (field_results_pub_ && field_results_pub_->is_activated() &&
-    field_results_pub_->get_subscription_count() > 0)
-  {
+  if (want_results || want_preview) {
     observation = std::make_unique<omni_interfaces::msg::FieldObservation>(
       toFieldObservation(run, runtime_->fieldConfig(), frame.image.size(), header));
   }
   const bool published = runtime_->publishCurrent(frame, 2, [&] {
     if (processed) {processed_pub_->publish(std::move(processed));}
-    if (observation) {field_results_pub_->publish(std::move(observation));}
+    if (want_results && observation) {
+      if (want_preview) {
+        field_results_pub_->publish(*observation);
+      } else {
+        field_results_pub_->publish(std::move(observation));
+      }
+    }
     const double publish_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
     if (field_timing_pub_ && field_timing_pub_->is_activated() &&
@@ -673,9 +681,8 @@ bool DetectNode::publishField(const DetectFrame & frame, const FieldResult & run
       field_timing_pub_->publish(timing);
     }
   });
-  if (published && previewReady()) {
-    const auto overlay = toFieldObservation(run, runtime_->fieldConfig(), frame.image.size(), header);
-    publishPreview(frame, header, 2, overlay);
+  if (published && want_preview && observation) {
+    publishPreview(frame, header, 2, *observation);
   }
   return published;
 }

@@ -1,4 +1,4 @@
-"""Lightweight HTTP console server with 3-DOF teleop & JPEG preview for omni_system."""
+"""omni_system 轻量 HTTP 控制台服务端（支持三自由度遥控与 JPEG 预览流）。"""
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +41,7 @@ class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+# Web 控制台服务器：管理静态页面、遥测快照、预览图与控制动作队列。
 class ConsoleWebServer:
     def __init__(
         self,
@@ -88,22 +89,26 @@ class ConsoleWebServer:
         if data:
             self.update_telemetry({'has_preview': True})
 
+    _NESTED_DICTS = ('odom', 'lifecycle', 'arena_pose', 'field')
+
     def update_telemetry(self, patch: dict) -> None:
         with self._telemetry_lock:
             for key, value in patch.items():
-                if key == 'odom' and isinstance(value, dict):
-                    self.telemetry['odom'] = dict(value)
-                elif key == 'lifecycle' and isinstance(value, dict):
-                    self.telemetry['lifecycle'] = dict(value)
+                if key in self._NESTED_DICTS and isinstance(value, dict):
+                    self.telemetry[key] = dict(value)
+                elif key == 'recent_steps' and isinstance(value, (list, tuple)):
+                    self.telemetry[key] = list(value)
                 else:
                     self.telemetry[key] = value
 
     def snapshot_telemetry(self) -> dict:
         with self._telemetry_lock:
             snap = dict(self.telemetry)
-            for nested in ('odom', 'lifecycle'):
+            for nested in self._NESTED_DICTS:
                 if isinstance(snap.get(nested), dict):
                     snap[nested] = dict(snap[nested])
+            if isinstance(snap.get('recent_steps'), list):
+                snap['recent_steps'] = list(snap['recent_steps'])
             return snap
 
     def poll_actions(self) -> list[tuple[str, Any]]:

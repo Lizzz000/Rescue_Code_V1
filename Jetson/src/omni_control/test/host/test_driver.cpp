@@ -50,9 +50,15 @@ public:
 
   IoResult writeAll(const std::uint8_t * data, std::size_t len, std::string &) override
   {
+    if (block_next_write_) {
+      block_next_write_ = false;
+      return IoResult::WouldBlock;
+    }
     tx_frames_.emplace_back(data, data + len);
     return IoResult::Ok;
   }
+
+  bool block_next_write_{false};
 
   void pushRx(const std::vector<std::uint8_t> & bytes)
   {
@@ -360,6 +366,204 @@ void testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored()
   session.shutdownSafe();
   assert(!session.linkOnline());
 }
+
+void testInvalidGripperStateAndTimeoutCallbackAndWouldBlock()
+{
+  // 1. Out-of-range gripper_state in 0x10 and 0x11 must be rejected
+  std::vector<std::uint8_t> bad_tlm(ChassisProtocol::kTelemetryLen, 0U);
+  bad_tlm[27] = 99U;
+  Stm32Telemetry tlm{};
+  assert(!ChassisProtocol::decodeTelemetry({ChassisProtocol::kMsgTelemetry, bad_tlm}, tlm));
+
+  std::vector<std::uint8_t> bad_ack(ChassisProtocol::kGripperAckLen, 0U);
+  bad_ack[4] = 99U;
+  GripperAck ack{};
+  assert(!ChassisProtocol::decodeGripperAck({ChassisProtocol::kMsgGripperAck, bad_ack}, ack));
+
+  // 2. WouldBlock does not consume a retry attempt; timeout invokes callback
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t0 = ChassisSession::Clock::now();
+  session.step(t0, nullptr, nullptr);
+
+  const auto req = session.requestGripper(GripperAction::Close, -50.0, 200U, t0);
+  raw->block_next_write_ = true;  // velocity frame blocked
+  session.step(t0 + std::chrono::milliseconds(1), nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1U);
+
+  // Block the gripper retry once, then let it succeed on the next tick (still 3 total attempts)
+  raw->block_next_write_ = false;
+  session.step(t0 + std::chrono::milliseconds(55), nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 2U);
+  session.step(t0 + std::chrono::milliseconds(110), nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 3U);
+
+  bool saw_timeout = false;
+  session.step(
+    t0 + std::chrono::milliseconds(701),
+    nullptr,
+    [&](const GripperAck & cb_ack) {
+      if (cb_ack.req_id == req && cb_ack.status == GripperState::Timeout) {
+        saw_timeout = true;
+      }
+    });
+  assert(saw_timeout);
+  assert(session.stats().last_gripper_ack_status == GripperState::Timeout);
+}
+
+std::vector<std::uint8_t> telemetryFrameWithStamp(
+  std::uint32_t stamp_ms, std::uint8_t gripper_state)
+{
+  std::vector<std::uint8_t> payload(ChassisProtocol::kTelemetryLen, 0U);
+  payload[0] = static_cast<std::uint8_t>(stamp_ms & 0xFFU);
+  payload[1] = static_cast<std::uint8_t>((stamp_ms >> 8U) & 0xFFU);
+  payload[2] = static_cast<std::uint8_t>((stamp_ms >> 16U) & 0xFFU);
+  payload[3] = static_cast<std::uint8_t>((stamp_ms >> 24U) & 0xFFU);
+  payload[27] = gripper_state;
+  return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
+}
+
+void testScurveAndDriverHardening()
+{
+  using namespace std::chrono_literals;
+
+  // 1. 2D vector jerk-limited S-curve: straight diagonal, zero overshoot, smooth reversal
+  ArbiterLimits lim;
+  lim.max_linear_mps = 0.80;
+  lim.max_wz_rad_s = 3.50;
+  lim.max_acc_vx_mps2 = 2.0;
+  lim.max_acc_vy_mps2 = 2.0;
+  lim.max_acc_wz_rad_s2 = 6.0;
+  lim.max_jerk_linear_mps3 = 20.0;
+  lim.max_jerk_wz_rad_s3 = 60.0;
+  VelocityArbiter arb(lim);
+  const auto t0 = VelocityArbiter::Clock::now();
+  arb.updateTwist(CommandSource::Autonomy, {0.40, 0.30, 1.50}, t0);
+  double prev_vx = 0.0;
+  double prev_vy = 0.0;
+  double prev_wz = 0.0;
+  for (int i = 0; i <= 60; ++i) {
+    const auto ti = t0 + std::chrono::milliseconds(10 * i);
+    arb.updateTwist(CommandSource::Autonomy, {0.40, 0.30, 1.50}, ti);
+    const auto v = arb.sample(ti).velocity;
+    assert(v.vx_mps >= prev_vx - 1e-9 && v.vx_mps <= 0.40 + 1e-6);
+    assert(v.vy_mps >= prev_vy - 1e-9 && v.vy_mps <= 0.30 + 1e-6);
+    assert(v.wz_rad_s >= prev_wz - 1e-9 && v.wz_rad_s <= 1.50 + 1e-6);
+    if (std::hypot(v.vx_mps, v.vy_mps) > 1e-6) {
+      assert(std::fabs(v.vx_mps * 0.30 - v.vy_mps * 0.40) < 1e-6);
+    }
+    prev_vx = v.vx_mps;
+    prev_vy = v.vy_mps;
+    prev_wz = v.wz_rad_s;
+  }
+  assert(std::fabs(prev_vx - 0.40) < 1e-4);
+  assert(std::fabs(prev_vy - 0.30) < 1e-4);
+  assert(std::fabs(prev_wz - 1.50) < 1e-4);
+  arb.resetRamp();
+  arb.clearCommands();
+  assert(std::fabs(arb.sample(t0 + 620ms).velocity.vx_mps) < 1e-9);
+
+  // 2. Link offline sends Disable, ESTOP still sends EstopBrake
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  session.step(t0, nullptr, nullptr);  // open port, no telemetry yet
+  session.updateTwist(CommandSource::Autonomy, {0.5, 0.0, 0.0}, t0 + 10ms);
+  session.step(t0 + 10ms, nullptr, nullptr);
+  assert(!raw->tx_frames_.empty());
+  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
+  session.setDriveMode(DriveMode::Estop);
+  session.step(t0 + 20ms, nullptr, nullptr);
+  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::EstopBrake));
+  session.setDriveMode(DriveMode::Auto);
+
+  // 3. Stale 0x10 terminal state matching prev_telemetry_state ignored within 80 ms
+  raw->pushRx(telemetryFrameWithStamp(100U, static_cast<std::uint8_t>(GripperState::Stalled)));
+  session.step(t0 + 30ms, nullptr, nullptr);
+  const auto req = session.requestGripper(GripperAction::Close, -50.0, 1500U, t0 + 40ms);
+  session.step(t0 + 45ms, nullptr, nullptr);
+  raw->pushRx(gripperAckFrame(req, static_cast<std::uint8_t>(GripperState::Moving)));
+  raw->pushRx(telemetryFrameWithStamp(110U, static_cast<std::uint8_t>(GripperState::Stalled)));
+  session.step(t0 + 50ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Moving);
+  // Once 0x10 reports Moving, subsequent terminal Stalled is accepted
+  raw->pushRx(telemetryFrameWithStamp(120U, static_cast<std::uint8_t>(GripperState::Moving)));
+  session.step(t0 + 60ms, nullptr, nullptr);
+  bool saw_promoted = false;
+  raw->pushRx(telemetryFrameWithStamp(130U, static_cast<std::uint8_t>(GripperState::Stalled)));
+  session.step(
+    t0 + 70ms,
+    nullptr,
+    [&](const GripperAck & ack) {
+      if (ack.req_id == req && ack.status == GripperState::Stalled) {
+        saw_promoted = true;
+      }
+    });
+  assert(saw_promoted);
+  assert(session.stats().last_gripper_ack_status == GripperState::Stalled);
+
+  // 4. STM32 timestamp backward reboot detection & frozen timestamp link drop + recovery
+  raw->pushRx(telemetryFrameWithStamp(10U, static_cast<std::uint8_t>(GripperState::Idle)));
+  session.step(t0 + 80ms, nullptr, nullptr);
+  assert(session.stats().last_error.find("reset") != std::string::npos);
+  raw->pushRx(telemetryFrameWithStamp(10U, static_cast<std::uint8_t>(GripperState::Idle)));
+  session.step(t0 + 340ms, nullptr, nullptr);
+  assert(!session.stats().link_online);
+  assert(session.stats().last_error.find("frozen") != std::string::npos);
+  raw->pushRx(telemetryFrameWithStamp(20U, static_cast<std::uint8_t>(GripperState::Idle)));
+  session.step(t0 + 350ms, nullptr, nullptr);
+  assert(session.stats().link_online);
+  assert(session.stats().last_error.empty());
+
+  // 5. Zero max_linear_mps with S-curve enabled produces finite 0.0 (no NaN)
+  ArbiterLimits zero_lim;
+  zero_lim.max_linear_mps = 0.0;
+  zero_lim.max_acc_vx_mps2 = 2.0;
+  zero_lim.max_acc_vy_mps2 = 2.0;
+  zero_lim.max_jerk_linear_mps3 = 30.0;
+  VelocityArbiter zero_arb(zero_lim);
+  zero_arb.updateTwist(CommandSource::Autonomy, {0.5, 0.5, 0.0}, t0);
+  const auto z_out = zero_arb.sample(t0 + 10ms).velocity;
+  assert(std::isfinite(z_out.vx_mps) && std::isfinite(z_out.vy_mps));
+  assert(z_out.vx_mps == 0.0 && z_out.vy_mps == 0.0);
+
+  // 6. Anti-stiction floor lifts tiny standalone commands, preserves ratio, avoids zig-zag
+  ArbiterLimits floor_lim;
+  floor_lim.max_linear_mps = 0.80;
+  floor_lim.max_wz_rad_s = 3.50;
+  floor_lim.min_linear_mps = 0.06;
+  floor_lim.min_wz_rad_s = 0.25;
+  floor_lim.max_acc_vx_mps2 = 0.0;
+  floor_lim.max_acc_vy_mps2 = 0.0;
+  floor_lim.max_acc_wz_rad_s2 = 0.0;
+  VelocityArbiter floor_arb(floor_lim);
+  floor_arb.updateTwist(CommandSource::Autonomy, {0.0, 0.0, 0.0}, t0);
+  auto f_out = floor_arb.sample(t0).velocity;
+  assert(f_out.vx_mps == 0.0 && f_out.vy_mps == 0.0 && f_out.wz_rad_s == 0.0);
+
+  floor_arb.updateTwist(CommandSource::Autonomy, {0.015, 0.020, 0.0}, t0 + 10ms);
+  f_out = floor_arb.sample(t0 + 10ms).velocity;
+  assert(std::fabs(std::hypot(f_out.vx_mps, f_out.vy_mps) - 0.06) < 1e-6);
+  assert(std::fabs(f_out.vx_mps - 0.036) < 1e-6 && std::fabs(f_out.vy_mps - 0.048) < 1e-6);
+
+  floor_arb.updateTwist(CommandSource::Autonomy, {0.0, 0.0, -0.10}, t0 + 20ms);
+  f_out = floor_arb.sample(t0 + 20ms).velocity;
+  assert(std::fabs(f_out.wz_rad_s + 0.25) < 1e-6);
+
+  // Rolling forward with tiny heading trim must NOT boost wz
+  floor_arb.updateTwist(CommandSource::Autonomy, {0.50, 0.0, 0.02}, t0 + 30ms);
+  f_out = floor_arb.sample(t0 + 30ms).velocity;
+  assert(std::fabs(f_out.vx_mps - 0.50) < 1e-6 && std::fabs(f_out.wz_rad_s - 0.02) < 1e-6);
+
+  // Floor never exceeds max_linear_mps / max_wz_rad_s
+  floor_lim.max_linear_mps = 0.04;
+  floor_lim.max_wz_rad_s = 0.15;
+  VelocityArbiter cap_arb(floor_lim);
+  cap_arb.updateTwist(CommandSource::Autonomy, {0.01, 0.0, 0.05}, t0);
+  f_out = cap_arb.sample(t0).velocity;
+  assert(f_out.vx_mps <= 0.04 + 1e-9 && f_out.wz_rad_s <= 0.15 + 1e-9);
+}
 }  // namespace
 
 int main()
@@ -374,6 +578,8 @@ int main()
   testLinkRequiresFreshTelemetry();
   testGripperMovingAckStopsRetryAndTelemetryPromotes();
   testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored();
+  testInvalidGripperStateAndTimeoutCallbackAndWouldBlock();
+  testScurveAndDriverHardening();
   std::printf("test_control_driver PASSED\n");
   return 0;
 }

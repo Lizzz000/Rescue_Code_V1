@@ -6,6 +6,8 @@
 
 ## 2. udev 固定串口别名
 
+规则文件 `99-omni-chassis.rules` 除创建固定串口别名外，还会为 FTDI 串口设置 `latency_timer=1`（1 ms）以降低反馈延迟：
+
 ```bash
 sudo cp Jetson/src/omni_control/udev/99-omni-chassis.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
@@ -35,15 +37,15 @@ ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto
 
 | 想调整的项 | 临时启动参数 | [robot.yaml](../Jetson/src/omni_system/config/robot.yaml) 中的默认配置 |
 | --- | --- | --- |
-| 出发区 | `departure_zone:=2`，也接受 `zone_2` 或 `right_red` | `match.active_departure_zone` |
-| 安全区 | `safe_zone:=auto` 随起点，`red` 指向 −X，`blue` 指向 +X | `match.safe_zone` |
-| 等待手动开始 | `auto_start:=false` | `match.auto_start` 默认为 true |
+| 出发区 | `departure_zone:=2`，接受 `1`–`4`、`zone1`–`zone4`、`zone_1`–`zone_4` 或颜色别名（大小写/短横线自动归一化，如 `ZONE1`、`Left-Red`） | `match.active_departure_zone` |
+| 安全区 | `safe_zone:=auto` 随起点，`red` 指向 −X，`blue` 指向 +X（大小写自动归一化） | `match.safe_zone` |
+| 等待手动开始 | `auto_start:=false`（`preview` 与 `auto_start` 均自动去除空白并转小写） | `match.auto_start` 默认为 true |
 
 启动参数优先，留空使用 YAML。手选安全区会同时改变搜区方向、停靠位、对方围栏和视觉内场颜色，起点与直行时长保持不变。对侧组合用于单独调试。预览中的转角相对摆车航向，实际搜区还要扣除找块时已转过的角度。Python 预览读取源码，ROS 默认读取安装目录。现场改源码后可传 `config:=$PWD/src/omni_system/config/robot.yaml`。
 
 `profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘和夹爪（不依赖 `omni_perception` 构建），`profile:=autonomy` 运行全流程。`use_composable:=true` 将 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node` 放入同一容器进程并由 `lifecycle_manager` 有序激活。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
 
-控制台默认在 `http://127.0.0.1:8092`。顶部显示出发区、安全区、投放侧、已投数和 IMU，并保留最近 6 次任务步骤；视觉卡显示当前任务以及 field 的整框/左区/右区、实测边数和原因。出现停滞时，先看这些摘要，再对照 `/mission/status` 的 `state_name`、`detail`、`active_vision_task` 和对应输入。
+控制台默认在 `http://127.0.0.1:8092`。启动时即显示 `departure_zone` 与 `safe_zone`，顶部同时展示投放侧、已投数和 IMU，并保留最近 6 次任务步骤；视觉卡显示当前任务以及 field 的整框/左区/右区、实测边数和原因。出现停滞时，先看这些摘要，再对照 `/mission/status` 的 `state_name`、`detail`、`active_vision_task` 和对应输入。
 
 | 现象 | 优先核对 |
 | --- | --- |
@@ -68,6 +70,7 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/
 
 现场调参都在 `robot.yaml`。坐标以场地中心物块堆为原点，`+X` 向前、`+Y` 向左，`yaw_deg` 逆时针为正。四个出发区都要把车头朝向物块堆。
 
+- **底盘平滑与防静摩擦启动**：`chassis.max_jerk_linear_mps3`（默认 `30.0`）与 `chassis.max_jerk_wz_rad_s3`（默认 `90.0`）控制 2D 平移/旋转 S 曲线的加加速度上限；`chassis.min_linear_mps`（默认 `0.06`）与 `chassis.min_wz_rad_s`（默认 `0.25`）用于克服轮地静摩擦死区，`0` 表示关闭且须满足 `min <= max`。零速指令仍保持严格为零。
 - **开局直行**用 `control.initial_speed_mps` 和 `control.initial_duration_s`。默认速度为 0.50 m/s，时长填 0 表示启动时用起点到物块堆的距离除以速度。四个区默认都是 1.909 m，约 3.82 s。从发出第一条直行速度开始计时，暂停后继续剩余时间。需要独立标定某一区时，在 `arena.departure_zones.zone_2` 等对应条目下写入同名的速度或时长。正时长直接生效。旧配置中非空的 `transit_waypoints` 需要移除。
 - **陀螺仪**只提供相对转角。把车头朝向中心后再启动，核对 `/chassis/telemetry` 的 `imu_ready`，左转时 `yaw_rad` 应增大（跨 ±π 时回绕）。直行时保持出发航向，撞散时累计实测转角，接近一圈时减速。IMU 未就绪时直行和撞散按时间执行，搜区按出发方向选择连续慢转的方向。
 - **首次搜区**用初始朝向加上实测转角，沿最短方向转到己方朝向，上限为 `control.safe_search_wz_rad_s`（1.50 rad/s）。若没看到目标，用 `control.scan_wz_rad_s`（0.45 rad/s）在己方朝向两侧各 `control.safe_search_half_angle_deg`（45°）范围内往复扫描。首次定位前不使用里程计的 x、y。
@@ -113,7 +116,7 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/
 
 ## 7. 配置加载与 mission_node 参数
 
-配置路径是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量, ...]` 列表。仓库配置约定不写空列表，编译阶段也会拒绝展开后的空列表。
+配置路径是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量, ...]` 列表。仓库配置约定不写空列表，编译阶段也会拒绝展开后的空列表。`schema.json` 强制校验 `match.safe_zone` 与 `arena.safe_zones.{red,blue}.safe_zone_standoff_xy_yaw_deg` 等必填项；`compile_node_params` 额外校验串口波特率白名单（`115200` / `230400` / `460800` / `921600` / `1000000` / `2000000`）、正数几何尺寸/循环频率/超时、`min_linear_mps <= max_linear_mps`、`min_wz_rad_s <= max_wz_rad_s`，并在 `mission_node` 端校验 `gripper.cmd_timeout_ms` 位于 `[0, 65535]`。
 
 编译进 `mission_node` 的 ROS 参数名（不是 yaml 里的点分路径）包括：`max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`。对应的 yaml 键是 `match.max_targets_per_trip`、`match.operator_clear_required`、`match.match_duration_s`、`arena.arena_half_extent_m`、`arena.avoid_opponent_safe_zone`、`gripper.wait_timeout_s`。
 
@@ -156,7 +159,7 @@ python3 tools/sim/ros2_sim_harness.py --onnx "$MODEL" --zone 1 --safe-zone red \
 
 车体质量、摩擦和夹爪力为估值。仿真单独缩放相机分辨率和内参，设相机前偏 0.115 m、夹口中心 0.217 m，不写回实车配置。计时仍用墙钟，`gazebo_real_time_factor` 偏低时，定时直行和盲推会在物理世界中少走一段。应先核对仿真时间和投放坐标，再用实车实测行程标定。
 
-基础闭环启动伪串口和四个节点。`--zone` 接受 `1`–`4`、`zone_1`–`zone_4` 或颜色别名，省略时用 `robot.yaml` 的 `match.active_departure_zone`；`--safe-zone` 接受 `auto`/`red`/`blue`，省略时用 yaml，`auto` 跟随出发区。换 `--safe-zone` 会同步停靠位、搜区方向、对方围栏、`detect_node` 内场颜色和控制台，但不改起点和直行时长；对侧组合用于单独调试。`--preview` 只打印生效路线，不启动节点。
+基础闭环启动伪串口和三个 C++ 节点（`chassis_node`、融合 `target_tracker_node`、`mission_node`）及仿真环境节点。`--zone` 接受 `1`–`4`、`zone_1`–`zone_4` 或颜色别名，省略时用 `robot.yaml` 的 `match.active_departure_zone`；`--safe-zone` 接受 `auto`/`red`/`blue`，省略时用 yaml，`auto` 跟随出发区。换 `--safe-zone` 会同步停靠位、搜区方向、对方围栏、`detect_node` 内场颜色和控制台，但不改起点和直行时长；对侧组合用于单独调试。`--preview` 只打印生效路线，不启动节点。
 
 默认在裁判通过条件满足时提前结束（正确落点至少 `--min-deliveries` 3 件、双方计数一致、已进入后续趟、完成投放后视觉校准和同侧复访、无违规；超时默认 85 s）；`--full-match` 改为等待任务进入 `MISSION_COMPLETE` 再评分，默认超时取 `match_duration_s + 15 s`（当前 195 s），可用 `--timeout-s` 显式覆盖。`--full-match` 不改变任务行为。每个区建议使用独立 `--log-dir`；相对 `--log-dir` 和 `--install-prefix` 按运行命令时的当前目录解析。
 

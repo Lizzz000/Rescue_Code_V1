@@ -17,7 +17,7 @@
 // 接收端共用的 ROS 无状态校验；框与类别委托纯值层，阶段截止和超时历史由各节点持有。
 struct RecognitionValidation
 {
-  // 五个枚举均从 0 连续编号；只验证范围，不判断时间、水位或业务就绪。
+  // 三个枚举均从 0 连续编号；只验证范围，不判断时间、水位或业务就绪。
   // 接收者必须在推进自己的状态水位前调用，避免非法新状态挡住合法旧状态。
   static bool missionStatusEnums(const omni_interfaces::msg::MissionStatus & value) noexcept
   {
@@ -206,6 +206,9 @@ int runNodeRole(int argc, char ** argv)
       std::cerr << "runtime ROS failure: " << error.what() << '\n';
       result = 1;
     }
+  } catch (const std::exception & error) {
+    std::cerr << "runtime failure: " << error.what() << '\n';
+    result = 1;
   } catch (...) {
     std::cerr << "runtime failure\n";
     result = 1;
@@ -243,12 +246,19 @@ int runLifecycleRole(int argc, char ** argv, bool managed = false)
       executor.add_node(node->get_node_base_interface());
       executor.spin();
     }
-    const auto cur = node->get_current_state().id();
-    if (cur == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
-      node->deactivate();
+    try {
+      if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+        node->deactivate();
+      }
+    } catch (const rclcpp::exceptions::RCLError & error) {
+      if (!isShutdownContextError(error)) {throw;}
     }
-    if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
-      node->cleanup();
+    try {
+      if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
+        node->cleanup();
+      }
+    } catch (const rclcpp::exceptions::RCLError & error) {
+      if (!isShutdownContextError(error)) {throw;}
     }
   } catch (const ConfigurationError & error) {
     std::cerr << "configuration: " << error.what() << '\n';
@@ -267,6 +277,30 @@ int runLifecycleRole(int argc, char ** argv, bool managed = false)
   }
   if (rclcpp::ok()) {rclcpp::shutdown();}
   return result;
+}
+
+// 独立 LifecycleNode 可执行文件入口：在 --ros-args 之前剥离 --managed 并恢复信号默认行为。
+template<class LifecycleNodeT>
+int runStandaloneLifecycleNode(int argc, char ** argv)
+{
+  bool managed = false;
+  bool ros_section = false;
+  std::vector<char *> ros_arguments;
+  if (argc > 0) {ros_arguments.push_back(argv[0]);}
+  for (int i = 1; i < argc; ++i) {
+    const std::string argument(argv[i]);
+    if (argument == "--ros-args") {ros_section = true;}
+    if (!ros_section && argument == "--managed") {
+      managed = true;
+    } else {
+      ros_arguments.push_back(argv[i]);
+    }
+  }
+  std::signal(SIGINT, SIG_DFL);
+  std::signal(SIGTERM, SIG_DFL);
+  ros_arguments.push_back(nullptr);
+  return runLifecycleRole<LifecycleNodeT>(
+    static_cast<int>(ros_arguments.size() - 1), ros_arguments.data(), managed);
 }
 
 // --role属于程序，--ros-args之后完整交给ROS；不提供旧可执行名称或隐式角色。

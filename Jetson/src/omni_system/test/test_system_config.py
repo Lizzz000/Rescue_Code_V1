@@ -38,6 +38,7 @@ def test_system_config() -> None:
     assert params['chassis_node']['baudrate'] == 921600
     assert params['mission_node']['auto_start'] is True
     assert params['mission_node']['image_width'] == 1920
+    assert params['system_console_node']['gripper_cmd_timeout_ms'] == 1500
     assert Path(params['detect_node']['seg_model_path']).is_absolute()
     assert Path(params['detect_node']['seg_labels_path']).is_file()
     assert params['urdf_args']['camera_x'] == '0.05'
@@ -197,9 +198,55 @@ def test_gripper_projection() -> None:
     assert mission['blue_avoid_enabled'] is False
 
 
+def test_minimal_yaml_quoted_hash_and_commas() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        sample = Path(tmp) / 'sample.yaml'
+        sample.write_text(
+            'label: "foo # bar"  # trailing comment\n'
+            'items: ["a,b", \'c # d\', 42]\n',
+            encoding='utf-8',
+        )
+        parsed = _minimal_yaml_load(sample)
+        assert parsed['label'] == 'foo # bar'
+        assert parsed['items'] == ['a,b', 'c # d', 42]
+
+
+def test_zone_normalization_and_param_validation() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
+    z1 = compile_node_params(cfg, departure_zone_override='ZONE1', safe_zone_override='AUTO')
+    assert z1['mission_node']['active_departure_zone'] == 'zone_1'
+    assert z1['system_console_node']['departure_zone'] == 'zone_1'
+    assert z1['system_console_node']['safe_zone'] == 'red'
+    assert z1['detect_node']['field.use_blue_interior'] is False
+
+    lr = compile_node_params(cfg, departure_zone_override='Left-Red', safe_zone_override='RED')
+    assert lr['mission_node']['active_departure_zone'] == 'left_red'
+    assert lr['system_console_node']['departure_zone'] == 'left_red'
+    assert lr['system_console_node']['safe_zone'] == 'red'
+
+    bad_baud = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
+    bad_baud['serial']['baudrate'] = 12345
+    try:
+        compile_node_params(bad_baud)
+        raise AssertionError('invalid baudrate must fail')
+    except ConfigError as exc:
+        assert 'baudrate' in str(exc)
+
+    bad_speed = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
+    bad_speed['chassis']['min_linear_mps'] = 0.90
+    bad_speed['chassis']['max_linear_mps'] = 0.50
+    try:
+        compile_node_params(bad_speed)
+        raise AssertionError('min_linear_mps > max_linear_mps must fail')
+    except ConfigError as exc:
+        assert 'min_linear_mps' in str(exc)
+
+
 if __name__ == '__main__':
     test_system_config()
     test_departure_zones_without_pyyaml()
     test_safe_zone_selection()
     test_gripper_projection()
+    test_minimal_yaml_quoted_hash_and_commas()
+    test_zone_normalization_and_param_validation()
     print('test_system_config PASSED')

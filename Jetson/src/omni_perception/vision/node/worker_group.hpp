@@ -32,7 +32,8 @@ public:
     std::vector<Task> tasks, Task wake,
     Factory factory = [] (Task task) {return std::thread(std::move(task));})
   {
-    if (started_) {throw std::logic_error("worker session cannot be restarted");}
+    if (started_) {throw std::logic_error("worker session is already running");}
+    if (hasFailure()) {rethrowIfFailed();}
     // 先预留线程容器；此时分配失败尚无工作线程，无需唤醒清理。
     threads_.reserve(tasks.size());
     wake_ = std::move(wake);
@@ -60,6 +61,12 @@ public:
   void requestStop()
   {signalStop(wake_);}
 
+  bool hasFailure() const
+  {
+    std::lock_guard<std::mutex> lock(failure_mutex_);
+    return static_cast<bool>(failure_);
+  }
+
   void rethrowIfFailed() const
   {
     std::exception_ptr failure;
@@ -72,6 +79,7 @@ public:
     signalStop(wake);
     for (auto & thread : threads_) {if (thread.joinable()) {thread.join();}}
     threads_.clear();
+    if (!hasFailure()) {started_ = false;}
   }
 
 private:

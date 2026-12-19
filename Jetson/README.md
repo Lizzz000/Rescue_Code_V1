@@ -6,8 +6,8 @@
 | --- | --- |
 | `omni_interfaces` | 统一消息、服务（含 `LifecycleSummary` / `LifecycleControl`）与纯 C++ / Jazzy Lifecycle 公共头文件（`common/`） |
 | `omni_perception` | `DetectNode`（GStreamer NVMM + TensorRT YOLO Seg + CUDA/OpenCV 场地识别）与融合 `TargetTrackerNode`（OC-SORT 跟踪 + 安全目标选择，零跳转） |
-| `omni_control` | `ChassisNode`（串口 v2 + 3-DOF `VelocityArbiter`）与 `MissionNode`（15 状态全向自主搬运状态机，单通道 `/cmd_vel/autonomy`） |
-| `omni_system` | 统一配置编译、参数化 URDF/Xacro、ROS 2 Jazzy `lifecycle_manager` 编排、Web 控制台（`http://127.0.0.1:8092/`，WASD+QE 与 JPEG 快照预览）与 `bringup.launch.py` |
+| `omni_control` | `ChassisNode`（低延迟串口 v2 会话 + 2D S 曲线与防静摩擦 `VelocityArbiter`）与 `MissionNode`（50 Hz 15 状态全向自主搬运状态机，单通道 `/cmd_vel/autonomy`） |
+| `omni_system` | 统一配置编译（含 `schema.json`、波特率/速度约束校验与出发区/安全区归一化）、参数化 URDF/Xacro、ROS 2 Jazzy `lifecycle_manager` 编排、Web 控制台（`http://127.0.0.1:8092/`，WASD+QE 与 JPEG 快照预览）与 `bringup.launch.py` |
 | `omni_recorder` | 独立相机 MJPEG 推流与 PC 端 H.264 MP4 录制工具 |
 
 模型目录位于 [`models/`](models/README.md)。

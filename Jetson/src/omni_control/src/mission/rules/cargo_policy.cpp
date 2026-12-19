@@ -3,6 +3,7 @@
 namespace omni_control_mission
 {
 
+// 货物分流规则：禁抓蓝块；首趟仅抓绿块投左；后续橙块投右，绿/黑未达上限投左。
 CargoDecision evaluateCargoPolicy(
   const std::string & class_id,
   const CargoIds & ids,

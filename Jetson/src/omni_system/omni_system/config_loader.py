@@ -1,4 +1,4 @@
-"""Configuration loader & ROS parameter compiler for Rescue_omni (ROS 2 Jazzy)."""
+"""Rescue_omni 配置加载与 ROS 2 节点参数编译器。"""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,8 @@ ZONE_ALIASES = {
     'right_blue': 'zone_3',
     'left_blue': 'zone_4',
 }
+
+_VALID_BAUDRATES = {115200, 230400, 460800, 921600, 1000000, 2000000}
 
 
 class ConfigError(ValueError):
@@ -43,6 +45,52 @@ def _get_nested(cfg: dict[str, Any], dotted: str) -> Any:
     return cur
 
 
+def _strip_yaml_comment(raw_line: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(raw_line):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == '\\':
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            continue
+        if ch == '#' and quote is None:
+            return raw_line[:idx].rstrip()
+    return raw_line.rstrip()
+
+
+def _split_yaml_list(inner: str) -> list[str]:
+    items: list[str] = []
+    start = 0
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(inner):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == '\\':
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            continue
+        if ch == ',' and quote is None:
+            items.append(inner[start:idx])
+            start = idx + 1
+    items.append(inner[start:])
+    return items
+
+
 def _parse_scalar(text: str) -> Any:
     s = text.strip()
     if s in ('true', 'True'):
@@ -51,7 +99,7 @@ def _parse_scalar(text: str) -> Any:
         return False
     if s.startswith('[') and s.endswith(']'):
         inner = s[1:-1].strip()
-        return [_parse_scalar(item) for item in inner.split(',')] if inner else []
+        return [_parse_scalar(item) for item in _split_yaml_list(inner)] if inner else []
     try:
         return int(s)
     except ValueError:
@@ -60,14 +108,16 @@ def _parse_scalar(text: str) -> Any:
         return float(s)
     except ValueError:
         pass
-    return s.strip('"').strip("'")
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
 
 
 def _minimal_yaml_load(path: Path) -> dict[str, Any]:
     root: dict[str, Any] = {}
     stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
     for raw_line in path.read_text(encoding='utf-8').splitlines():
-        line = raw_line.split('#', 1)[0].rstrip()
+        line = _strip_yaml_comment(raw_line)
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(' '))
@@ -90,7 +140,18 @@ def load_yaml(path: Path) -> dict[str, Any]:
     return _minimal_yaml_load(path)
 
 
+def _normalize_zone_name(raw: str) -> str:
+    """归一化出发区名称（支持数字、zoneN、短横线与大小写别名）。"""
+    name = raw.strip().lower().replace('-', '_')
+    if name in ('1', '2', '3', '4'):
+        return f'zone_{name}'
+    if len(name) == 5 and name.startswith('zone') and name[4] in ('1', '2', '3', '4'):
+        return f'zone_{name[4]}'
+    return name
+
+
 def load_and_validate(config_path: Path, schema_path: Path | None = None) -> dict[str, Any]:
+    """加载主配置与高级配置并按 schema.json 校验必填项。"""
     base = load_yaml(config_path)
     adv_ref = base.pop('advanced_config', None)
     merged = base
@@ -299,25 +360,28 @@ def _reject_empty_lists(value: Any, path: str) -> None:
 def _selected_zone(
     cfg: dict[str, Any], departure_zone_override: str | None, safe_zone_override: str | None,
 ) -> tuple[str, dict[str, Any]]:
+    """解析当前出发区及其对应的安全区配置。"""
     arena = cfg.get('arena', {})
     zones = arena.get('departure_zones', {})
     if not isinstance(zones, dict) or not zones:
         raise ConfigError('arena.departure_zones is empty')
     match = cfg.get('match', {})
     override = (departure_zone_override or '').strip()
-    zone_name = override or str(match.get('active_departure_zone', '')).strip()
-    if zone_name in ('1', '2', '3', '4'):
-        zone_name = f'zone_{zone_name}'
+    zone_name = _normalize_zone_name(override or str(match.get('active_departure_zone', '')))
     number = ZONE_ALIASES.get(zone_name, zone_name)
     if number not in zones or not isinstance(zones[number], dict):
         available = ', '.join(sorted(str(key) for key in zones))
         raise ConfigError(f"Unknown departure_zone {zone_name!r}, available: {available}")
     start = zones[number]
-    side = (safe_zone_override or '').strip() or match.get('safe_zone', 'auto')
+    side_raw = (safe_zone_override or '').strip() or str(match.get('safe_zone', 'auto'))
+    side = side_raw.strip().lower()
     if side == 'auto':
-        if 'safe_zone' not in start:
+        if 'safe_zone' in start:
+            side = str(start['safe_zone']).strip().lower()
+        elif 'safe_zone_standoff_xy_yaw_deg' in start:
             return zone_name, start
-        side = start['safe_zone']
+        else:
+            raise ConfigError(f'Departure zone {number!r} is missing safe_zone mapping')
     targets = arena.get('safe_zones', {})
     if side not in ('red', 'blue') or side not in targets:
         raise ConfigError(f'Unknown safe_zone {side!r}. Use auto, red or blue and check arena.safe_zones')
@@ -521,6 +585,7 @@ def compile_node_params(
     departure_zone_override: str | None = None,
     safe_zone_override: str | None = None,
 ) -> dict[str, dict[str, Any]]:
+    """将 YAML 配置编译并校验为各 ROS 2 节点参数字典。"""
     base_dir = workspace_root or Path(__file__).resolve().parents[3]
     serial = cfg.get('serial', {})
     chassis = cfg.get('chassis', {})
@@ -574,30 +639,57 @@ def compile_node_params(
         'frame_id': str(det.get('frame_id', 'camera_optical_frame')),
     }
     detect_params.update(_compile_field_params(vision))
-    detect_params['field.use_blue_interior'] = bool(zone.get('use_blue_interior', False))
+    if 'use_blue_interior' in zone:
+        detect_params['field.use_blue_interior'] = bool(zone['use_blue_interior'])
     max_supply_count = int(mission.get('max_supply_count', legacy_mission.get('max_supply_count', 2)))
     mission_params = _mission_params(cfg, zone_name, zone)
 
-    max_linear_mps = float(chassis.get('max_linear_mps', 0.80))
-    max_wz_rad_s = float(chassis.get('max_wz_rad_s', 3.50))
-    chassis_radius_m = float(chassis.get('chassis_radius_m', 0.160))
-    wheel_radius_m = float(chassis.get('wheel_radius_m', 0.038))
+    baudrate = int(serial.get('baudrate', 921600))
+    if baudrate not in _VALID_BAUDRATES:
+        raise ConfigError(f'Invalid serial.baudrate {baudrate}, valid: {sorted(_VALID_BAUDRATES)}')
+    cmd_timeout_ms = int(serial.get('cmd_timeout_ms', 300))
+    teleop_timeout_ms = int(serial.get('teleop_timeout_ms', 250))
+    if cmd_timeout_ms <= 0 or teleop_timeout_ms <= 0:
+        raise ConfigError('serial timeouts must be > 0')
+
+    max_linear_mps = _nonneg(chassis.get('max_linear_mps', 0.80), 'chassis.max_linear_mps')
+    max_wz_rad_s = _nonneg(chassis.get('max_wz_rad_s', 3.50), 'chassis.max_wz_rad_s')
+    min_linear_mps = _nonneg(chassis.get('min_linear_mps', 0.06), 'chassis.min_linear_mps')
+    min_wz_rad_s = _nonneg(chassis.get('min_wz_rad_s', 0.25), 'chassis.min_wz_rad_s')
+    if max_linear_mps > 0.0 and min_linear_mps > max_linear_mps:
+        raise ConfigError('chassis.min_linear_mps must be <= chassis.max_linear_mps')
+    if max_wz_rad_s > 0.0 and min_wz_rad_s > max_wz_rad_s:
+        raise ConfigError('chassis.min_wz_rad_s must be <= chassis.max_wz_rad_s')
+    chassis_radius_m = _as_number(chassis.get('chassis_radius_m', 0.160), 'chassis.chassis_radius_m')
+    wheel_radius_m = _as_number(chassis.get('wheel_radius_m', 0.038), 'chassis.wheel_radius_m')
+    loop_hz = _as_number(chassis.get('loop_hz', 100.0), 'chassis.loop_hz')
+    if chassis_radius_m <= 0.0 or wheel_radius_m <= 0.0 or loop_hz <= 0.0:
+        raise ConfigError('chassis_radius_m, wheel_radius_m, and loop_hz must be > 0')
+    max_acc_vx_mps2 = _nonneg(chassis.get('max_acc_vx_mps2', 2.00), 'chassis.max_acc_vx_mps2')
+    max_acc_vy_mps2 = _nonneg(chassis.get('max_acc_vy_mps2', 2.00), 'chassis.max_acc_vy_mps2')
+    max_acc_wz_rad_s2 = _nonneg(chassis.get('max_acc_wz_rad_s2', 6.00), 'chassis.max_acc_wz_rad_s2')
+    max_jerk_linear_mps3 = _nonneg(chassis.get('max_jerk_linear_mps3', 30.0), 'chassis.max_jerk_linear_mps3')
+    max_jerk_wz_rad_s3 = _nonneg(chassis.get('max_jerk_wz_rad_s3', 90.0), 'chassis.max_jerk_wz_rad_s3')
 
     compiled = {
         'chassis_node': {
             'serial_device': str(serial.get('device', '/dev/ttyUSB0')),
-            'baudrate': int(serial.get('baudrate', 921600)),
+            'baudrate': baudrate,
             'publish_odom_tf': bool(chassis.get('publish_odom_tf', True)),
-            'cmd_timeout_ms': int(serial.get('cmd_timeout_ms', 300)),
-            'teleop_timeout_ms': int(serial.get('teleop_timeout_ms', 250)),
+            'cmd_timeout_ms': cmd_timeout_ms,
+            'teleop_timeout_ms': teleop_timeout_ms,
             'chassis_radius_m': chassis_radius_m,
             'wheel_radius_m': wheel_radius_m,
             'max_linear_mps': max_linear_mps,
             'max_wz_rad_s': max_wz_rad_s,
-            'max_acc_vx_mps2': float(chassis.get('max_acc_vx_mps2', 2.00)),
-            'max_acc_vy_mps2': float(chassis.get('max_acc_vy_mps2', 2.00)),
-            'max_acc_wz_rad_s2': float(chassis.get('max_acc_wz_rad_s2', 6.00)),
-            'loop_hz': float(chassis.get('loop_hz', 100.0)),
+            'min_linear_mps': min_linear_mps,
+            'min_wz_rad_s': min_wz_rad_s,
+            'max_acc_vx_mps2': max_acc_vx_mps2,
+            'max_acc_vy_mps2': max_acc_vy_mps2,
+            'max_acc_wz_rad_s2': max_acc_wz_rad_s2,
+            'max_jerk_linear_mps3': max_jerk_linear_mps3,
+            'max_jerk_wz_rad_s3': max_jerk_wz_rad_s3,
+            'loop_hz': loop_hz,
         },
         'detect_node': detect_params,
         'target_tracker_node': {
@@ -624,11 +716,13 @@ def compile_node_params(
         },
         'mission_node': mission_params,
         'system_console_node': {
+            'departure_zone': mission_params['active_departure_zone'],
             'safe_zone': 'blue' if detect_params['field.use_blue_interior'] else 'red',
             'web_host': str(console.get('web_host', '127.0.0.1')),
             'web_port': int(console.get('web_port', 8092)),
             'gripper_open_deg': float(gripper.get('open_deg', 0.0)),
             'gripper_close_deg': float(gripper.get('close_deg', -50.0)),
+            'gripper_cmd_timeout_ms': int(gripper.get('cmd_timeout_ms', 1500)),
             'max_linear_mps': max_linear_mps,
             'max_wz_rad_s': max_wz_rad_s,
         },

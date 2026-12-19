@@ -684,10 +684,11 @@ void FieldLocator::updateTracking(
       quadJumpRatio(quad, pending_) < cfg_.jump_accept_frac;
     pending_ = quad;
     pending_hits_ = matches_pending ? pending_hits_ + 1 : 1;
+    const int required_confirm = std::max(2, cfg_.switch_confirm_frames);
     if (current.purple < cfg_.purple_lost_threshold && new_is_clean) {
-      pending_hits_ = std::max(pending_hits_, cfg_.switch_confirm_frames);
+      pending_hits_ = std::max(pending_hits_, required_confirm);
     }
-    if (pending_hits_ < std::max(2, cfg_.switch_confirm_frames)) {
+    if (pending_hits_ < required_confirm) {
       buildOutput(evidence, candidate, res, false, "hold", "候选与预测差太多, 等待连续确认");
       return;
     }

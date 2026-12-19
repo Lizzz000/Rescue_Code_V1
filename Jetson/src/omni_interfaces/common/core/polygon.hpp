@@ -31,9 +31,9 @@ constexpr double kTurnRatio = 1e-12;
 constexpr double kMinAreaRatio = 1e-12;
 
 /**
- * @brief 在消息接收入口校验单点有限性和图像平面约束。
+ * @brief 在消息接收入口校验单点 x/y 分量的有限性（忽略 z）。
  * @param[in] point 坐标单位一致的消息点，x/y 须有限。
- * @return 满足平面约束返回true，否则返回false；输入不变。
+ * @return x/y 均为有限数返回 true，否则返回 false；输入不变。
  */
 template<typename Point>
 bool planarPoint(const Point & point)

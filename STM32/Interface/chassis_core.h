@@ -40,6 +40,12 @@ typedef struct ChassisCoreState
     uint8_t disable_streak;
     uint8_t cmd_seen;
     uint32_t last_cmd_ms;
+    uint32_t last_tick_ms;
+    uint8_t has_tick_ms;
+    float gyro_z_bias_mradps;
+    float gyro_z_deadband_mradps;
+    float max_wheel_mmps;
+    float min_wheel_mmps;
     uint16_t battery_mv;
     int16_t gyro_z_mradps;
     int16_t gripper_pos_01deg;
@@ -52,9 +58,23 @@ typedef struct ChassisCoreState
     uint8_t gripper_busy;
     uint8_t tx_frame[CHASSIS_CORE_TX_BUF_BYTES];
     size_t tx_len;
+    uint32_t tx_dropped;
     ChassisCore_GripperHook gripper_hook;
     void *gripper_user;
 } ChassisCoreState;
+
+/* 使用有符号 32 位差值兼顾 UINT32_MAX 回绕与跨任务 1 ms 时钟轻微倒退。 */
+static inline int ChassisCore_ElapsedAtLeast(uint32_t now_ms, uint32_t start_ms, uint32_t limit_ms)
+{
+    const int32_t diff = (int32_t)(now_ms - start_ms);
+    return (diff >= 0) && ((uint32_t)diff >= limit_ms);
+}
+
+static inline int ChassisCore_ElapsedExceeds(uint32_t now_ms, uint32_t start_ms, uint32_t limit_ms)
+{
+    const int32_t diff = (int32_t)(now_ms - start_ms);
+    return (diff >= 0) && ((uint32_t)diff > limit_ms);
+}
 
 static inline int16_t ChassisCore_SaturateI16(float value)
 {
@@ -119,6 +139,162 @@ static inline void ChassisCore_Init(ChassisCoreState *st, float radius_mm)
     st->radius_mm = radius_mm > 1.0f ? radius_mm : 160.0f;
     st->gripper_state = CHASSIS_GRIPPER_IDLE;
     SerialFrame_ParserInit(&st->parser);
+}
+
+static inline void ChassisCore_SetGyroCalibration(
+    ChassisCoreState *st, float bias_mradps, float deadband_mradps)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    st->gyro_z_bias_mradps = isfinite(bias_mradps) ? bias_mradps : 0.0f;
+    st->gyro_z_deadband_mradps =
+        (isfinite(deadband_mradps) && deadband_mradps > 0.0f) ? deadband_mradps : 0.0f;
+}
+
+static inline void ChassisCore_UpdateGyroBiasSample(
+    ChassisCoreState *st, int16_t gyro_z_mradps, float alpha)
+{
+    float a = alpha;
+    if ((st == NULL) || !isfinite(a))
+    {
+        return;
+    }
+    if (a < 0.0f)
+    {
+        a = 0.0f;
+    }
+    else if (a > 1.0f)
+    {
+        a = 1.0f;
+    }
+    st->gyro_z_bias_mradps += a * ((float)gyro_z_mradps - st->gyro_z_bias_mradps);
+}
+
+/* 等比例抬升三轮最小启动线速度，克服静摩擦同时保持运动方向不畸变。 */
+static inline void ChassisCore_ApplyMinWheelSpeed(float wheel_mmps[3], float min_wheel_mmps)
+{
+    float peak = 0.0f;
+    float scale = 1.0f;
+    size_t i = 0U;
+    if ((wheel_mmps == NULL) || !(min_wheel_mmps > 0.0f) || !isfinite(min_wheel_mmps))
+    {
+        return;
+    }
+    for (i = 0U; i < 3U; ++i)
+    {
+        const float mag = fabsf(wheel_mmps[i]);
+        if (!isfinite(mag))
+        {
+            wheel_mmps[0] = 0.0f;
+            wheel_mmps[1] = 0.0f;
+            wheel_mmps[2] = 0.0f;
+            return;
+        }
+        if (mag > peak)
+        {
+            peak = mag;
+        }
+    }
+    if ((peak > 1.0f) && (peak < min_wheel_mmps))
+    {
+        scale = min_wheel_mmps / peak;
+        wheel_mmps[0] *= scale;
+        wheel_mmps[1] *= scale;
+        wheel_mmps[2] *= scale;
+    }
+}
+
+/* 等比例压缩三轮线速度，保证平移+旋转合成时方向不畸变。 */
+static inline void ChassisCore_DesaturateWheels(float wheel_mmps[3], float max_wheel_mmps)
+{
+    float peak = 0.0f;
+    float scale = 1.0f;
+    size_t i = 0U;
+    if ((wheel_mmps == NULL) || !(max_wheel_mmps > 0.0f) || !isfinite(max_wheel_mmps))
+    {
+        return;
+    }
+    for (i = 0U; i < 3U; ++i)
+    {
+        const float mag = fabsf(wheel_mmps[i]);
+        if (!isfinite(mag))
+        {
+            wheel_mmps[0] = 0.0f;
+            wheel_mmps[1] = 0.0f;
+            wheel_mmps[2] = 0.0f;
+            return;
+        }
+        if (mag > peak)
+        {
+            peak = mag;
+        }
+    }
+    if (peak > max_wheel_mmps)
+    {
+        scale = max_wheel_mmps / peak;
+        wheel_mmps[0] *= scale;
+        wheel_mmps[1] *= scale;
+        wheel_mmps[2] *= scale;
+    }
+}
+
+static inline void ChassisCore_ZeroCommand(ChassisCoreState *st)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    st->cmd_vx_mmps = 0.0f;
+    st->cmd_vy_mmps = 0.0f;
+    st->cmd_wz_mradps = 0.0f;
+    st->cmd_wheel_mmps[0] = 0.0f;
+    st->cmd_wheel_mmps[1] = 0.0f;
+    st->cmd_wheel_mmps[2] = 0.0f;
+}
+
+static inline void ChassisCore_SetMotorFault(ChassisCoreState *st, bool fault)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    if (fault)
+    {
+        st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_MOTOR_FAULT) & (uint8_t)~CHASSIS_FLAG_ENABLED);
+        ChassisCore_ZeroCommand(st);
+    }
+    else
+    {
+        st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_MOTOR_FAULT);
+    }
+}
+
+static inline void ChassisCore_ResetOdometry(ChassisCoreState *st)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    st->x_mm = 0.0f;
+    st->y_mm = 0.0f;
+    st->yaw_rad = 0.0f;
+}
+
+static inline void ChassisCore_ConsumeTx(ChassisCoreState *st, size_t sent_bytes)
+{
+    if ((st == NULL) || (sent_bytes == 0U))
+    {
+        return;
+    }
+    if (sent_bytes >= st->tx_len)
+    {
+        st->tx_len = 0U;
+        return;
+    }
+    memmove(st->tx_frame, st->tx_frame + sent_bytes, st->tx_len - sent_bytes);
+    st->tx_len -= sent_bytes;
 }
 
 /* 前轮 0°、左后 120°、右后 240°。角速度单位是 mrad/s，半径单位是 mm。 */
@@ -204,7 +380,12 @@ static inline void ChassisCore_IntegrateOdometry(
     float mid = 0.0f;
     float cosine = 0.0f;
     float sine = 0.0f;
-    if ((st == NULL) || (wheel_mmps == NULL) || !(dt_s > 0.0f))
+    if ((st == NULL) || (wheel_mmps == NULL) || !isfinite(dt_s) ||
+        !(dt_s > 0.0f && dt_s <= 0.5f))
+    {
+        return;
+    }
+    if (!isfinite(wheel_mmps[0]) || !isfinite(wheel_mmps[1]) || !isfinite(wheel_mmps[2]))
     {
         return;
     }
@@ -212,8 +393,21 @@ static inline void ChassisCore_IntegrateOdometry(
     st->meas_vx_mmps = vx;
     st->meas_vy_mmps = vy;
     st->meas_wz_mradps = wz;
-    st->gyro_z_mradps = gyro_z_mradps;
-    yaw_rate = imu_ready ? ((float)gyro_z_mradps * 0.001f) : (wz * 0.001f);
+    if (imu_ready)
+    {
+        float corr_gyro = (float)gyro_z_mradps - st->gyro_z_bias_mradps;
+        if ((st->gyro_z_deadband_mradps > 0.0f) && (fabsf(corr_gyro) < st->gyro_z_deadband_mradps))
+        {
+            corr_gyro = 0.0f;
+        }
+        st->gyro_z_mradps = ChassisCore_SaturateI16(corr_gyro);
+        yaw_rate = corr_gyro * 0.001f;
+    }
+    else
+    {
+        st->gyro_z_mradps = gyro_z_mradps;
+        yaw_rate = wz * 0.001f;
+    }
     dpsi = yaw_rate * dt_s;
     mid = st->yaw_rad + (0.5f * dpsi);
     cosine = cosf(mid);
@@ -239,6 +433,7 @@ static inline void ChassisCore_QueueFrame(ChassisCoreState *st, const uint8_t *f
     }
     if ((st->tx_len + len) > sizeof(st->tx_frame))
     {
+        st->tx_dropped += 1U;
         return;
     }
     memcpy(st->tx_frame + st->tx_len, frame, len);
@@ -278,6 +473,12 @@ static inline void ChassisCore_CompleteGripper(
     {
         return;
     }
+    if ((terminal_status != CHASSIS_GRIPPER_REACHED) &&
+        (terminal_status != CHASSIS_GRIPPER_STALLED) &&
+        (terminal_status != CHASSIS_GRIPPER_TIMEOUT))
+    {
+        return;
+    }
     st->gripper_busy = 0U;
     st->gripper_pos_01deg = pos_01deg;
     st->gripper_state = terminal_status;
@@ -287,7 +488,7 @@ static inline void ChassisCore_CompleteGripper(
 static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const ChassisVelocityCmd *cmd, uint32_t now_ms)
 {
     uint8_t latched = 0U;
-    if ((st == NULL) || (cmd == NULL))
+    if ((st == NULL) || (cmd == NULL) || (cmd->mode > CHASSIS_MODE_ESTOP_BRAKE))
     {
         return;
     }
@@ -312,15 +513,17 @@ static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const Chassis
         {
             st->disable_streak = 0U;
         }
-        st->cmd_vx_mmps = 0.0f;
-        st->cmd_vy_mmps = 0.0f;
-        st->cmd_wz_mradps = 0.0f;
-        st->cmd_wheel_mmps[0] = 0.0f;
-        st->cmd_wheel_mmps[1] = 0.0f;
-        st->cmd_wheel_mmps[2] = 0.0f;
+        ChassisCore_ZeroCommand(st);
         return;
     }
     st->disable_streak = 0U;
+    if ((st->flags & CHASSIS_FLAG_MOTOR_FAULT) != 0U)
+    {
+        st->mode = CHASSIS_MODE_DISABLE;
+        ChassisCore_ZeroCommand(st);
+        st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
+        return;
+    }
     st->mode = cmd->mode;
     if (cmd->mode == CHASSIS_MODE_ENABLE)
     {
@@ -338,6 +541,8 @@ static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const Chassis
     }
     ChassisCore_InverseKinematics(
         st->cmd_vx_mmps, st->cmd_vy_mmps, st->cmd_wz_mradps, st->radius_mm, st->cmd_wheel_mmps);
+    ChassisCore_ApplyMinWheelSpeed(st->cmd_wheel_mmps, st->min_wheel_mmps);
+    ChassisCore_DesaturateWheels(st->cmd_wheel_mmps, st->max_wheel_mmps);
 }
 
 static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisGripperCmd *cmd, uint32_t now_ms)
@@ -355,7 +560,7 @@ static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisG
         (st->gripper_action == cmd->action) &&
         (st->gripper_target_01deg == cmd->target_01deg) &&
         (st->gripper_timeout_ms == timeout_ms) &&
-        ((now_ms - st->gripper_start_ms) <= CHASSIS_CORE_GRIPPER_RETRY_MS))
+        !ChassisCore_ElapsedExceeds(now_ms, st->gripper_start_ms, CHASSIS_CORE_GRIPPER_RETRY_MS))
     {
         ChassisCore_QueueGripperAck(st, st->gripper_state);
         return;
@@ -398,6 +603,27 @@ static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisG
     ChassisCore_QueueGripperAck(st, status);
 }
 
+static inline void ChassisCore_DispatchFrame(
+    ChassisCoreState *st, const SerialFrame *frame, uint32_t now_ms)
+{
+    if (frame->msg_id == CHASSIS_MSG_VELOCITY_CMD)
+    {
+        ChassisVelocityCmd cmd;
+        if (ChassisProtocol_DecodeVelocityCmd(frame, &cmd))
+        {
+            ChassisCore_ApplyVelocity(st, &cmd, now_ms);
+        }
+    }
+    else if (frame->msg_id == CHASSIS_MSG_GRIPPER_CMD)
+    {
+        ChassisGripperCmd cmd;
+        if (ChassisProtocol_DecodeGripperCmd(frame, &cmd))
+        {
+            ChassisCore_ApplyGripper(st, &cmd, now_ms);
+        }
+    }
+}
+
 static inline void ChassisCore_OnRxBytes(
     ChassisCoreState *st, const uint8_t *bytes, size_t len, uint32_t now_ms)
 {
@@ -413,22 +639,10 @@ static inline void ChassisCore_OnRxBytes(
         {
             continue;
         }
-        if (frame.msg_id == CHASSIS_MSG_VELOCITY_CMD)
+        do
         {
-            ChassisVelocityCmd cmd;
-            if (ChassisProtocol_DecodeVelocityCmd(&frame, &cmd))
-            {
-                ChassisCore_ApplyVelocity(st, &cmd, now_ms);
-            }
-        }
-        else if (frame.msg_id == CHASSIS_MSG_GRIPPER_CMD)
-        {
-            ChassisGripperCmd cmd;
-            if (ChassisProtocol_DecodeGripperCmd(&frame, &cmd))
-            {
-                ChassisCore_ApplyGripper(st, &cmd, now_ms);
-            }
-        }
+            ChassisCore_DispatchFrame(st, &frame, now_ms);
+        } while (SerialFrame_ParserTryPop(&st->parser, &frame) != 0);
     }
 }
 
@@ -437,26 +651,55 @@ static inline void ChassisCore_Tick1kHz(
     const float wheel_mmps_meas[3], bool imu_ready, int16_t gyro_z_mradps)
 {
     const float *wheels = NULL;
+    float dt_s = 0.001f;
+    bool integrate = true;
     if (st == NULL)
     {
         return;
     }
-    wheels = (wheel_mmps_meas != NULL) ? wheel_mmps_meas : st->cmd_wheel_mmps;
-    ChassisCore_IntegrateOdometry(st, wheels, imu_ready, gyro_z_mradps, 0.001f);
-    if ((st->cmd_seen != 0U) && ((now_ms - st->last_cmd_ms) > CHASSIS_CORE_WATCHDOG_MS))
+    if (st->has_tick_ms == 0U)
     {
-        st->cmd_vx_mmps = 0.0f;
-        st->cmd_vy_mmps = 0.0f;
-        st->cmd_wz_mradps = 0.0f;
-        st->cmd_wheel_mmps[0] = 0.0f;
-        st->cmd_wheel_mmps[1] = 0.0f;
-        st->cmd_wheel_mmps[2] = 0.0f;
+        st->last_tick_ms = now_ms;
+        st->has_tick_ms = 1U;
+        dt_s = 0.001f;
+    }
+    else
+    {
+        const int32_t diff = (int32_t)(now_ms - st->last_tick_ms);
+        if ((diff >= 1) && (diff <= 50))
+        {
+            dt_s = (float)diff * 0.001f;
+            st->last_tick_ms = now_ms;
+        }
+        else if (diff > 50)
+        {
+            dt_s = 0.001f;
+            st->last_tick_ms = now_ms;
+        }
+        else
+        {
+            integrate = false;
+        }
+    }
+    if (integrate)
+    {
+        wheels = (wheel_mmps_meas != NULL) ? wheel_mmps_meas : st->cmd_wheel_mmps;
+        ChassisCore_IntegrateOdometry(st, wheels, imu_ready, gyro_z_mradps, dt_s);
+    }
+    if ((st->flags & CHASSIS_FLAG_MOTOR_FAULT) != 0U)
+    {
+        ChassisCore_ZeroCommand(st);
+        st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
+    }
+    if ((st->cmd_seen != 0U) && ChassisCore_ElapsedExceeds(now_ms, st->last_cmd_ms, CHASSIS_CORE_WATCHDOG_MS))
+    {
+        ChassisCore_ZeroCommand(st);
         st->mode = CHASSIS_MODE_DISABLE;
         st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_WATCHDOG_LATCHED) & (uint8_t)~CHASSIS_FLAG_ENABLED);
         st->disable_streak = 0U;
     }
     if ((st->gripper_busy != 0U) &&
-        ((uint32_t)(now_ms - st->gripper_start_ms) >= st->gripper_timeout_ms))
+        ChassisCore_ElapsedAtLeast(now_ms, st->gripper_start_ms, st->gripper_timeout_ms))
     {
         ChassisCore_CompleteGripper(st, CHASSIS_GRIPPER_TIMEOUT, st->gripper_pos_01deg);
     }

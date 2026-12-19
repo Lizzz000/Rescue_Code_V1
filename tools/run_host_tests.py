@@ -14,7 +14,6 @@ import tempfile
 REPO_ROOT = Path(__file__).resolve().parents[1]
 JETSON_ROOT = REPO_ROOT / 'Jetson'
 TOOLS_ROOT = REPO_ROOT / 'tools'
-REPO_ROOT = JETSON_ROOT.parent
 
 LEGACY_TOKENS = (
     'interface_pkg',

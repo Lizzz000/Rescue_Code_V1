@@ -73,6 +73,7 @@ private:
   std::unique_ptr<SegTracker> tracker_;
   std::unique_ptr<TargetSelector> selector_;
   std::optional<recognition::TaskSession> session_;
+  bool active_{false};
   bool enabled_{false};
   std::int64_t mission_stamp_ns_{0};
   std::optional<std::uint8_t> mission_state_;

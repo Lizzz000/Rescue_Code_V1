@@ -65,6 +65,7 @@
   <script>
     let gripperOpenDeg = 0.0;
     let gripperCloseDeg = -50.0;
+    let clientErr = '';
 
     async function post(url, body) {
       try {
@@ -75,10 +76,14 @@
         });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
-          document.getElementById('action-err').textContent = data.error || ('HTTP ' + res.status);
+          clientErr = data.error || ('HTTP ' + res.status);
+          document.getElementById('action-err').textContent = clientErr;
+        } else {
+          clientErr = '';
         }
       } catch (err) {
-        document.getElementById('action-err').textContent = '请求失败: ' + err.message;
+        clientErr = '请求失败: ' + err.message;
+        document.getElementById('action-err').textContent = clientErr;
       }
     }
     const keyMap = {
@@ -149,7 +154,7 @@
         document.getElementById('offline-banner').style.display = 'none';
         if (typeof status.gripper_open_deg === 'number') gripperOpenDeg = status.gripper_open_deg;
         if (typeof status.gripper_close_deg === 'number') gripperCloseDeg = status.gripper_close_deg;
-        document.getElementById('action-err').textContent = status.last_action_error || '';
+        document.getElementById('action-err').textContent = status.last_action_error || clientErr;
         const side = ['待定', '左半区', '右半区'][status.drop_side] || '待定';
         const imu = status.imu_ready ? 'IMU 就绪' : 'IMU 未就绪';
         if (status.departure_zone) {
@@ -171,7 +176,7 @@
         }
         document.getElementById('vision').textContent = vision;
         document.getElementById('status').textContent = JSON.stringify(status, null, 2);
-        if (status.has_preview) {
+        if (status.has_preview && !document.hidden) {
           document.getElementById('preview').src = '/api/preview.jpg?t=' + Date.now();
         }
       } catch (_err) {

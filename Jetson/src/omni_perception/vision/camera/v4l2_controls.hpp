@@ -11,7 +11,7 @@ struct CameraControl {
   std::uint32_t id;
 };
 
-// Modes come first so manual exposure is writable when its value is applied.
+// 模式控制项须置于前排，确保后续手动曝光等参数可写。
 inline constexpr CameraControl optional_controls[] = {
   {"auto_exposure", V4L2_CID_EXPOSURE_AUTO},
   {"white_balance_automatic", V4L2_CID_AUTO_WHITE_BALANCE},

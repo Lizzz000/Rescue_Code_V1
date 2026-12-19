@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -93,6 +94,8 @@ private:
   void resultLoop();
   void wakeWaiters();
   void clearPendingFrames();
+  std::shared_ptr<void> trackNvmm(std::shared_ptr<void> raw);
+  void waitNvmmIdle();
   bool frameIsCurrent(const DetectFrame & frame, int task_bit) const;
   bool segActive() const;
   bool fieldActive() const;
@@ -126,8 +129,10 @@ private:
   std::atomic<std::uint64_t> seg_skipped_{0}, field_skipped_{0};
 
   StageGate stage_;
-  // 只保护 NvBufSurface 的取用和释放。不要在持有 StageGate 的锁时再拿这把锁。
+  // 跟踪在途 NvBufSurface 引用计数；重连关管线前等待 active_nvmm_ 归零，避免锁覆盖 CPU 后处理。
   std::mutex nvmm_mutex_;
+  std::condition_variable nvmm_cv_;
+  std::size_t active_nvmm_{0};
   WorkerGroup workers_;
   FrameRateLimiter raw_limiter_;
 };

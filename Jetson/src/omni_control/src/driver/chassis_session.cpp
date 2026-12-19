@@ -32,9 +32,13 @@ std::uint32_t ChassisSession::requestGripper(
   const std::uint16_t effective_timeout_ms = timeout_ms > 0U ? timeout_ms : 1500U;
   GripperCmd cmd;
   cmd.req_id = next_req_id_++;
+  if (next_req_id_ == 0U) {
+    next_req_id_ = 1U;
+  }
   cmd.action = action;
   cmd.target_deg = target_deg;
   cmd.timeout_ms = effective_timeout_ms;
+  const auto prev_tlm_state = latest_telemetry_.gripper_state;
   gripper_ = {};
   gripper_.command = cmd;
   gripper_.status = GripperState::Moving;
@@ -42,6 +46,7 @@ std::uint32_t ChassisSession::requestGripper(
   // 给即时 ACK 丢失后的遥测回执留 500 ms。
   gripper_.deadline = now + std::chrono::milliseconds(effective_timeout_ms + 500);
   gripper_.attempts_left = 3;
+  gripper_.prev_telemetry_state = prev_tlm_state;
   return cmd.req_id;
 }
 
@@ -69,6 +74,9 @@ void ChassisSession::shutdownSafe()
   gripper_ = {};
   unlock_burst_remaining_ = 0;
   prev_watchdog_latched_ = false;
+  has_stm32_stamp_ = false;
+  last_stm32_stamp_ms_ = 0U;
+  last_stamp_advance_time_ = {};
   last_telemetry_rx_.reset();
 }
 
@@ -125,6 +133,9 @@ void ChassisSession::step(
         prev_watchdog_latched_ = false;
         unlock_burst_remaining_ = 0;
         last_unlock_attempt_ = {};
+        has_stm32_stamp_ = false;
+        last_stm32_stamp_ms_ = 0U;
+        last_stamp_advance_time_ = {};
         arbiter_.resetRamp();
         last_error_.clear();
       } else {
@@ -139,7 +150,8 @@ void ChassisSession::step(
     last_telemetry_rx_.reset();
   }
   std::array<std::uint8_t, 512> rx_buf{};
-  for (int i = 0; i < 8; ++i) {
+  constexpr double kPi = 3.14159265358979323846;
+  for (int i = 0; i < 16; ++i) {
     std::size_t n = 0U;
     std::string err;
     const auto res = port_->readSome(rx_buf.data(), rx_buf.size(), n, err);
@@ -156,6 +168,37 @@ void ChassisSession::step(
       if (frame.msg_id == ChassisProtocol::kMsgTelemetry) {
         Stm32Telemetry st;
         if (ChassisProtocol::decodeTelemetry(frame, st)) {
+          if (std::fabs(st.yaw_rad) > 3.2) {
+            st.yaw_rad = std::remainder(st.yaw_rad, 2.0 * kPi);
+          }
+          if (st.stamp_ms != 0U && has_stm32_stamp_ && last_stm32_stamp_ms_ != 0U) {
+            const std::int32_t dt_ms = static_cast<std::int32_t>(st.stamp_ms - last_stm32_stamp_ms_);
+            if (dt_ms < -50) {
+              last_error_ = "stm32 timestamp reset detected";
+              arbiter_.resetRamp();
+              last_stm32_stamp_ms_ = st.stamp_ms;
+              last_stamp_advance_time_ = now;
+              last_telemetry_rx_ = now;
+            } else if (dt_ms > 0) {
+              if (last_error_ == "stm32 telemetry timestamp frozen") {
+                last_error_.clear();
+              }
+              last_stm32_stamp_ms_ = st.stamp_ms;
+              last_stamp_advance_time_ = now;
+              last_telemetry_rx_ = now;
+            } else if ((now - last_stamp_advance_time_) < cfg_.telemetry_timeout) {
+              last_telemetry_rx_ = now;
+            } else {
+              last_telemetry_rx_.reset();
+              last_error_ = "stm32 telemetry timestamp frozen";
+              continue;
+            }
+          } else {
+            last_telemetry_rx_ = now;
+            last_stm32_stamp_ms_ = st.stamp_ms;
+            has_stm32_stamp_ = (st.stamp_ms != 0U);
+            last_stamp_advance_time_ = now;
+          }
           const bool allow_unlock = arbiter_.driveMode() == DriveMode::Auto ||
             arbiter_.driveMode() == DriveMode::TeleopOnly;
           if (st.watchdog_latched && allow_unlock) {
@@ -170,8 +213,10 @@ void ChassisSession::step(
           }
           prev_watchdog_latched_ = st.watchdog_latched;
           latest_telemetry_ = st;
-          last_telemetry_rx_ = now;
           // 下位机可能只回一帧即时 Moving，终态写在 0x10 里。
+          if (st.gripper_state == GripperState::Moving) {
+            gripper_.saw_telemetry_moving = true;
+          }
           if (gripper_.acknowledged &&
             gripper_.status == GripperState::Moving &&
             (st.gripper_state == GripperState::Reached ||
@@ -179,7 +224,16 @@ void ChassisSession::step(
             st.gripper_state == GripperState::Timeout ||
             st.gripper_state == GripperState::Rejected))
           {
-            gripper_.status = st.gripper_state;
+            const bool stale_prev_state =
+              st.gripper_state == gripper_.prev_telemetry_state &&
+              !gripper_.saw_telemetry_moving &&
+              (now - gripper_.ack_time) < std::chrono::milliseconds(80);
+            if (!stale_prev_state) {
+              gripper_.status = st.gripper_state;
+              if (on_gripper_ack) {
+                on_gripper_ack({gripper_.command.req_id, st.gripper_state, st.gripper_pos_deg});
+              }
+            }
           }
           if (on_telemetry) {
             on_telemetry(st);
@@ -187,7 +241,7 @@ void ChassisSession::step(
         }
       } else if (frame.msg_id == ChassisProtocol::kMsgGripperAck) {
         GripperAck ack;
-        if (ChassisProtocol::decodeGripperAck(frame, ack) && acceptGripperAck(ack) &&
+        if (ChassisProtocol::decodeGripperAck(frame, ack) && acceptGripperAck(ack, now) &&
           on_gripper_ack)
         {
           on_gripper_ack(ack);
@@ -200,6 +254,14 @@ void ChassisSession::step(
   active_source_ = arb.active_source;
   if (arbiter_.driveMode() == DriveMode::Estop) {
     unlock_burst_remaining_ = 0;
+    sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
+  } else if (!linkOnline()) {
+    arbiter_.resetRamp();
+    active_source_ = CommandSource::None;
+    arb.velocity.mode = ChassisMode::Disable;
+    arb.velocity.vx_mps = 0.0;
+    arb.velocity.vy_mps = 0.0;
+    arb.velocity.wz_rad_s = 0.0;
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
   } else if (unlock_burst_remaining_ > 0) {
     arbiter_.resetRamp();
@@ -215,10 +277,10 @@ void ChassisSession::step(
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
   }
 
-  serviceGripper(now);
+  serviceGripper(now, on_gripper_ack);
 }
 
-bool ChassisSession::acceptGripperAck(const GripperAck & ack)
+bool ChassisSession::acceptGripperAck(const GripperAck & ack, Clock::time_point now)
 {
   if (gripper_.command.req_id == 0U || ack.req_id != gripper_.command.req_id ||
     ack.status == GripperState::Idle || ack.status > GripperState::Rejected)
@@ -227,24 +289,30 @@ bool ChassisSession::acceptGripperAck(const GripperAck & ack)
   }
   gripper_.status = ack.status;
   gripper_.acknowledged = true;
+  gripper_.ack_time = now;
   return true;
 }
 
-void ChassisSession::serviceGripper(Clock::time_point now)
+void ChassisSession::serviceGripper(
+  Clock::time_point now, const GripperAckCallback & on_gripper_ack)
 {
   if (gripper_.status != GripperState::Moving) {
     return;
   }
   if (now >= gripper_.deadline) {
     gripper_.status = GripperState::Timeout;
+    if (on_gripper_ack) {
+      on_gripper_ack({gripper_.command.req_id, GripperState::Timeout, latest_telemetry_.gripper_pos_deg});
+    }
     return;
   }
   if (gripper_.acknowledged || gripper_.attempts_left == 0 || now < gripper_.next_send) {
     return;
   }
-  sendBytes(ChassisProtocol::encodeGripper(gripper_.command));
-  gripper_.next_send = now + std::chrono::milliseconds(50);
-  --gripper_.attempts_left;
+  if (sendBytes(ChassisProtocol::encodeGripper(gripper_.command))) {
+    gripper_.next_send = now + std::chrono::milliseconds(50);
+    --gripper_.attempts_left;
+  }
 }
 
 SessionStats ChassisSession::stats() const

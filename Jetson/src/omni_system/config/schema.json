@@ -2,6 +2,7 @@
   "required": [
     "version",
     "match.active_departure_zone",
+    "match.safe_zone",
     "match.auto_start",
     "match.max_supply_count",
     "match.max_total_deliveries",
@@ -17,6 +18,8 @@
     "arena.departure_zones.zone_2.start_xy_m",
     "arena.departure_zones.zone_3.start_xy_m",
     "arena.departure_zones.zone_4.start_xy_m",
+    "arena.safe_zones.red.safe_zone_standoff_xy_yaw_deg",
+    "arena.safe_zones.blue.safe_zone_standoff_xy_yaw_deg",
     "scatter.enabled",
     "scatter.spin_angle_deg",
     "gripper.open_deg",

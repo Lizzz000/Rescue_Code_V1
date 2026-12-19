@@ -42,6 +42,7 @@ Pose2D OmniMissionStateMachine::resolvedRaw(const MissionInput & in) const
 Twist2D OmniMissionStateMachine::holonomic(
   double dx, double dy, double yaw, double dyaw) const
 {
+  const double wz = clampAbs(cfg_.nav_kp_yaw * dyaw, cfg_.nav_max_wz_rad_s);
   const double c = std::cos(yaw);
   const double s = std::sin(yaw);
   const double ex_b = c * dx + s * dy;
@@ -52,7 +53,7 @@ Twist2D OmniMissionStateMachine::holonomic(
   if (gain * distance > cfg_.nav_max_speed_mps) {
     gain = cfg_.nav_max_speed_mps / distance;
   }
-  return {gain * ex_b, gain * ey_b, clampAbs(cfg_.nav_kp_yaw * dyaw, cfg_.nav_max_wz_rad_s)};
+  return {gain * ex_b, gain * ey_b, wz};
 }
 
 bool OmniMissionStateMachine::driveTo(
@@ -215,6 +216,7 @@ void OmniMissionStateMachine::enterState(MissionState next, double now_s)
     patrol_active_ = false;
     scan_idle_start_s_ = -1.0;
     servo_lock_start_s_ = -1.0;
+    cargo_lost_since_s_ = -1.0;
   } else if (next == MissionState::RoiFailRecovery) {
     ++consecutive_roi_failures_;
     recover_step_ = RecoverStep::OpenJaws;
@@ -252,6 +254,9 @@ void OmniMissionStateMachine::shiftActiveTimers(double paused_s)
   }
   if (scan_idle_start_s_ >= 0.0) {
     scan_idle_start_s_ += paused_s;
+  }
+  if (cargo_lost_since_s_ >= 0.0) {
+    cargo_lost_since_s_ += paused_s;
   }
   if (safe_wait_since_s_ >= 0.0) {
     safe_wait_since_s_ += paused_s;
@@ -466,6 +471,7 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
       scan_dir_ = 1.0;
       servo_lock_start_s_ = -1.0;
       scan_idle_start_s_ = -1.0;
+      cargo_lost_since_s_ = -1.0;
       patrol_active_ = false;
       patrol_slot_ = 0U;
       consecutive_roi_failures_ = 0U;
@@ -493,6 +499,25 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
 {
   MissionOutput out;
   const Pose2D raw = resolvedRaw(in);
+  if (in.odom_reset) {
+    calibrator_.reset();
+    anchored_pose_ = {};
+    arena_pose_ = {};
+    if (raw.valid) {
+      departure_raw_yaw_ = raw.yaw_rad;
+    }
+    if (state_ != MissionState::Idle &&
+      state_ != MissionState::MissionComplete &&
+      state_ != MissionState::FaultRecovery)
+    {
+      state_ = MissionState::FaultRecovery;
+      fault_healthy_since_s_ = -1.0;
+      gripper_waiting_ = false;
+      out.desired_drive_mode = 0U;
+      out.detail = "stm32_odom_reset";
+      return out;
+    }
+  }
   const bool online = in.link_online && raw.valid;
   arena_pose_ = calibrator_.anchored() && online ? calibrator_.toArenaPose(raw) : Pose2D{};
 

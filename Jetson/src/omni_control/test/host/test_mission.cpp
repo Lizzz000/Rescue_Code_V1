@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -2851,6 +2852,128 @@ void testRegressionFixes()
   if (detour.active) {
     assert(std::fabs(detour.side_step.y_m) <= cfg.arena_half_extent_m + 1e-6);
   }
+
+  // 5. NaN detection coordinates must never trigger false blue/unknown ROI overlap veto
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const NormalizedRoi roi{cfg.roi_x, cfg.roi_y, cfg.roi_w, cfg.roi_h};
+  const auto nan_verdict = RoiVerifier::verifyGripperRoi(
+    {
+      NormDetection{nan, nan, 0.5, 0.5, cfg.cargo_ids.blue, 0.99},
+      NormDetection{0.50, 0.80, 0.10, 0.10, cfg.cargo_ids.green, 0.95},
+    },
+    roi, cfg.camera, cfg.gripper_region, 0.25, cfg.cargo_ids,
+    TripPhase::First, true, 0U, 12U, 3U, 0U, 16U);
+  assert(!nan_verdict.blue_present);
+  assert(nan_verdict.passed);
+
+  // 6. FieldGeometry tolerates 1e-7 rounding error on shared split-line vertices
+  {
+    MockObs obs;
+    obs.valid = true;
+    obs.committed = true;
+    obs.split_line = {Pt{0.5, 0.2, 0.0}, Pt{0.5, 0.8, 0.0}};
+    obs.left_region = {
+      Pt{0.2, 0.2, 0.0},
+      Pt{0.5 + 1e-7, 0.2, 0.0},
+      Pt{0.5 - 1e-7, 0.8, 0.0},
+      Pt{0.2, 0.8, 0.0}};
+    assert(field_geometry::validObservation(obs));
+  }
+
+  // 7. Blue detour checks pass waypoint against arena bounds as well as side_step
+  {
+    const auto wall_detour = planBlueDetour(
+      cfg.camera,
+      {NormDetection{0.50, 0.50, 0.05, 0.05, cfg.cargo_ids.blue, 0.9}},
+      cfg.cargo_ids.blue, 0.25,
+      {-1.0, 1.32, 0.0, true},
+      -0.80, 1.32, 0.0, 0.30, 1.20, cfg.arena_half_extent_m);
+    if (wall_detour.active) {
+      assert(std::fabs(wall_detour.pass.y_m) <= cfg.arena_half_extent_m + 1e-6);
+    }
+  }
+
+  // 8. Failed cruise-close in GraspCargo::OpenBeforeGrasp must force jaw open before advancing
+  {
+    MissionConfig gcfg = cfg;
+    gcfg.keep_closed_while_moving = true;
+    gcfg.scatter_enabled = false;
+    OmniMissionStateMachine gfsm(gcfg);
+    MissionInput gin = freshInput();
+    bootToSearch(gfsm, gin);
+    gin.active_vision_task = "seg";
+    gin.target_valid = true;
+    gin.target_track_id = "1";
+    gin.target_class_id = gcfg.cargo_ids.green;
+    gin.target_norm_x = gcfg.cargo_target_x;
+    gin.target_norm_y = gcfg.cargo_target_y;
+    for (int i = 0; i < 3; ++i) {
+      gin.now_s += 0.05;
+      ++gin.target_seq;
+      gfsm.step(gin);
+    }
+    assert(gfsm.state() == MissionState::GraspCargo);
+    auto gout = gfsm.step(gin);
+    if (gout.gripper_cmd_seq != 0U && !gout.request_gripper_open) {
+      gin.gripper_ack_seq = gout.gripper_cmd_seq;
+      gin.gripper_state = GripperFeedback::Rejected;
+      gin.now_s += 0.05;
+      gout = gfsm.step(gin);
+      assert(gout.gripper_cmd_seq != 0U && gout.request_gripper_open);
+    }
+  }
+}
+
+void testOdomResetAndSmoothCargoServo()
+{
+  // 1. odom_reset clears calibrator and enters FaultRecovery
+  {
+    MissionConfig cfg;
+    cfg.scatter_enabled = false;
+    cfg.roi_enabled = false;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+    in.odom_reset = true;
+    const auto out = fsm.step(in);
+    assert(fsm.state() == MissionState::FaultRecovery);
+    assert(out.desired_drive_mode == 0U);
+    assert(out.detail == "stm32_odom_reset");
+    assert(!fsm.homePose().valid);
+  }
+
+  // 2. Smoothstep lateral taper & vector clamp in searchCargo
+  {
+    MissionConfig cfg;
+    cfg.scatter_enabled = false;
+    cfg.cargo_lateral_gate_norm = 0.10;
+    cfg.servo_max_cargo_mps = 0.35;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+    in.active_vision_task = "seg";
+    in.target_valid = true;
+    in.target_track_id = "10";
+    in.target_class_id = cfg.cargo_ids.green;
+    in.target_norm_x = cfg.cargo_target_x + 0.08;  // inside smoothstep taper zone
+    in.target_norm_y = cfg.cargo_target_y - 0.10;
+    ++in.target_seq;
+    const auto tapered = fsm.step(in);
+    assert(tapered.twist.vx > 0.0);
+    assert(tapered.twist.vx < cfg.servo_kp_cargo_y * 0.10);
+    assert(std::hypot(tapered.twist.vx, tapered.twist.vy) <= cfg.servo_max_cargo_mps + 1e-6);
+
+    // 3. Single-frame target flicker holds zero twist for < 0.15 s instead of spinning
+    in.target_valid = false;
+    in.now_s += 0.02;
+    const auto grace = fsm.step(in);
+    assert(grace.detail == "cargo_lost_grace");
+    assert(near(grace.twist.vx, 0.0) && near(grace.twist.vy, 0.0) && near(grace.twist.wz, 0.0));
+    in.now_s += 0.20;
+    const auto scanning = fsm.step(in);
+    assert(scanning.detail == "scanning");
+    assert(std::fabs(scanning.twist.wz) > 0.0);
+  }
 }
 
 int main()
@@ -2900,6 +3023,7 @@ int main()
   testMatchDurationCompletesMission();
   testClampArenaGoal();
   testRegressionFixes();
+  testOdomResetAndSmoothCargoServo();
   std::printf("test_control_mission PASSED\n");
   return 0;
 }

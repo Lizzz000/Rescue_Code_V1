@@ -9,19 +9,19 @@
 extern "C" {
 #endif
 
-/** Initialize UART DMA RX/TX, 3-wheel encoders, IMU, and gripper actuator. */
+/** 初始化 UART DMA 收发、三轮编码器、IMU 与夹爪执行器。 */
 void ChassisHal_Init(void);
 
-/** Feed bytes received from UART RX DMA + IDLE interrupt into the v2 parser. */
+/** 将 UART RX DMA + IDLE 中断收到的字节送入 v2 帧解析器。 */
 void ChassisHal_OnUartRxBytes(const uint8_t *data, size_t len, uint32_t now_ms);
 
-/** 1 kHz control tick: run 3-wheel omni velocity PID and check 250 ms command watchdog. */
+/** 1 kHz 控制周期：执行三轮全向速度 PID 与 250 ms 指令看门狗检查。 */
 void ChassisHal_Tick1kHz(uint32_t now_ms);
 
-/** 100 Hz telemetry tick: pack 28-byte 0x10 frame and transmit via UART DMA. */
+/** 100 Hz 遥测周期：打包 28 字节 0x10 帧并通过 UART DMA 发送。 */
 void ChassisHal_Tick100Hz(uint32_t now_ms);
 
-/** Apply 3-wheel omnidirectional chassis velocity command (mode: 0=DISABLE, 1=ENABLE, 2=ESTOP). */
+/** 下发三轮全向底盘速度指令（mode: 0=失能, 1=使能, 2=急停抱闸）。 */
 void ChassisActuator_ApplyOmniVelocity(
     uint8_t mode, int16_t vx_mmps, int16_t vy_mmps, int16_t wz_mradps);
 
@@ -40,10 +40,9 @@ void ChassisHal_ReportGripperResult(
     uint32_t req_id, uint8_t terminal_status, int16_t gripper_pos_01deg);
 
 /**
- * Non-blocking UART DMA transmit primitive implemented by STM32 BSP.
- * CONTRACT: Must synchronously copy `bytes[0..len)` into a BSP-owned TX ring/DMA buffer
- * before returning. Callers may pass stack-allocated or reused buffers (`g_core.tx_frame`).
- * All `ChassisCore_*` calls must be serialized (single task or critical section).
+ * STM32 BSP 实现的非阻塞 UART DMA 发送接口。
+ * 约定：返回前必须将 bytes[0..len) 同步拷贝到 BSP 自有的发送环形/DMA 缓冲区；
+ * 所有 ChassisCore_* 调用必须串行化（单任务或临界区保护）。
  */
 size_t ChassisHal_UartDmaSend(const uint8_t *bytes, size_t len);
 

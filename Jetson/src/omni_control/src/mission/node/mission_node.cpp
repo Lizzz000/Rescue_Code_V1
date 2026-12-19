@@ -16,6 +16,7 @@ using omni_control_mission::MissionControlCmd;
 using omni_control_mission::NormDetection;
 using omni_control_mission::OmniMissionStateMachine;
 
+// 任务节点实现：汇总底盘/视觉输入，周期步进状态机并调度底层服务。
 MissionNode::MissionNode(const rclcpp::NodeOptions & options)
 : rclcpp_lifecycle::LifecycleNode("mission_node", options)
 {
@@ -36,6 +37,7 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
     use_sim_time_ = has_parameter("use_sim_time") ? get_parameter("use_sim_time").as_bool() : false;
     steady_epoch_ = std::chrono::steady_clock::now();
 
+    // 声明并加载必填任务参数（与 config_loader.py 双向校验一致）
     MissionConfig cfg;
     cfg.auto_start = rescue::declareRequired<bool>(*this, "auto_start");
     cfg.max_supply_count = static_cast<std::uint32_t>(
@@ -80,8 +82,11 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
     cfg.scatter_timeout_s = rescue::declareRequired<double>(*this, "scatter_timeout_s");
     gripper_open_deg_ = rescue::declareRequired<double>(*this, "gripper_open_deg");
     gripper_close_deg_ = rescue::declareRequired<double>(*this, "gripper_close_deg");
-    gripper_timeout_ms_ = static_cast<std::uint16_t>(
-      rescue::declareRequired<int>(*this, "gripper_cmd_timeout_ms"));
+    const int gripper_cmd_timeout_ms = rescue::declareRequired<int>(*this, "gripper_cmd_timeout_ms");
+    if (gripper_cmd_timeout_ms < 0 || gripper_cmd_timeout_ms > 65535) {
+      throw rescue::ConfigurationError("gripper_cmd_timeout_ms must be in [0, 65535]");
+    }
+    gripper_timeout_ms_ = static_cast<std::uint16_t>(gripper_cmd_timeout_ms);
     cfg.keep_closed_while_moving = rescue::declareRequired<bool>(
       *this, "keep_closed_while_moving");
     cfg.grasp_advance_speed_mps = rescue::declareRequired<double>(
@@ -169,6 +174,9 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
     departure_zone_ = rescue::declareRequired<std::string>(*this, "active_departure_zone");
     image_width_ = rescue::declareRequired<int>(*this, "image_width");
     image_height_ = rescue::declareRequired<int>(*this, "image_height");
+    if (image_width_ <= 0 || image_height_ <= 0) {
+      throw rescue::ConfigurationError("image_width and image_height must be positive");
+    }
     cfg.camera.image_width_px = static_cast<double>(image_width_);
     cfg.camera.image_height_px = static_cast<double>(image_height_);
     camera_ = cfg.camera;
@@ -194,13 +202,42 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
     telemetry_sub_ = create_subscription<omni_interfaces::msg::ChassisTelemetry>(
       "/chassis/telemetry", 20,
       [this](const omni_interfaces::msg::ChassisTelemetry::SharedPtr msg) {
-        last_telemetry_rx_s_ = monotonicNowSeconds();
+        const double now_s = monotonicNowSeconds();
+        last_telemetry_rx_s_ = now_s;
         input_.link_online = msg->link_online;
         input_.imu_ready = msg->imu_ready;
         input_.watchdog_latched = msg->watchdog_latched;
         input_.motor_fault = msg->motor_fault;
-        input_.robot_pose = {msg->odom_x_m, msg->odom_y_m, msg->yaw_rad, msg->link_online};
+        const bool pose_finite = std::isfinite(msg->odom_x_m) &&
+          std::isfinite(msg->odom_y_m) && std::isfinite(msg->yaw_rad);
+        if (pose_finite && msg->link_online) {
+          const bool stamp_reboot = msg->stm32_stamp_ms != 0U && has_stm32_stamp_ &&
+            last_stm32_stamp_ms_ != 0U &&
+            static_cast<std::int32_t>(msg->stm32_stamp_ms - last_stm32_stamp_ms_) < -50;
+          const bool pose_jump = has_raw_pose_ && last_pose_rx_s_ >= 0.0 &&
+            (now_s - last_pose_rx_s_) < 0.25 &&
+            std::hypot(msg->odom_x_m - last_raw_x_m_, msg->odom_y_m - last_raw_y_m_) > 0.50;
+          if (stamp_reboot || pose_jump) {
+            pending_odom_reset_ = true;
+          }
+          if (msg->stm32_stamp_ms != 0U) {
+            last_stm32_stamp_ms_ = msg->stm32_stamp_ms;
+            has_stm32_stamp_ = true;
+          }
+          last_raw_x_m_ = msg->odom_x_m;
+          last_raw_y_m_ = msg->odom_y_m;
+          has_raw_pose_ = true;
+          last_pose_rx_s_ = now_s;
+        }
+        input_.robot_pose = {
+          pose_finite ? msg->odom_x_m : 0.0,
+          pose_finite ? msg->odom_y_m : 0.0,
+          pose_finite ? msg->yaw_rad : 0.0,
+          msg->link_online && pose_finite};
         input_.raw_robot_pose = input_.robot_pose;
+        chassis_drive_mode_ = msg->drive_mode;
+        last_tlm_gripper_req_id_ = msg->last_gripper_req_id;
+        last_tlm_gripper_ack_status_ = msg->last_gripper_ack_status;
         if (active_gripper_req_id_ != 0U && msg->last_gripper_req_id == active_gripper_req_id_) {
           input_.gripper_ack_seq = inflight_gripper_seq_;
           input_.gripper_state = static_cast<GripperFeedback>(msg->last_gripper_ack_status);
@@ -238,8 +275,9 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
         omni_control_mission::field_geometry::sanitizeCenters(clean);
         const auto & edge = !clean.corners.empty() ? clean.corners :
           (!clean.left_region.empty() ? clean.left_region : clean.right_region);
-        input_.field_yaw_error_rad =
+        const double yaw_err =
           omni_control_mission::field_geometry::farEdgeYawErrorRad(camera_, edge[0], edge[1]);
+        input_.field_yaw_error_rad = std::isfinite(yaw_err) ? yaw_err : 0.0;
         input_.whole_valid = clean.whole_center.valid;
         input_.whole_norm_x = clean.whole_center.x;
         input_.whole_norm_y = clean.whole_center.y;
@@ -289,14 +327,25 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
         const double height = static_cast<double>(image_height_);
         input_.raw_detections.reserve(msg->detections.size());
         for (const auto & detection : msg->detections) {
+          const double cx = detection.bbox.center.position.x;
+          const double cy = detection.bbox.center.position.y;
+          const double sx = detection.bbox.size_x;
+          const double sy = detection.bbox.size_y;
+          if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(sx) || !std::isfinite(sy)) {
+            continue;
+          }
           NormDetection item;
-          item.cx = detection.bbox.center.position.x / width;
-          item.cy = detection.bbox.center.position.y / height;
-          item.w = detection.bbox.size_x / width;
-          item.h = detection.bbox.size_y / height;
+          item.cx = cx / width;
+          item.cy = cy / height;
+          item.w = sx / width;
+          item.h = sy / height;
           if (!detection.results.empty()) {
+            const double score = detection.results.front().hypothesis.score;
+            if (!std::isfinite(score)) {
+              continue;
+            }
             item.class_id = detection.results.front().hypothesis.class_id;
-            item.score = detection.results.front().hypothesis.score;
+            item.score = score;
           }
           input_.raw_detections.push_back(std::move(item));
         }
@@ -327,6 +376,16 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
           active_gripper_req_id_ = 0U;
           inflight_gripper_seq_ = 0U;
           dispatched_gripper_seq_ = 0U;
+          last_tlm_gripper_req_id_ = 0U;
+          last_tlm_gripper_ack_status_ = 0U;
+          last_stm32_stamp_ms_ = 0U;
+          has_stm32_stamp_ = false;
+          last_raw_x_m_ = 0.0;
+          last_raw_y_m_ = 0.0;
+          has_raw_pose_ = false;
+          last_pose_rx_s_ = -1.0;
+          pending_odom_reset_ = false;
+          input_.odom_reset = false;
           input_.gripper_ack_seq = 0U;
           input_.gripper_state = GripperFeedback::Idle;
         }
@@ -356,10 +415,18 @@ MissionNode::CallbackReturn MissionNode::on_activate(const rclcpp_lifecycle::Sta
     return ret;
   }
   last_drive_mode_ = 255U;
+  chassis_drive_mode_ = 255U;
+  last_drive_mode_req_s_ = -1.0;
   last_requested_vision_task_.clear();
-  step_timer_ = create_wall_timer(
-    std::chrono::milliseconds(50),
-    [this]() { onStepTimer(); });
+  if (use_sim_time_) {
+    step_timer_ = rclcpp::create_timer(
+      this, get_clock(), std::chrono::milliseconds(20),
+      [this]() { onStepTimer(); });
+  } else {
+    step_timer_ = create_wall_timer(
+      std::chrono::milliseconds(20),
+      [this]() { onStepTimer(); });
+  }
   RCLCPP_INFO(get_logger(), "mission_node activated");
   return CallbackReturn::SUCCESS;
 }
@@ -409,9 +476,26 @@ void MissionNode::releaseResources()
   last_vision_req_s_ = -1.0;
   last_clear_wd_req_s_ = -1.0;
   last_drive_mode_ = 255U;
+  chassis_drive_mode_ = 255U;
+  last_drive_mode_req_s_ = -1.0;
   dispatched_gripper_seq_ = 0U;
   inflight_gripper_seq_ = 0U;
   active_gripper_req_id_ = 0U;
+  last_tlm_gripper_req_id_ = 0U;
+  last_tlm_gripper_ack_status_ = 0U;
+  last_stm32_stamp_ms_ = 0U;
+  has_stm32_stamp_ = false;
+  last_raw_x_m_ = 0.0;
+  last_raw_y_m_ = 0.0;
+  has_raw_pose_ = false;
+  last_pose_rx_s_ = -1.0;
+  pending_odom_reset_ = false;
+  last_status_pub_s_ = -1.0;
+  last_pub_state_ = 255U;
+  last_pub_detail_.clear();
+  last_pub_delivered_ = 0U;
+  last_pub_holding_ = false;
+  last_pub_vision_task_.clear();
   was_moving_ = false;
 }
 
@@ -436,7 +520,10 @@ void MissionNode::onStepTimer()
     input_.raw_detections_fresh = false;
   }
 
+  input_.odom_reset = pending_odom_reset_;
+  pending_odom_reset_ = false;
   const auto out = fsm_.step(input_);
+  input_.odom_reset = false;
 
   const bool moving = out.publish_twist &&
     (out.twist.vx != 0.0 || out.twist.vy != 0.0 || out.twist.wz != 0.0);
@@ -482,6 +569,10 @@ void MissionNode::onStepTimer()
         }
         active_gripper_req_id_ = res->req_id;
         inflight_gripper_seq_ = seq;
+        if (last_tlm_gripper_req_id_ == active_gripper_req_id_) {
+          input_.gripper_ack_seq = seq;
+          input_.gripper_state = static_cast<GripperFeedback>(last_tlm_gripper_ack_status_);
+        }
       });
   }
 
@@ -503,14 +594,42 @@ void MissionNode::onStepTimer()
     last_vision_req_s_ = t_now;
   }
 
-  if (out.desired_drive_mode != last_drive_mode_ && mode_client_ && mode_client_->service_is_ready()) {
+  const bool mode_request_due = out.desired_drive_mode != last_drive_mode_ ||
+    (chassis_drive_mode_ != out.desired_drive_mode &&
+    (last_drive_mode_req_s_ < 0.0 || (t_now - last_drive_mode_req_s_) >= 0.30));
+  if (mode_request_due && mode_client_ && mode_client_->service_is_ready()) {
+    const auto requested = out.desired_drive_mode;
     auto req = std::make_shared<omni_interfaces::srv::SetDriveMode::Request>();
-    req->mode = out.desired_drive_mode;
-    mode_client_->async_send_request(req);
-    last_drive_mode_ = out.desired_drive_mode;
+    req->mode = requested;
+    last_drive_mode_ = requested;
+    last_drive_mode_req_s_ = t_now;
+    mode_client_->async_send_request(
+      req, [this, requested](rclcpp::Client<omni_interfaces::srv::SetDriveMode>::SharedFuture fut) {
+        const auto res = fut.get();
+        if ((!res || !res->accepted) && last_drive_mode_ == requested) {
+          last_drive_mode_ = 255U;
+        }
+      });
   }
 
-  publishStatus(out.detail);
+  const auto cur_state = static_cast<std::uint8_t>(fsm_.state());
+  const auto cur_delivered = fsm_.deliveredTotalCount();
+  const bool cur_holding = fsm_.holdingCargo();
+  const bool status_changed =
+    cur_state != last_pub_state_ ||
+    out.detail != last_pub_detail_ ||
+    cur_delivered != last_pub_delivered_ ||
+    cur_holding != last_pub_holding_ ||
+    input_.active_vision_task != last_pub_vision_task_;
+  if (status_changed || last_status_pub_s_ < 0.0 || (t_now - last_status_pub_s_) >= 0.05) {
+    publishStatus(out.detail);
+    last_status_pub_s_ = t_now;
+    last_pub_state_ = cur_state;
+    last_pub_detail_ = out.detail;
+    last_pub_delivered_ = cur_delivered;
+    last_pub_holding_ = cur_holding;
+    last_pub_vision_task_ = input_.active_vision_task;
+  }
 }
 
 void MissionNode::publishZeroTwist()

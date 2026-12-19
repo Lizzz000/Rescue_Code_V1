@@ -6,12 +6,14 @@
 namespace omni_control_mission
 {
 
+// 搬运趟次阶段（首趟仅绿块，后续按规则分流）。
 enum class TripPhase : std::uint8_t
 {
   First = 0U,
   Subsequent = 1U
 };
 
+// 安全区投放半区（无 / 左半区物资 / 右半区高分）。
 enum class DropSide : std::uint8_t
 {
   None = 0U,
@@ -33,6 +35,7 @@ struct CargoDecision
   DropSide drop_side{DropSide::None};
 };
 
+// 按物块类别与趟次规则判定是否允许抓取及目标投放半区。
 CargoDecision evaluateCargoPolicy(
   const std::string & class_id,
   const CargoIds & ids,

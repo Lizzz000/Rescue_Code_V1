@@ -425,6 +425,183 @@ static void test_saturation_rejected_busy_and_battery_u16(void)
     assert(st.tx_len == 0U);
 }
 
+static void test_hardening_guards(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd vcmd;
+    ChassisGripperCmd gcmd;
+    SerialFrameParserC parser;
+    SerialFrame frame;
+    uint8_t stream[128];
+    uint8_t ack1[16];
+    uint8_t ack2[16];
+    size_t n1 = 0U;
+    size_t n2 = 0U;
+    size_t pos = 0U;
+    int got = 0;
+
+    /* 1. False SOF unmasking two back-to-back valid frames via TryPop */
+    {
+        ChassisGripperAckFrame a1 = {1U, CHASSIS_GRIPPER_MOVING, 0};
+        ChassisGripperAckFrame a2 = {2U, CHASSIS_GRIPPER_REACHED, -500};
+        n1 = ChassisProtocol_EncodeGripperAck(&a1, ack1);
+        n2 = ChassisProtocol_EncodeGripperAck(&a2, ack2);
+        stream[pos++] = 0xA5U;
+        stream[pos++] = 0x02U;
+        stream[pos++] = 0x11U;
+        stream[pos++] = 0x1DU; /* bogus length=29 -> total=35 */
+        memcpy(stream + pos, ack1, n1);
+        pos += n1;
+        memcpy(stream + pos, ack2, n2);
+        pos += n2;
+        /* Pad to trigger bogus CRC check while both valid frames sit in buffer */
+        while (pos < 35U)
+        {
+            stream[pos++] = 0x00U;
+        }
+        SerialFrame_ParserInit(&parser);
+        for (size_t i = 0U; i < pos; ++i)
+        {
+            if (SerialFrame_ParserFeedByte(&parser, stream[i], &frame))
+            {
+                do
+                {
+                    got += 1;
+                } while (SerialFrame_ParserTryPop(&parser, &frame));
+            }
+        }
+        assert(got == 2);
+    }
+
+    /* 2. Invalid mode > 2 ignored without corrupting mode or refreshing watchdog */
+    ChassisCore_Init(&st, 160.0f);
+    memset(&vcmd, 0, sizeof(vcmd));
+    vcmd.mode = CHASSIS_MODE_ENABLE;
+    vcmd.vx_mmps = 200;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 100U);
+    vcmd.mode = 99U;
+    vcmd.vx_mmps = 500;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 250U);
+    assert(st.mode == CHASSIS_MODE_ENABLE);
+    assert(st.last_cmd_ms == 100U);
+    assert(st.cmd_vx_mmps == 200.0f);
+
+    /* 3. 1 ms backward timestamp does not false-trigger watchdog or gripper timeout */
+    ChassisCore_Tick1kHz(&st, 99U, NULL, false, 0);
+    assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) == 0U);
+    assert((st.flags & CHASSIS_FLAG_ENABLED) != 0U);
+    gcmd.req_id = 77U;
+    gcmd.action = CHASSIS_GRIPPER_CLOSE;
+    gcmd.target_01deg = -500;
+    gcmd.timeout_ms = 500U;
+    ChassisCore_ApplyGripper(&st, &gcmd, 100U);
+    ChassisCore_Tick1kHz(&st, 99U, NULL, false, 0);
+    assert(st.gripper_busy == 1U);
+
+    /* 4. Non-terminal status passed to CompleteGripper is ignored */
+    ChassisCore_CompleteGripper(&st, CHASSIS_GRIPPER_MOVING, -100);
+    assert(st.gripper_busy == 1U);
+
+    /* 5. TX buffer overflow increments tx_dropped */
+    st.tx_len = 0U;
+    st.tx_dropped = 0U;
+    for (int i = 0; i < 20; ++i)
+    {
+        ChassisCore_QueueGripperAck(&st, CHASSIS_GRIPPER_MOVING);
+    }
+    assert(st.tx_dropped > 0U);
+}
+
+static void test_precision_and_safety_hardening(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd vcmd;
+    float wheels[3] = {100.0f, 100.0f, 100.0f};
+    float bad_wheels[3] = {NAN, 0.0f, 0.0f};
+    float desat_wheels[3] = {600.0f, -300.0f, 300.0f};
+
+    /* 1. Real elapsed dt integration and duplicate-ms skip */
+    ChassisCore_Init(&st, 160.0f);
+    ChassisCore_Tick1kHz(&st, 100U, wheels, false, 0);
+    const float yaw_first = st.yaw_rad;
+    assert(yaw_first > 0.0f);
+    ChassisCore_Tick1kHz(&st, 100U, wheels, false, 0);
+    assert(fabsf(st.yaw_rad - yaw_first) < 1e-7f);
+    ChassisCore_Tick1kHz(&st, 110U, wheels, false, 0);
+    assert(st.yaw_rad > yaw_first * 5.0f);
+
+    /* 2. NaN wheel speed does not poison odometry */
+    const float saved_x = st.x_mm;
+    const float saved_y = st.y_mm;
+    const float saved_yaw = st.yaw_rad;
+    ChassisCore_IntegrateOdometry(&st, bad_wheels, false, 0, 0.01f);
+    assert(st.x_mm == saved_x && st.y_mm == saved_y && st.yaw_rad == saved_yaw);
+
+    /* 3. Gyro bias & deadband calibration suppress stationary drift */
+    ChassisCore_Init(&st, 160.0f);
+    ChassisCore_SetGyroCalibration(&st, 10.0f, 5.0f);
+    ChassisCore_IntegrateOdometry(&st, wheels, true, 13, 0.1f);
+    assert(fabsf(st.yaw_rad) < 1e-7f);
+    assert(st.gyro_z_mradps == 0);
+    ChassisCore_IntegrateOdometry(&st, wheels, true, 110, 0.1f);
+    assert(fabsf(st.yaw_rad - 0.01f) < 1e-4f);
+    assert(st.gyro_z_mradps == 100);
+    ChassisCore_UpdateGyroBiasSample(&st, 20, 0.5f);
+    assert(fabsf(st.gyro_z_bias_mradps - 15.0f) < 1e-4f);
+
+    /* 4. Proportional wheel desaturation preserves ratios */
+    ChassisCore_DesaturateWheels(desat_wheels, 300.0f);
+    assert(fabsf(desat_wheels[0] - 300.0f) < 1e-4f);
+    assert(fabsf(desat_wheels[1] + 150.0f) < 1e-4f);
+    assert(fabsf(desat_wheels[2] - 150.0f) < 1e-4f);
+
+    /* 5. Motor fault interlock forces zero velocity even on ENABLE */
+    ChassisCore_Init(&st, 160.0f);
+    ChassisCore_SetMotorFault(&st, true);
+    memset(&vcmd, 0, sizeof(vcmd));
+    vcmd.mode = CHASSIS_MODE_ENABLE;
+    vcmd.vx_mmps = 500;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 10U);
+    assert(st.cmd_vx_mmps == 0.0f && st.cmd_wheel_mmps[0] == 0.0f);
+    assert((st.flags & CHASSIS_FLAG_ENABLED) == 0U);
+    ChassisCore_SetMotorFault(&st, false);
+    ChassisCore_ApplyVelocity(&st, &vcmd, 20U);
+    assert(st.cmd_vx_mmps == 500.0f && (st.flags & CHASSIS_FLAG_ENABLED) != 0U);
+
+    /* 6. Partial DMA send drain via ConsumeTx */
+    st.tx_len = 0U;
+    ChassisCore_QueueGripperAck(&st, CHASSIS_GRIPPER_MOVING);
+    ChassisCore_QueueGripperAck(&st, CHASSIS_GRIPPER_REACHED);
+    assert(st.tx_len == 26U);
+    ChassisCore_ConsumeTx(&st, 13U);
+    assert(st.tx_len == 13U);
+    assert(st.tx_frame[0] == SERIAL_FRAME_SOF);
+    ChassisCore_ConsumeTx(&st, 20U);
+    assert(st.tx_len == 0U);
+
+    /* 7. ResetOdometry clears pose cleanly */
+    st.x_mm = 123.0f;
+    st.y_mm = -456.0f;
+    st.yaw_rad = 1.2f;
+    ChassisCore_ResetOdometry(&st);
+    assert(st.x_mm == 0.0f && st.y_mm == 0.0f && st.yaw_rad == 0.0f);
+
+    /* 8. Minimum wheel speed floor lifts proportionally without distorting ratios */
+    {
+        float slow_wheels[3] = {15.0f, -10.0f, 5.0f};
+        float tiny_wheels[3] = {0.5f, -0.5f, 0.0f};
+        float fast_wheels[3] = {120.0f, -60.0f, 60.0f};
+        ChassisCore_ApplyMinWheelSpeed(slow_wheels, 60.0f);
+        assert(fabsf(slow_wheels[0] - 60.0f) < 1e-4f);
+        assert(fabsf(slow_wheels[1] + 40.0f) < 1e-4f);
+        assert(fabsf(slow_wheels[2] - 20.0f) < 1e-4f);
+        ChassisCore_ApplyMinWheelSpeed(tiny_wheels, 60.0f);
+        assert(fabsf(tiny_wheels[0] - 0.5f) < 1e-4f);
+        ChassisCore_ApplyMinWheelSpeed(fast_wheels, 60.0f);
+        assert(fabsf(fast_wheels[0] - 120.0f) < 1e-4f);
+    }
+}
+
 int main(void)
 {
     test_golden_roundtrip();
@@ -433,6 +610,8 @@ int main(void)
     test_yaw_wrap_and_gripper_lifecycle();
     test_gripper_retry();
     test_saturation_rejected_busy_and_battery_u16();
+    test_hardening_guards();
+    test_precision_and_safety_hardening();
     printf("test_stm32_c99_protocol PASSED\n");
     return 0;
 }

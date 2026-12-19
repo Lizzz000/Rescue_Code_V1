@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""ROS 2 Jazzy Lifecycle Manager and pure-Python coordinator for Rescue_omni."""
+"""Rescue_omni ROS 2 Jazzy 生命周期管理器与纯 Python 状态协调器。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
+import signal
 import threading
 import time
 from typing import Callable
@@ -13,12 +14,13 @@ try:
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from rclpy.signals import SignalHandlerOptions
     from lifecycle_msgs.srv import ChangeState, GetState
     from omni_interfaces.msg import LifecycleSummary
     from omni_interfaces.srv import LifecycleControl
 except ImportError:
     rclpy = None
-    ReentrantCallbackGroup = MultiThreadedExecutor = None
+    ReentrantCallbackGroup = MultiThreadedExecutor = SignalHandlerOptions = None
     Node = object
     DurabilityPolicy = QoSProfile = ReliabilityPolicy = None
     ChangeState = GetState = None
@@ -52,7 +54,7 @@ class ManagedNodeStatus:
 
 
 class LifecycleCoordinator:
-    """Deterministic lifecycle transition planner (pure Python, testable without ROS)."""
+    """确定性生命周期状态转换规划器（纯 Python，可脱离 ROS 单测）。"""
 
     def __init__(self, managed_nodes: list[str] | tuple[str, ...]) -> None:
         self.managed_nodes = [str(n) for n in managed_nodes if str(n)]
@@ -252,8 +254,12 @@ class LifecycleManagerNode(Node):
             self._publish_summary()
 
     def _on_poll_tick(self) -> None:
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
             self._publish_summary()
+        finally:
+            self._lock.release()
 
     def _on_control(self, req, res):
         target = str(req.target_node).strip()
@@ -289,18 +295,34 @@ class LifecycleManagerNode(Node):
 
 
 def main(args=None) -> None:
-    rclpy.init(args=args)
+    if SignalHandlerOptions is not None:
+        rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    else:
+        rclpy.init(args=args)
     node = LifecycleManagerNode()
-    executor = MultiThreadedExecutor(num_threads=2)
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     node.attach_executor(executor)
+    stop_event = threading.Event()
+
+    def _request_stop(_signum, _frame) -> None:
+        stop_event.set()
+        if hasattr(executor, 'wake'):
+            executor.wake()
+
+    prev_sigint = signal.signal(signal.SIGINT, _request_stop)
+    prev_sigterm = signal.signal(signal.SIGTERM, _request_stop)
     try:
-        executor.spin()
+        while rclpy.ok() and not stop_event.is_set():
+            executor.spin_once(timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
         try:
-            node.shutdown_managed()
+            if rclpy.ok():
+                node.shutdown_managed()
         except Exception:
             pass
         executor.shutdown()

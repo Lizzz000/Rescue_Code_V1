@@ -7,6 +7,7 @@
 namespace omni_control_driver
 {
 
+// 串口传输层抽象接口，便于实机 POSIX 串口与单元测试 Mock 替换。
 class SerialPort
 {
 public:

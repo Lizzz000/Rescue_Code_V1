@@ -67,6 +67,7 @@ struct MissionInput
   Pose2D raw_robot_pose{};
 
   bool link_online{false};
+  bool odom_reset{false};
   bool imu_ready{false};
   bool watchdog_latched{false};
   bool motor_fault{false};
@@ -155,9 +156,6 @@ struct MissionConfig
   double scatter_spin_vx_mps{0.0};
   double scatter_timeout_s{5.0};
 
-  double gripper_open_deg{0.0};
-  double gripper_close_deg{-50.0};
-  int gripper_cmd_timeout_ms{1500};
   bool keep_closed_while_moving{true};
   double grasp_advance_speed_mps{0.18};
   double grasp_advance_duration_s{0.12};
@@ -386,6 +384,7 @@ private:
   double scan_dir_{1.0};
   double servo_lock_start_s_{-1.0};
   double scan_idle_start_s_{-1.0};
+  double cargo_lost_since_s_{-1.0};
   bool patrol_active_{false};
   std::uint32_t patrol_slot_{0U};
   std::uint32_t consecutive_roi_failures_{0U};

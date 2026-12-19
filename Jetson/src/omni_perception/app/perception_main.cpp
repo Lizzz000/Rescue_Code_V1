@@ -7,6 +7,7 @@
 #include "node/detect_node.hpp"
 #endif
 
+// 感知节点统一进程入口，按 --role 分派目标跟踪或视觉检测角色。
 int main(int argc, char ** argv)
 {
   return rescue::dispatchLifecycleRuntime(argc, argv, {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""USB-to-Serial v2 codec & Golden Vector self-test CLI."""
+"""USB 转串口 v2 协议编解码与基准测试向量自检命令行工具。"""
 import argparse
 import json
 import struct
@@ -30,6 +30,8 @@ def crc16_ibm(data: bytes) -> int:
 
 
 def pack_frame(msg_id: int, payload: bytes) -> bytes:
+    if len(payload) > 32:
+        raise ValueError(f'payload too long: {len(payload)} > 32')
     body = bytes((VERSION, msg_id, len(payload))) + payload
     crc = crc16_ibm(body)
     return bytes((SOF,)) + body + struct.pack('<H', crc)
@@ -71,6 +73,7 @@ def unpack_frame(raw_hex: str) -> dict:
 
 
 def self_test() -> None:
+    """校验四组协议 v2 基准帧的编解码往返一致性。"""
     vel = pack_frame(0x01, struct.pack('<HBhhh', 1, 1, 300, -150, 1500)).hex().upper()
     assert vel == GOLDEN_VECTORS['velocity'], f'velocity mismatch: {vel}'
     grp = pack_frame(0x02, struct.pack('<IBhH', 42, 2, -500, 1500)).hex().upper()

@@ -1,10 +1,15 @@
 #include "omni_control/driver/transport/posix_serial_port.hpp"
 
+#include <chrono>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
+#ifdef __linux__
+#include <linux/serial.h>
+#include <sys/ioctl.h>
+#endif
 #include <termios.h>
 #include <unistd.h>
 
@@ -54,6 +59,7 @@ bool PosixSerialPort::open(const std::string & device, std::uint32_t baudrate, s
     close();
     return false;
   }
+  locked_ = true;
   termios tio{};
   if (::tcgetattr(fd_, &tio) != 0) {
     error = std::string("tcgetattr failed: ") + std::strerror(errno);
@@ -62,7 +68,7 @@ bool PosixSerialPort::open(const std::string & device, std::uint32_t baudrate, s
   }
   ::cfmakeraw(&tio);
   tio.c_cflag |= (CLOCAL | CREAD | CS8);
-  tio.c_cflag &= ~(PARENB | CSTOPB | CRTSCTS);
+  tio.c_cflag &= ~static_cast<tcflag_t>(PARENB | CSTOPB | CRTSCTS | HUPCL);
   tio.c_cc[VMIN] = 0;
   tio.c_cc[VTIME] = 0;
   ::cfsetispeed(&tio, speed);
@@ -73,13 +79,23 @@ bool PosixSerialPort::open(const std::string & device, std::uint32_t baudrate, s
     return false;
   }
   ::tcflush(fd_, TCIOFLUSH);
+#ifdef __linux__
+  serial_struct ser{};
+  if (::ioctl(fd_, TIOCGSERIAL, &ser) == 0) {
+    ser.flags |= ASYNC_LOW_LATENCY;
+    (void)::ioctl(fd_, TIOCSSERIAL, &ser);
+  }
+#endif
   return true;
 }
 
 void PosixSerialPort::close()
 {
   if (fd_ >= 0) {
-    ::flock(fd_, LOCK_UN);
+    if (locked_) {
+      ::flock(fd_, LOCK_UN);
+      locked_ = false;
+    }
     ::close(fd_);
     fd_ = -1;
   }
@@ -146,7 +162,7 @@ SerialPort::IoResult PosixSerialPort::writeAll(
     return IoResult::Failed;
   }
   std::size_t written = 0U;
-  int poll_budget_ms = 10;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
   while (written < len) {
     const ssize_t n = ::write(fd_, data + written, len - written);
     if (n > 0) {
@@ -161,21 +177,26 @@ SerialPort::IoResult PosixSerialPort::writeAll(
       if (written == 0U) {
         return IoResult::WouldBlock;
       }
-      if (poll_budget_ms <= 0) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
         error = "write timed out with a partial frame";
         return IoResult::Failed;
       }
-      const int slice_ms = poll_budget_ms < 5 ? poll_budget_ms : 5;
+      const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+      const int slice_ms = static_cast<int>(remaining_ms > 5 ? 5 : (remaining_ms > 0 ? remaining_ms : 1));
       pollfd pfd{};
       pfd.fd = fd_;
       pfd.events = POLLOUT;
       const int ready = ::poll(&pfd, 1, slice_ms);
-      poll_budget_ms -= slice_ms;
       if (ready < 0 && errno == EINTR) {
         continue;
       }
       if (ready < 0) {
         error = std::string("poll failed: ") + std::strerror(errno);
+        return IoResult::Failed;
+      }
+      if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        error = "serial write poll error/hangup";
         return IoResult::Failed;
       }
       continue;

@@ -56,7 +56,8 @@ bool validObservation(const Observation & value)
     return points.empty() || (PolygonValidation::convexQuad(points) && inImagePlane(points));
   };
   const auto same_point = [](const auto & a, const auto & b) {
-    return a.x == b.x && a.y == b.y;
+    return std::fabs(static_cast<double>(a.x) - static_cast<double>(b.x)) <= 1e-6 &&
+           std::fabs(static_cast<double>(a.y) - static_cast<double>(b.y)) <= 1e-6;
   };
   const bool have_left = !value.left_region.empty();
   const bool have_right = !value.right_region.empty();

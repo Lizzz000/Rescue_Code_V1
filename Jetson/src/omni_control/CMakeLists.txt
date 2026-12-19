@@ -70,12 +70,14 @@ install(FILES udev/99-omni-chassis.rules DESTINATION share/${PROJECT_NAME}/udev)
 if(BUILD_TESTING)
   find_package(ament_cmake_test REQUIRED)
   add_executable(test_driver test/host/test_driver.cpp)
+  target_compile_options(test_driver PRIVATE -UNDEBUG)
   target_link_libraries(test_driver PRIVATE omni_chassis_core)
   ament_add_test(test_driver COMMAND $<TARGET_FILE:test_driver>
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 60)
 
   add_executable(test_mission test/host/test_mission.cpp)
-  target_link_libraries(test_mission PRIVATE omni_control_mission_core)
+  target_compile_options(test_mission PRIVATE -UNDEBUG)
+  target_link_libraries(test_mission omni_control_mission_core)
   ament_target_dependencies(test_mission omni_interfaces)
   ament_add_test(test_mission COMMAND $<TARGET_FILE:test_mission>
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 60)

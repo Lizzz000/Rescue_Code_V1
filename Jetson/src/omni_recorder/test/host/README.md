@@ -1,10 +1,11 @@
-# 录制请求回归测试
+# 录制端宿主机回归测试
 
-测试直接编译生产 `control_requests.hpp`。`RecordConsole::start()` 和 `stop()`
-在持有会话互斥锁时调用这两个判断，再创建或停止会话。测试覆盖多页面请求、
-旧开始/停止请求、当前请求的幂等重试，以及无符号代次溢出。
+本目录包含两个不依赖 ROS、GStreamer、FFmpeg 或相机的纯 C++17 宿主机测试：
 
-从仓库根目录执行（CMake 构建目录可自行指定）：
+- `test_control_requests.cpp`：直接编译生产 `control_requests.hpp`，验证 `RecordConsole::start()` / `stop()` 在多页面请求、旧请求乱序、幂等重试与无符号代次溢出下的行为。
+- `test_stream_protocol.cpp`：直接编译生产 `stream_protocol.cpp`，验证推流协议帧解析、边界与异常输入处理。
+
+从仓库根目录执行：
 
 ```sh
 cmake -S Jetson/src/omni_recorder/test/host -B /tmp/gc-record-control-tests
@@ -12,13 +13,4 @@ cmake --build /tmp/gc-record-control-tests
 ctest --test-dir /tmp/gc-record-control-tests --output-on-failure
 ```
 
-也可直接使用 C++17 编译器：
-
-```sh
-c++ -std=c++17 -Wall -Wextra -Wpedantic -I Jetson/src/omni_recorder/src \
-  Jetson/src/omni_recorder/test/host/test_control_requests.cpp -o /tmp/test_record_control
-/tmp/test_record_control
-```
-
-此入口不下载依赖，也不需要 ROS、GStreamer、FFmpeg、相机或录像输出目录。
-它验证控制请求的生产判断逻辑，不覆盖 HTTP 传输、JSON 序列化或 MP4 编码。
+也可直接通过 `python tools/run_host_tests.py` 一并运行。

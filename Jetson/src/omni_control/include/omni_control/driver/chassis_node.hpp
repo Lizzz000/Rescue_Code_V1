@@ -20,6 +20,7 @@
 namespace omni_control
 {
 
+// 底盘生命周期节点：串口会话调度、速度订阅、遥测与里程计发布。
 class ChassisNode : public rclcpp_lifecycle::LifecycleNode
 {
 public:
@@ -36,10 +37,11 @@ public:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override;
 
 private:
-  void onControlTick();
-  void publishTelemetry(const omni_control_driver::Stm32Telemetry & st);
-  void publishSnapshot();
-  void releaseResources();
+  void onControlTick();  // 周期性执行串口步进与遥测发布
+  void updateWheelOdometry(const omni_control_driver::Stm32Telemetry & st);  // 积分三轮编码器估算角位置
+  void publishTelemetry(const omni_control_driver::Stm32Telemetry & st);  // 发布里程计、IMU 与底盘状态
+  void publishSnapshot();  // 非激活态下发布最近一次快照
+  void releaseResources();  // 释放串口与发布/订阅资源
 
   std::unique_ptr<omni_control_driver::ChassisSession> session_;
   bool publish_odom_tf_{true};
@@ -47,6 +49,7 @@ private:
   double wheel_radius_{0.038};
   double loop_hz_{100.0};
   std::array<double, 3> wheel_pos_rad_{{0.0, 0.0, 0.0}};
+  std::array<double, 3> last_wheel_vel_{{0.0, 0.0, 0.0}};
   std::uint32_t last_stamp_ms_{0U};
   bool has_stamp_{false};
   std::uint64_t tick_count_{0U};

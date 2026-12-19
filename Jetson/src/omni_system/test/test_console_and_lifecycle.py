@@ -1,6 +1,7 @@
 import json
 import math
 import sys
+import threading
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -10,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 from omni_system.lifecycle_manager import (
     LifecycleCoordinator,
+    LifecycleManagerNode,
     STATE_ACTIVE,
     STATE_INACTIVE,
     STATE_UNCONFIGURED,
@@ -137,6 +139,18 @@ def test_lifecycle_coordinator() -> None:
     assert coord.states['chassis_node'] == STATE_ACTIVE
     assert coord.states['detect_node'] == STATE_INACTIVE
     assert coord.states['mission_node'] == STATE_UNCONFIGURED
+
+
+    # Non-blocking poll tick must return immediately when lifecycle lock is held
+    fake_node = object.__new__(LifecycleManagerNode)
+    fake_node._lock = threading.Lock()
+    published = []
+    fake_node._publish_summary = lambda: published.append(True)
+    with fake_node._lock:
+        fake_node._on_poll_tick()
+    assert not published
+    fake_node._on_poll_tick()
+    assert published == [True]
 
 
 if __name__ == '__main__':

@@ -11,7 +11,8 @@
 
 ## 快速开始
 
-- **赛前核对**　在仓库根目录运行 `python tools/sim/ros2_sim_harness.py --preview` 查看四条路线。用 `--zone 2 --safe-zone blue` 单独检查组合，不需要 ROS 或硬件。
+- **赛前核对**　在仓库根目录运行 `python tools/sim/ros2_sim_harness.py --preview` 查看四条路线；也可在 Jetson 端运行 `ros2 launch omni_system bringup.launch.py preview:=true departure_zone:=2 safe_zone:=blue`（出发区与安全区支持数字、`zoneN`、颜色别名及大小写/短横线归一化）。用 `--zone 2 --safe-zone blue` 可在无 ROS/硬件下单独检查组合。
 - **分步上车**　构建并加载工作区后运行 `ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false`，核对控制台后按 START。首次上车先按[调参指南](docs/deployment_and_tuning.md)标定相机和夹爪。
 - **Jetson 构建与启动**：进入 `Jetson/` 执行 `colcon build --base-paths src --packages-skip omni_recorder` 与 `ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true`。
+- **控制与配置特性**：底盘端内置 2D 矢量加加速度限幅 S 曲线与防静摩擦最小启动速度补偿，串口层启用低延迟与重启/冻结检测；配置加载阶段按 `schema.json` 校验必填项、波特率白名单与底盘速度约束。
 - **宿主机测试**：在仓库根目录运行 `python tools/run_host_tests.py`。

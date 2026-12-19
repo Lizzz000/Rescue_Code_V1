@@ -15,6 +15,11 @@ struct TrackRosConversion
   static vision_msgs::msg::Detection2DArray selected(
     const vision_msgs::msg::Detection2DArray & input, std::optional<std::size_t> index);
 
+  // 直接从纯值轨迹构造单目标消息，避免无订阅时构造完整 tracked 数组再反向转换。
+  static vision_msgs::msg::Detection2DArray selected(
+    const RecognitionDetections & tracks, std::optional<std::size_t> index,
+    const std_msgs::msg::Header & header);
+
   // 将像素框和轨迹身份转换成 ROS 检测，数组和单框沿用源帧头。
   static vision_msgs::msg::Detection2DArray tracked(
     RecognitionDetections tracks, const std_msgs::msg::Header & header);

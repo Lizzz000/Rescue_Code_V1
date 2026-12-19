@@ -62,7 +62,10 @@ struct RoiVerifier
   {
     cargo::Counts counts;
     for (const auto & det : detections) {
-      if (!std::isfinite(det.score) || det.score < min_confidence) {
+      if (!std::isfinite(det.score) || det.score < min_confidence ||
+        !std::isfinite(det.cx) || !std::isfinite(det.cy) ||
+        !std::isfinite(det.w) || !std::isfinite(det.h))
+      {
         continue;
       }
       const bool center_inside = det.cx >= roi.x && det.cx <= roi.x + roi.width &&
@@ -144,7 +147,10 @@ struct RoiVerifier
 private:
   static double overlapRatio(const NormDetection & det, const NormalizedRoi & roi)
   {
-    if (!(det.w > 0.0) || !(det.h > 0.0)) {
+    if (!std::isfinite(det.cx) || !std::isfinite(det.cy) ||
+      !std::isfinite(det.w) || !std::isfinite(det.h) ||
+      !(det.w > 0.0) || !(det.h > 0.0))
+    {
       return 0.0;
     }
     const double box_x0 = det.cx - det.w * 0.5;

@@ -23,6 +23,18 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
   }
   if (!vision_ready || !decision.accepted) {
     align_streak_ = 0U;
+    if (!patrol_active_ && servo_lock_start_s_ >= 0.0) {
+      if (cargo_lost_since_s_ < 0.0) {
+        cargo_lost_since_s_ = in.now_s;
+      }
+      if ((in.now_s - cargo_lost_since_s_) < 0.15) {
+        out.publish_twist = true;
+        out.twist = {};
+        out.detail = "cargo_lost_grace";
+        return;
+      }
+      cargo_lost_since_s_ = -1.0;
+    }
     servo_lock_start_s_ = -1.0;
     if (patrol_active_) {
       double goal_x = 0.0;
@@ -54,6 +66,7 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
   }
   patrol_active_ = false;
   scan_idle_start_s_ = -1.0;
+  cargo_lost_since_s_ = -1.0;
   // 两个同色物块不能凑成一次连续对准，换轨迹后重新计时。
   if (servo_track_id_ != in.target_track_id) {
     servo_track_id_ = in.target_track_id;
@@ -90,11 +103,27 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     return;
   }
   out.publish_twist = true;
-  out.twist.vy = clampAbs(-cfg_.servo_kp_cargo_x * ex, cfg_.servo_max_cargo_mps);
-  // 前进前先对正，避免夹爪侧面推走物块。
-  if (ey <= 0.0 || std::fabs(ex) <= cfg_.cargo_lateral_gate_norm) {
-    out.twist.vx = clampAbs(cfg_.servo_kp_cargo_y * ey, cfg_.servo_max_cargo_mps);
+  double vx = 0.0;
+  double vy = -cfg_.servo_kp_cargo_x * ex;
+  // 前进前先对正，并用 smoothstep 在门控区间平滑切入前向速度，避免夹爪侧面推走物块或速度阶跃。
+  if (ey <= 0.0) {
+    vx = cfg_.servo_kp_cargo_y * ey;
+  } else if (cfg_.cargo_lateral_gate_norm > 1e-6 &&
+    std::fabs(ex) < cfg_.cargo_lateral_gate_norm)
+  {
+    const double gate = cfg_.cargo_lateral_gate_norm;
+    const double u = std::clamp((gate - std::fabs(ex)) / (0.35 * gate), 0.0, 1.0);
+    const double scale = u * u * (3.0 - 2.0 * u);
+    vx = scale * cfg_.servo_kp_cargo_y * ey;
   }
+  const double speed = std::hypot(vx, vy);
+  if (speed > cfg_.servo_max_cargo_mps && speed > 1e-9) {
+    const double s = cfg_.servo_max_cargo_mps / speed;
+    vx *= s;
+    vy *= s;
+  }
+  out.twist.vx = vx;
+  out.twist.vy = vy;
 }
 
 void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput & out)
@@ -109,6 +138,7 @@ void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput 
         gripper_waiting_ = false;
       } else if (cruise == GripperWait::Failed) {
         gripper_is_closed_ = false;
+        gripper_requires_open_ = true;
         gripper_attempts_ = 0U;
         gripper_waiting_ = false;
       } else {
@@ -267,6 +297,8 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
         gripper_waiting_ = false;
         out.detail = "roi_fail_turn";
       } else if (result == GripperWait::Failed) {
+        gripper_is_closed_ = false;
+        gripper_requires_open_ = true;
         latchFault(out, "roi_recover_close_failed");
       } else {
         out.detail = "roi_fail_close";

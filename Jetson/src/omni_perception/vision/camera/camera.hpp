@@ -93,8 +93,10 @@ public:
 
   bool isOpen() const {return gstreamer_.isOpen() || camera_.isOpened() || !still_.empty();}
 
-  /// 唯一允许跨线程的操作：仅置取消标志，不释放后端。停止在此对象生命周期内不可撤销。
+  /// 唯一允许跨线程的操作：仅置取消标志，不释放后端。
   void requestStop() noexcept {cancel_requested_.store(true, std::memory_order_relaxed);}
+  /// 仅在采集线程已 join 后用于生命周期重新激活。
+  void clearStop() noexcept {cancel_requested_.store(false, std::memory_order_relaxed);}
   bool cancelRequested() const noexcept {return cancel_requested_.load(std::memory_order_relaxed);}
   /// 原生 GStreamer 已耗尽无帧预算或收到 EOS/error，调用方应立即开始新相机会话。
   bool reconnectRequired() const {return reconnect_required_;}

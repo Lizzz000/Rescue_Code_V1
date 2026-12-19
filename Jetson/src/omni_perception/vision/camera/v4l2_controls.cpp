@@ -6,6 +6,7 @@
 #include <sys/ioctl.h>
 
 namespace vision_camera {
+// 批量设置或校验 V4L2 相机参数（自动重试 EINTR）。
 bool cameraControls(int fd, const CameraControls & settings, ControlOperation operation,
   std::string & error)
 {

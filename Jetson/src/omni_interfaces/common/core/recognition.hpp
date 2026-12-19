@@ -97,7 +97,7 @@ struct RecognitionValueValidation
   }
 
   // Mission 提交与类型 6 共用目的地映射，编号与 MissionStatus 一致：
-  // 恰好一件橙色返回 2（DEST_RIGHT），否则返回 1（DEST_LEFT）。
+  // 恰好一件橙色返回 2（DROP_RIGHT），否则返回 1（DROP_LEFT）。
   static constexpr std::uint8_t cargoSide(std::uint32_t orange_count)
   {
     // 只映射左右区，不负责验证货物计数组合；调用方须先完成其业务准入检查。

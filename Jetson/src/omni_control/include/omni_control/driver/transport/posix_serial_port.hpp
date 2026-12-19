@@ -6,6 +6,7 @@
 namespace omni_control_driver
 {
 
+// POSIX termios 非阻塞串口实现，支持低延迟模式与文件排他锁。
 class PosixSerialPort : public SerialPort
 {
 public:
@@ -21,6 +22,7 @@ public:
 
 private:
   int fd_{-1};
+  bool locked_{false};
 };
 
 }  // namespace omni_control_driver

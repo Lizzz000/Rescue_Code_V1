@@ -14,6 +14,7 @@
 namespace omni_control_driver
 {
 
+// 底盘会话配置：串口设备、波特率、速度仲裁限制及超时参数。
 struct SessionConfig
 {
   std::string device{"/dev/ttyUSB0"};
@@ -23,6 +24,7 @@ struct SessionConfig
   std::chrono::milliseconds telemetry_timeout{250};
 };
 
+// 会话运行统计信息（收发帧数、CRC 错误与当前控制源）。
 struct SessionStats
 {
   bool link_online{false};
@@ -37,6 +39,7 @@ struct SessionStats
   std::string last_error;
 };
 
+// 底盘串口会话：管理收发协议、重连、看门狗解锁及夹爪事务重试。
 class ChassisSession
 {
 public:
@@ -64,14 +67,14 @@ public:
   bool linkOnline() const { return port_ && port_->isOpen() && last_telemetry_rx_.has_value(); }
   const Stm32Telemetry & latestTelemetry() const noexcept { return latest_telemetry_; }
 
-  /// 3-wheel 120-degree omni inverse kinematics: returns [front, left, right] wheel rad/s.
+  /// 三轮 120° 全向逆运动学：返回 [前, 左, 右] 轮角速度 (rad/s)。
   static std::array<double, 3> wheelVelocitiesRadS(
     double vx_mps, double vy_mps, double wz_rad_s,
     double chassis_radius_m, double wheel_radius_m);
 
 private:
-  bool acceptGripperAck(const GripperAck & ack);
-  void serviceGripper(Clock::time_point now);
+  bool acceptGripperAck(const GripperAck & ack, Clock::time_point now);
+  void serviceGripper(Clock::time_point now, const GripperAckCallback & on_gripper_ack);
   bool sendBytes(const std::vector<std::uint8_t> & bytes);
 
   std::unique_ptr<SerialPort> port_;
@@ -91,12 +94,19 @@ private:
     Clock::time_point next_send{};
     int attempts_left{0};
     bool acknowledged{false};
+    GripperState prev_telemetry_state{GripperState::Idle};
+    Clock::time_point ack_time{};
+    bool saw_telemetry_moving{false};
   };
   GripperTransaction gripper_;
 
   int unlock_burst_remaining_{0};
   bool prev_watchdog_latched_{false};
   Clock::time_point last_unlock_attempt_{};
+
+  bool has_stm32_stamp_{false};
+  std::uint32_t last_stm32_stamp_ms_{0U};
+  Clock::time_point last_stamp_advance_time_{};
 
   Stm32Telemetry latest_telemetry_{};
   std::optional<Clock::time_point> last_telemetry_rx_;

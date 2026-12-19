@@ -50,7 +50,7 @@ target_compile_options(target_tracker_obj PRIVATE -Wall -Wextra -Wpedantic)
 ament_target_dependencies(target_tracker_obj
   rclcpp rclcpp_lifecycle rclcpp_components lifecycle_msgs rcl_interfaces std_msgs vision_msgs omni_interfaces)
 set_property(TARGET target_tracker_obj PROPERTY POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(target_tracker_obj PUBLIC track_core)
+target_link_libraries(target_tracker_obj track_core)
 
 # ---- Optional Vision (CUDA + TensorRT + GStreamer) ----
 set(_BUILD_VISION OFF)
@@ -103,19 +103,19 @@ target_include_directories(perception_node PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/vision)
 ament_target_dependencies(perception_node
   rclcpp rclcpp_lifecycle lifecycle_msgs rcl_interfaces std_msgs vision_msgs omni_interfaces)
-target_link_libraries(perception_node PRIVATE target_tracker_obj)
+target_link_libraries(perception_node target_tracker_obj)
 
 add_library(omni_perception_components SHARED)
 target_include_directories(omni_perception_components PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 ament_target_dependencies(omni_perception_components
   rclcpp rclcpp_lifecycle rclcpp_components lifecycle_msgs rcl_interfaces std_msgs vision_msgs omni_interfaces)
-target_link_libraries(omni_perception_components PRIVATE target_tracker_obj)
+target_link_libraries(omni_perception_components target_tracker_obj)
 rclcpp_components_register_nodes(omni_perception_components "omni_perception::TargetTrackerNode")
 
 if(_BUILD_VISION)
   target_compile_definitions(perception_node PRIVATE OMNI_ENABLE_VISION)
-  target_link_libraries(perception_node PRIVATE vision_nodes)
-  target_link_libraries(omni_perception_components PRIVATE vision_nodes)
+  target_link_libraries(perception_node vision_nodes)
+  target_link_libraries(omni_perception_components vision_nodes)
   rclcpp_components_register_nodes(omni_perception_components "omni_perception::DetectNode")
   install(TARGETS vision_engine_build DESTINATION lib/${PROJECT_NAME})
   install(FILES vision/camera/neon/LICENSE-OpenCV.txt DESTINATION share/${PROJECT_NAME}/licenses)

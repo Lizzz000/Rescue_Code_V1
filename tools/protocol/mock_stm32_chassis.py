@@ -52,6 +52,18 @@ class FramePump:
         return frames
 
 
+def _sat_i16(value: float) -> int:
+    if not math.isfinite(value):
+        return 0
+    return max(-32768, min(32767, int(round(value))))
+
+
+def _sat_i32(value: float) -> int:
+    if not math.isfinite(value):
+        return 0
+    return max(-2147483648, min(2147483647, int(round(value))))
+
+
 class MockChassis:
     """按 0x01 积分里程计，并模拟看门狗和夹爪两段回执。"""
 
@@ -86,22 +98,23 @@ class MockChassis:
         payload = struct.pack(
             '<IiihhhhhHhBB',
             int(now_ms) & 0xFFFFFFFF,
-            int(round(self.x * 1000.0)),
-            int(round(self.y * 1000.0)),
-            int(round(self.yaw * 1000.0)),
-            int(round(self.vx * 1000.0)),
-            int(round(self.vy * 1000.0)),
-            int(round(self.wz * 1000.0)),
-            int(round(self.wz * 1000.0)),
+            _sat_i32(self.x * 1000.0),
+            _sat_i32(self.y * 1000.0),
+            _sat_i16(self.yaw * 1000.0),
+            _sat_i16(self.vx * 1000.0),
+            _sat_i16(self.vy * 1000.0),
+            _sat_i16(self.wz * 1000.0),
+            _sat_i16(self.wz * 1000.0),
             12000,
-            int(round(self.gripper_pos_deg * 10.0)),
+            _sat_i16(self.gripper_pos_deg * 10.0),
             flags,
             self.gripper_state,
         )
         return pack_frame(0x10, payload)
 
-    def _ack(self, status: int) -> bytes:
-        payload = struct.pack('<IBh', self.gripper_req_id, status, int(round(self.gripper_pos_deg * 10.0)))
+    def _ack(self, status: int, req_id: int | None = None) -> bytes:
+        rid = self.gripper_req_id if req_id is None else req_id
+        payload = struct.pack('<IBh', rid, status, _sat_i16(self.gripper_pos_deg * 10.0))
         return pack_frame(0x11, payload)
 
     def _apply_velocity(self, frame: dict) -> None:
@@ -133,18 +146,28 @@ class MockChassis:
 
     def _apply_gripper(self, frame: dict) -> bytes:
         # 与 C99 核心一致，200 ms 内相同的重传只补回执。
-        command = (frame['req_id'], frame['action'], frame['target_deg'], frame['timeout_ms'] or 1500)
+        timeout_ms = int(frame['timeout_ms']) or 1500
+        command = (frame['req_id'], frame['action'], frame['target_deg'], timeout_ms)
         if command == self.last_gripper_command and self.now_s - self.gripper_start_s <= 0.20:
             return self._ack(self.gripper_state)
+        action = int(frame['action'])
+        if action > 3:
+            if self.gripper_state == 1:
+                return self._ack(5, req_id=int(frame['req_id']))
+            self.last_gripper_command = command
+            self.gripper_start_s = self.now_s
+            self.gripper_req_id = int(frame['req_id'])
+            self.gripper_action = action
+            self.gripper_state = 5
+            self.gripper_done_s = None
+            return self._ack(5)
         self.last_gripper_command = command
         self.gripper_start_s = self.now_s
         self.gripper_start_deg = self.gripper_pos_deg
         self.gripper_req_id = int(frame['req_id'])
-        self.gripper_action = int(frame['action'])
-        if self.gripper_action > 3:
-            self.gripper_state = 5
-            self.gripper_done_s = None
-            return self._ack(5)
+        self.gripper_action = action
+        self.gripper_target_deg = float(frame['target_deg'])
+        self.gripper_deadline_s = self.now_s + timeout_ms / 1000.0
         self.gripper_state = 1
         self.gripper_done_s = self.now_s + GRIPPER_TRAVEL_S
         return self._ack(1)
@@ -168,12 +191,19 @@ class MockChassis:
             self.vy = 0.0
             self.wz = 0.0
             self.disable_streak = 0
-        if self.gripper_state == 1 and self.gripper_done_s is not None and self.now_s >= self.gripper_done_s:
-            # 闭合抓到物块时报 STALLED，张开到位报 REACHED。
-            self.gripper_state = 3 if self.gripper_action == 2 else 2
-            self.gripper_pos_deg = -50.0 if self.gripper_action == 2 else 0.0
-            self.gripper_done_s = None
-            return self._ack(self.gripper_state)
+        if self.gripper_state == 1 and self.gripper_done_s is not None:
+            deadline = getattr(self, 'gripper_deadline_s', self.gripper_done_s)
+            if self.now_s >= deadline and deadline < self.gripper_done_s:
+                self.gripper_state = 4  # TIMEOUT
+                self.gripper_done_s = None
+                return self._ack(self.gripper_state)
+            if self.now_s >= self.gripper_done_s:
+                # 闭合抓到物块时报 STALLED，张开到位报 REACHED。
+                self.gripper_state = 3 if self.gripper_action == 2 else 2
+                default_deg = -50.0 if self.gripper_action == 2 else 0.0
+                self.gripper_pos_deg = getattr(self, 'gripper_target_deg', default_deg)
+                self.gripper_done_s = None
+                return self._ack(self.gripper_state)
         return b''
 
     def feed(self, data: bytes, now_s: float) -> bytes:
@@ -288,6 +318,13 @@ def serve_pty(gazebo_imu=False) -> int:
     last = time.monotonic()
     chassis.now_s = last
     next_telem = last
+    def _safe_write(fd: int, data: bytes) -> bool:
+        try:
+            os.write(fd, data)
+            return True
+        except (BlockingIOError, OSError):
+            return False
+
     try:
         while True:
             now = time.monotonic()
@@ -296,9 +333,13 @@ def serve_pty(gazebo_imu=False) -> int:
             mono = time.monotonic()
             chassis.now_s = mono
             if ready:
-                reply = chassis.feed(os.read(master, 256), mono)
+                try:
+                    raw = os.read(master, 256)
+                except OSError:
+                    break
+                reply = chassis.feed(raw, mono)
                 if reply:
-                    os.write(master, reply)
+                    _safe_write(master, reply)
             chassis.integrate(min(0.05, max(0.0, mono - last)))
             if imu_yaw is not None:
                 chassis.yaw = imu_yaw
@@ -309,10 +350,10 @@ def serve_pty(gazebo_imu=False) -> int:
             last = mono
             reply = chassis.poll()
             if reply:
-                os.write(master, reply)
+                _safe_write(master, reply)
             if mono >= next_telem:
                 if not gazebo_imu or imu_yaw is not None:
-                    os.write(master, chassis.telemetry(int(mono * 1000.0)))
+                    _safe_write(master, chassis.telemetry(int(mono * 1000.0)))
                 next_telem = mono + 0.01
     finally:
         os.close(master)

@@ -303,6 +303,8 @@ struct Mp4Writer::Impl {
     const std::uint64_t elapsed_us = count ? (frame.capture_ns - first_ns) / 1000 : 0;
     // 先做无符号纳秒差再转微秒，避免绝对采集时间超过 INT64_MAX。
     const auto pts = static_cast<std::int64_t>(elapsed_us);
+    if (count && pts <= last_pts)
+      throw std::invalid_argument("capture_ns must advance by at least 1 us");
     decode_and_convert(frame);
     if (!count) source = frame.source_id;
     const bool key = !count || pts - last_key_pts >= microseconds.den;

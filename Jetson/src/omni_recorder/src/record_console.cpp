@@ -231,7 +231,8 @@ void RecordConsole::writer_loop() {
           const auto bad = job->receipt["bad_jpeg_frames"].get<unsigned>() + 1;
           job->receipt["bad_jpeg_frames"] = bad;
           job->receipt["warning"] = "已跳过 " + std::to_string(bad) + " 个无法完整解码的JPEG帧，保留原采集时间间隔";
-          job->receipt["frames_received"] = job->sequence - first->sequence + 1;
+          job->receipt["frames_received"] =
+            job->sequence >= first->sequence ? (job->sequence - first->sequence + 1) : count;
           if (++consecutive_bad >= 3) throw std::runtime_error(std::string("连续3个JPEG帧无法解码: ") + e.what());
           continue;
         }
@@ -242,7 +243,8 @@ void RecordConsole::writer_loop() {
         const auto size = count % first->fps == 0 ? fs::file_size(job->partial, size_error) : 0;
         { std::lock_guard<std::mutex> lock(mutex_);
           job->receipt["frames"] = count;
-          job->receipt["frames_received"] = job->sequence - first->sequence + 1;
+          job->receipt["frames_received"] =
+            job->sequence >= first->sequence ? (job->sequence - first->sequence + 1) : count;
           job->receipt["first_encoded_capture_ns"] = first_encoded_ns;
           job->receipt["elapsed_seconds"] = double(frame->capture_ns - first_encoded_ns) / 1e9;
           job->receipt["last_capture_ns"] = frame->capture_ns;

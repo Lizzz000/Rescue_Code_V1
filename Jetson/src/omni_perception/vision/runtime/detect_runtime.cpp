@@ -128,9 +128,45 @@ void DetectRuntime::clearPendingFrames()
   result_slot_.clear();
 }
 
+std::shared_ptr<void> DetectRuntime::trackNvmm(std::shared_ptr<void> raw)
+{
+  if (!raw) {return {};}
+  {
+    std::lock_guard<std::mutex> lock(nvmm_mutex_);
+    ++active_nvmm_;
+  }
+  struct Releaser
+  {
+    DetectRuntime * owner;
+    std::shared_ptr<void> surface;
+    ~Releaser()
+    {
+      surface.reset();
+      std::lock_guard<std::mutex> lock(owner->nvmm_mutex_);
+      if (owner->active_nvmm_ > 0 && --owner->active_nvmm_ == 0) {
+        owner->nvmm_cv_.notify_all();
+      }
+    }
+  };
+  auto holder = std::make_shared<Releaser>(Releaser{this, std::move(raw)});
+  return std::shared_ptr<void>(holder, holder->surface.get());
+}
+
+void DetectRuntime::waitNvmmIdle()
+{
+  std::unique_lock<std::mutex> lock(nvmm_mutex_);
+  nvmm_cv_.wait(lock, [this] {return active_nvmm_ == 0;});
+}
+
 void DetectRuntime::start(bool raw_enabled)
 {
-  // 启动失败也先唤醒并回收已启动线程，再关闭相机并向上抛出；会话不可重启。
+  workers_.rethrowIfFailed();
+  inference_slot_.reopen();
+  raw_slot_.reopen();
+  result_slot_.reopen();
+  raw_limiter_.reset();
+  if (camera_) {camera_->clearStop();}
+  // 启动失败也先唤醒并回收已启动线程，再关闭相机并向上抛出。
   std::vector<WorkerGroup::Task> tasks{
     [this] {captureLoop();}, [this] {inferenceLoop();}, [this] {resultLoop();}};
   if (raw_enabled) {tasks.emplace_back([this] {rawLoop();});}
@@ -145,8 +181,10 @@ void DetectRuntime::start(bool raw_enabled)
 void DetectRuntime::stop()
 {
   workers_.stop([this] {wakeWaiters();});
-  // 摄像头由采集线程独占；先回收该线程，再关闭相机。
+  // 摄像头由采集线程独占；先回收线程并释放队列里残留的 NVMM 表面，再关闭管线。
   // 已进入的同步 open/read 仍须由后端返回，唤醒邮箱和重试等待不等于能强行中断驱动调用。
+  clearPendingFrames();
+  waitNvmmIdle();
   if (camera_) {camera_->close();}
 }
 
@@ -198,11 +236,9 @@ void DetectRuntime::captureLoop()
         stage_.resetCamera([this] {
             clearPendingFrames();
           });
-        // 等推理线程放开旧表面之后，再把管线拉到 NULL。
-        {
-          std::lock_guard<std::mutex> nvmm_lock(nvmm_mutex_);
-          camera_->close();
-        }
+        // 等推理线程放开全部在途旧表面之后，再把管线拉到 NULL。
+        waitNvmmIdle();
+        camera_->close();
         camera_reopens_.fetch_add(1);
         consecutive_failures = 0;
         workers_.waitFor(std::chrono::seconds(1));
@@ -217,10 +253,9 @@ void DetectRuntime::captureLoop()
     frame->image = std::move(camera_frame.image);
     auto inf = std::make_shared<InferenceFrame>();
     inf->frame = frame;
-    if (segActive()) {
-      inf->nvmm = std::move(camera_frame.nvmm);
+    if (segActive() && camera_frame.nvmm) {
+      inf->nvmm = trackNvmm(std::move(camera_frame.nvmm));
     } else {
-      std::lock_guard<std::mutex> nvmm_lock(nvmm_mutex_);
       camera_frame.nvmm.reset();
     }
     // 用 camera_frame.at 的 steady_clock 间隔回推 ROS 源时间；该时刻由各后端定义，不是曝光时间。
@@ -256,22 +291,10 @@ void DetectRuntime::inferenceLoop()
   std::uint64_t seen_generation = 0;
   std::uint64_t seen_camera_session = 0;
   cv::Size field_frame_size;
-  struct NvmmGuard
-  {
-    std::mutex & mtx;
-    std::shared_ptr<void> nvmm;
-    ~NvmmGuard()
-    {
-      if (nvmm) {
-        std::lock_guard<std::mutex> lock(mtx);
-        nvmm.reset();
-      }
-    }
-  };
   while (workers_.running()) {
     auto item = inference_slot_.take();
     if (!item) {break;}
-    NvmmGuard nvmm_guard{nvmm_mutex_, std::move(item->nvmm)};
+    auto nvmm = std::move(item->nvmm);
     const auto & frame = item->frame;
     const int active = stage_.active();
     if ((active != 1 && active != 2) || !frameIsCurrent(*frame, active)) {continue;}
@@ -296,19 +319,11 @@ void DetectRuntime::inferenceLoop()
     CompletedFrame completed{frame, SegRun{}};
     try {
       if (segmentation) {
-        std::unique_lock<std::mutex> nvmm_lock(nvmm_mutex_);
-        auto nvmm = std::move(nvmm_guard.nvmm);
-        if (!frameIsCurrent(*frame, active)) {
-          nvmm.reset();
-          continue;
-        }
+        if (!frameIsCurrent(*frame, active)) {continue;}
         completed.result = detector_->segment(frame->image, ports_.wants_mask(), nvmm.get());
         nvmm.reset();
       } else {
-        {
-          std::lock_guard<std::mutex> nvmm_lock(nvmm_mutex_);
-          nvmm_guard.nvmm.reset();
-        }
+        nvmm.reset();
         if (field_frame_size != frame->image.size()) {
           detector_->resetField();
           field_frame_size = frame->image.size();

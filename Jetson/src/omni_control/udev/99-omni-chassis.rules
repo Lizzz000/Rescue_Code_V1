@@ -1,3 +1,6 @@
+# Note: if multiple USB-UART adapters share the same VID:PID (e.g. LiDAR + chassis),
+# pin ATTRS{serial}=="<serial>" or KERNELS=="<usb-port>" for each device to avoid symlink collisions.
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="omni_chassis", MODE:="0666"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="omni_chassis", MODE:="0666"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", SYMLINK+="omni_chassis", MODE:="0666"
+SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"

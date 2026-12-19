@@ -6,6 +6,8 @@ advanced_config: robot_advanced.yaml
 # ==================== 1. 比赛场次与出发区选择 ====================
 match:
   # 现场只需改这两行，也可用 launch 参数 departure_zone 和 safe_zone 临时覆盖。
+  # 出发区速查：zone_1/left_red(-X,+Y)→red | zone_2/right_red(-X,-Y)→red
+  #             zone_3/right_blue(+X,+Y)→blue | zone_4/left_blue(+X,-Y)→blue
   active_departure_zone: left_red
   safe_zone: auto  # auto 随出发区，red 为 -X，blue 为 +X。切换时同步视觉内场颜色。
   auto_start: true
@@ -147,9 +149,13 @@ chassis:
   wheel_radius_m: 0.038
   max_linear_mps: 0.80
   max_wz_rad_s: 3.50
+  min_linear_mps: 0.06  # 克服静摩擦的最小启动线速度，0 表示关闭
+  min_wz_rad_s: 0.25  # 克服静摩擦的最小启动角速度，0 表示关闭
   max_acc_vx_mps2: 2.00
   max_acc_vy_mps2: 2.00
   max_acc_wz_rad_s2: 6.00
+  max_jerk_linear_mps3: 30.0  # 线速度 S 曲线最大加加速度
+  max_jerk_wz_rad_s3: 90.0  # 角速度 S 曲线最大角加加速度
 
 camera:
   # 下列为模拟相机初值。实车按当前图像尺寸填写内参和安装位姿，俯角向下为正。

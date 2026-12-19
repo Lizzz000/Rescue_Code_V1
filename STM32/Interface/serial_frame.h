@@ -97,20 +97,15 @@ static inline void SerialFrame_ParserDrop(SerialFrameParserC *p, size_t count)
 }
 
 /* 返回 1 表示 out_frame 已写入一帧完整报文，返回 0 表示还要继续喂字节。 */
-static inline int SerialFrame_ParserFeedByte(
-    SerialFrameParserC *p, uint8_t byte, SerialFrame *out_frame)
+/* 从缓冲区尝试解出一帧；在虚假 SOF 丢弃后可循环调用，避免粘包中第二帧滞留。 */
+static inline int SerialFrame_ParserTryPop(
+    SerialFrameParserC *p, SerialFrame *out_frame)
 {
     size_t sof = 0U;
     if ((p == NULL) || (out_frame == NULL))
     {
         return 0;
     }
-    if (p->len >= SERIAL_FRAME_MAX_BYTES)
-    {
-        SerialFrame_ParserDrop(p, 1U);
-    }
-    p->buf[p->len] = byte;
-    p->len += 1U;
 
     for (;;)
     {
@@ -168,6 +163,22 @@ static inline int SerialFrame_ParserFeedByte(
         }
     }
     return 0;
+}
+
+static inline int SerialFrame_ParserFeedByte(
+    SerialFrameParserC *p, uint8_t byte, SerialFrame *out_frame)
+{
+    if ((p == NULL) || (out_frame == NULL))
+    {
+        return 0;
+    }
+    if (p->len >= SERIAL_FRAME_MAX_BYTES)
+    {
+        SerialFrame_ParserDrop(p, 1U);
+    }
+    p->buf[p->len] = byte;
+    p->len += 1U;
+    return SerialFrame_ParserTryPop(p, out_frame);
 }
 
 #ifdef __cplusplus

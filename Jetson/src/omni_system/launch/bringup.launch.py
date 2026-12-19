@@ -1,3 +1,4 @@
+"""Rescue_omni 统一启动文件：编译参数、选择运行档案并拉起生命周期管理。"""
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -12,6 +13,7 @@ from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PR
 
 
 def _launch_setup(context, *args, **kwargs):
+    # 读取并归一化启动参数
     profile = LaunchConfiguration('profile').perform(context).strip()
     use_composable = LaunchConfiguration('use_composable').perform(context).strip().lower() in (
         '1', 'true', 'yes', 'on')
@@ -19,8 +21,8 @@ def _launch_setup(context, *args, **kwargs):
     baudrate_text = LaunchConfiguration('baudrate').perform(context).strip()
     departure_zone = LaunchConfiguration('departure_zone').perform(context).strip()
     safe_zone = LaunchConfiguration('safe_zone').perform(context).strip()
-    preview = LaunchConfiguration('preview').perform(context) == 'true'
-    auto_start = LaunchConfiguration('auto_start').perform(context)
+    preview = LaunchConfiguration('preview').perform(context).strip().lower() == 'true'
+    auto_start = LaunchConfiguration('auto_start').perform(context).strip().lower()
     config_arg = LaunchConfiguration('config').perform(context).strip()
 
     if profile not in PROFILES:
@@ -34,6 +36,7 @@ def _launch_setup(context, *args, **kwargs):
     )
 
     cfg_path = Path(config_arg) if config_arg else (system_share / 'config' / 'robot.yaml')
+    # 编译节点参数并打印路线预览
     compiled = compile_node_params(
         load_and_validate(cfg_path, system_share / 'config' / 'schema.json'),
         workspace_root=system_share,
@@ -70,6 +73,7 @@ def _launch_setup(context, *args, **kwargs):
         ),
     ]
 
+    # 按档案组装进程内组件节点或独立进程节点
     composable_nodes = []
     active_managed = []
     for role in roles:
@@ -127,6 +131,7 @@ def _launch_setup(context, *args, **kwargs):
             output='screen',
         ))
 
+    # 若存在托管生命周期节点，拉起生命周期管理器
     ordered_managed = [n for n in MANAGED_LIFECYCLE_ORDER if n in active_managed]
     if ordered_managed:
         lm_params = dict(compiled['lifecycle_manager_node'])

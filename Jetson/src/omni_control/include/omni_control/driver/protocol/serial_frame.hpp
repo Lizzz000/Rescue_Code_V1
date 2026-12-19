@@ -7,12 +7,14 @@
 namespace omni_control_driver
 {
 
+// 串口帧结构：消息 ID + 负载数据。
 struct SerialFrame
 {
   std::uint8_t msg_id{0U};
   std::vector<std::uint8_t> payload;
 };
 
+// 串口帧编解码器：帧头 0xA5 + 版本 + ID + 长度 + 负载 + CRC16-IBM。
 class SerialFrameCodec
 {
 public:
@@ -57,6 +59,7 @@ public:
   }
 };
 
+// 流式串口帧解析器：支持分包/粘包重组与错误字节自动滑动同步。
 class SerialFrameParser
 {
 public:

@@ -19,6 +19,7 @@
 namespace omni_perception
 {
 
+// 目标跟踪与选择生命周期节点：输出跟踪轨迹与最优待抓取物块。
 TargetTrackerNode::TargetTrackerNode(const rclcpp::NodeOptions & options)
 : rclcpp_lifecycle::LifecycleNode("target_tracker_node", options)
 {
@@ -58,6 +59,7 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_activate(
   if (ret != CallbackReturn::SUCCESS) {
     return ret;
   }
+  active_ = true;
   timeout_timer_ = create_wall_timer(
     std::chrono::milliseconds(100),
     [this] {checkTimeout();});
@@ -68,11 +70,11 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_activate(
 TargetTrackerNode::CallbackReturn TargetTrackerNode::on_deactivate(
   const rclcpp_lifecycle::State & state)
 {
+  active_ = false;
   timeout_timer_.reset();
   if (tracker_) {tracker_->reset();}
   if (selector_) {selector_->reset();}
-  session_.reset();
-  enabled_ = false;
+  last_header_ = std_msgs::msg::Header();
   frame_gate_.clear(0);
   RCLCPP_INFO(get_logger(), "target_tracker_node deactivated");
   return rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
@@ -102,9 +104,11 @@ void TargetTrackerNode::releaseResources()
   tracker_.reset();
   selector_.reset();
   session_.reset();
+  active_ = false;
   enabled_ = false;
   mission_stamp_ns_ = 0;
   mission_state_.reset();
+  last_header_ = std_msgs::msg::Header();
 }
 
 void TargetTrackerNode::declareAndLoadParameters()
@@ -255,7 +259,7 @@ void TargetTrackerNode::missionCallback(
 void TargetTrackerNode::detectionsCallback(
   const vision_msgs::msg::Detection2DArray::ConstSharedPtr & msg)
 {
-  if (!enabled_ || !tracker_ || !selector_) {return;}
+  if (!active_ || !enabled_ || !tracker_ || !selector_) {return;}
   const auto current = now().nanoseconds();
   std::int64_t stamp;
   if (!RecognitionValidation::sourceTime(msg->header.stamp, current, stamp)) {return;}
@@ -269,14 +273,11 @@ void TargetTrackerNode::detectionsCallback(
   auto tracks = tracker_->update(msg->detections.size(), [&msg](std::size_t i) {
       return RecognitionRosConversion::detection(msg->detections[i], i);
     });
-  auto tracked_msg = TrackRosConversion::tracked(std::move(tracks), msg->header);
-
-  const auto track_detections = RecognitionRosConversion::detections(tracked_msg);
-  const auto selected = selector_->select(track_detections);
-  auto target_msg = TrackRosConversion::selected(tracked_msg, selected);
+  const auto selected = selector_->select(tracks);
+  auto target_msg = TrackRosConversion::selected(tracks, selected, msg->header);
 
   if (tracks_pub_ && tracks_pub_->is_activated() && tracks_pub_->get_subscription_count() > 0) {
-    tracks_pub_->publish(tracked_msg);
+    tracks_pub_->publish(TrackRosConversion::tracked(std::move(tracks), msg->header));
   }
   if (target_pub_ && target_pub_->is_activated()) {
     target_pub_->publish(std::move(target_msg));
@@ -290,6 +291,7 @@ void TargetTrackerNode::clearOutputs(const builtin_interfaces::msg::Time & stamp
 {
   if (tracker_) {tracker_->reset();}
   if (selector_) {selector_->reset();}
+  if (!active_) {return;}
   vision_msgs::msg::Detection2DArray empty;
   empty.header = last_header_;
   empty.header.stamp = stamp;

@@ -11,8 +11,8 @@
 ### 底盘指令的生命周期
 
 - `ChassisNode` 仅在控制循环运行时接收速度和夹爪指令。停用节点时调用 `ChassisSession::shutdownSafe()`，清除速度、待发夹爪命令及重试状态。已经发给下位机的动作无法通过清空队列撤回。
-- `VelocityArbiter` 在急停或禁用时清空遥控和自主速度，忽略期间收到的速度。恢复后等待新指令。平移速度按两轴达到目标所需时间的较大值同步插值，角速度单独限加速度。
-- `ChassisSession` 按请求 ID 匹配夹爪回执，停用后保留 ID 计数器。未受理时每隔 50 ms 重发，含首次最多发送 3 次。Idle 不算受理，Moving 停止重发并等待终态，命令超时后另留 500 ms 接收反馈。
+- `VelocityArbiter` 在急停或禁用时清空遥控和自主速度，忽略期间收到的速度，恢复后等待新指令。平移速度采用 **2D 矢量加加速度限幅 S 曲线**（`max_jerk_linear_mps3`），角速度采用 1D S 曲线（`max_jerk_wz_rad_s3`），并通过**防静摩擦最小启动速度补偿**（`min_linear_mps`、`min_wz_rad_s`，零速指令保持严格为零）消除低速死区。
+- `ChassisSession` 按请求 ID 匹配夹爪回执，停用后保留 ID 计数器。未受理时每隔 50 ms 重发，含首次最多发送 3 次。Idle 不算受理，Moving 停止重发并等待终态，命令超时后另留 500 ms 接收反馈；活跃夹爪事务期间忽略 `0x10` 中的滞后 `gripper_state`。同时支持 **STM32 重启检测（`stamp_ms` 回退）与时间戳冻结检测（>250 ms 无递增）**，离线时自动切回 `Disable` 并重置斜坡；POSIX 串口层禁用 `HUPCL`、开启 `ASYNC_LOW_LATENCY`，并配合 udev 规则将 FTDI `latency_timer` 设为 `1`。
 
 ## 2. ROS 2 节点与数据流
 
@@ -35,9 +35,9 @@ flowchart LR
 
 ### 2.1 模块定位
 
-- `omni_control`：`src/mission/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 50 ms 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变）；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、盲推投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
+- `omni_control`：`src/mission/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 **20 ms（50 Hz）** 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变），支持 STM32 重启/里程计跳变触发 `odom_reset`、物块闪烁宽限与 smoothstep 横向门控；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、盲推投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
 - `omni_perception`：`vision/` 负责 GStreamer NVMM 采集、TensorRT 分割与 CUDA/OpenCV 场地识别；`tracking/` 负责 OC-SORT 跟踪与 `TargetSelector` 单目标选择，并在 `TargetTrackerNode` 中同步完成，不经过额外 ROS 序列化跳转。
-- `omni_system`：`config_loader.py` 把 yaml 编译成各节点参数及 URDF xacro 参数（选择出发区和安全区、同步内场颜色并生成路线预览）；`lifecycle_manager.py` 按 `chassis_node -> detect_node -> target_tracker_node -> mission_node` 顺序激活并在退出时逆序停用清理；`console_node.py` 提供 Web 控制台（含 4 Hz JPEG 快照预览、遥测与 Lifecycle 控制）。
+- `omni_system`：`config_loader.py` 把 yaml 编译成各节点参数及 URDF xacro 参数（归一化出发区与安全区名称、按 `schema.json` 与波特率白名单/底盘 `min <= max` 校验参数、同步内场颜色，并向 `system_console_node` 同步 `departure_zone` 与 `safe_zone`）；`lifecycle_manager.py` 按 `chassis_node -> detect_node -> target_tracker_node -> mission_node` 顺序激活并在退出时逆序停用清理；`console_node.py` 提供 Web 控制台（含 4 Hz JPEG 快照预览、遥测与 Lifecycle 控制）。
 - `tools/sim/ros2_sim_harness.py` 提供路线预览、自检和 WSL2 闭环，输出 trajectory、events 与 summary。
 
 ## 3. 15 状态全向任务状态机（`OmniMissionStateMachine`）
@@ -121,7 +121,7 @@ stateDiagram-v2
 
 `first_trip_single_green` 为 true 时，首趟必须恰好一块绿；为 false 时首趟只要求至少一块绿且不能夹黑/橙，仍受单趟和总件数配额约束。`operator_clear_required` 为 false 时，启动夹爪连续失败两次会降级出发，软件锁存故障在健康保持 0.5 s 后自动恢复；为 true 时必须先清除锁存。`ClearFault` 只在 `FAULT_RECOVERY` 中接受，空闲时发送不会预存。启动夹爪失败后的第一次抓取会先确认张开。`match_duration_s` 为 180.0：离开 `IDLE` 后的 180 s 比赛时钟，到时直接 `MISSION_COMPLETE`。时钟、单趟件数、拾取预算、投放总件数是四件不同的事。
 
-配置文件是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量]` 列表。`compile_node_params` 发给 `mission_node` 的 ROS 参数名包括 `max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`。
+配置文件是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量]` 列表。`schema.json` 校验包含 `match.safe_zone`、`arena.safe_zones.{red,blue}.safe_zone_standoff_xy_yaw_deg` 在内的必填项。`compile_node_params` 发给 `mission_node` 的 ROS 参数名包括 `max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`，发给 `chassis_node` 的参数包含 `min_linear_mps`、`min_wz_rad_s`、`max_jerk_linear_mps3`、`max_jerk_wz_rad_s3` 等平滑与防静摩擦参数。
 
 ## 6. 闭环运行边界
 

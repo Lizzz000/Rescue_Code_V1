@@ -82,37 +82,39 @@ inline BlueDetour planBlueDetour(
     return plan;
   }
 
+  const double pass_along = std::min(length, nearest_along + clearance_m);
   double side = nearest_lateral > 0.0 ? -1.0 : 1.0;
-  auto build_via = [&](double dir) {
-    const double via_lat = nearest_lateral + dir * clearance_m;
-    return std::pair<double, double>{
-      robot_pose.x_m + vx * via_lat,
-      robot_pose.y_m + vy * via_lat};
+  auto inside_arena = [&](double x, double y) {
+    return !std::isfinite(arena_half_extent_m) || arena_half_extent_m <= 0.0 ||
+           (std::fabs(x) <= arena_half_extent_m && std::fabs(y) <= arena_half_extent_m);
   };
-  auto [sx, sy] = build_via(side);
-  if (std::isfinite(arena_half_extent_m) && arena_half_extent_m > 0.0 &&
-    (std::fabs(sx) > arena_half_extent_m || std::fabs(sy) > arena_half_extent_m))
-  {
-    const auto [alt_x, alt_y] = build_via(-side);
-    if (std::fabs(alt_x) <= arena_half_extent_m && std::fabs(alt_y) <= arena_half_extent_m) {
-      side = -side;
+  auto build_pair = [&](double dir) {
+    const double via_lat = nearest_lateral + dir * clearance_m;
+    const Pose2D step{
+      robot_pose.x_m + vx * via_lat,
+      robot_pose.y_m + vy * via_lat,
+      goal_yaw,
+      true
+    };
+    const Pose2D pass{
+      robot_pose.x_m + ux * pass_along + vx * via_lat,
+      robot_pose.y_m + uy * pass_along + vy * via_lat,
+      goal_yaw,
+      true
+    };
+    return std::pair<Pose2D, Pose2D>{step, pass};
+  };
+  auto [step_pt, pass_pt] = build_pair(side);
+  if (!inside_arena(step_pt.x_m, step_pt.y_m) || !inside_arena(pass_pt.x_m, pass_pt.y_m)) {
+    const auto [alt_step, alt_pass] = build_pair(-side);
+    if (inside_arena(alt_step.x_m, alt_step.y_m) && inside_arena(alt_pass.x_m, alt_pass.y_m)) {
+      step_pt = alt_step;
+      pass_pt = alt_pass;
     }
   }
-  const double via_lateral = nearest_lateral + side * clearance_m;
-  const double pass_along = std::min(length, nearest_along + clearance_m);
   plan.active = true;
-  plan.side_step = {
-    robot_pose.x_m + vx * via_lateral,
-    robot_pose.y_m + vy * via_lateral,
-    goal_yaw,
-    true
-  };
-  plan.pass = {
-    robot_pose.x_m + ux * pass_along + vx * via_lateral,
-    robot_pose.y_m + uy * pass_along + vy * via_lateral,
-    goal_yaw,
-    true
-  };
+  plan.side_step = step_pt;
+  plan.pass = pass_pt;
   return plan;
 }
 

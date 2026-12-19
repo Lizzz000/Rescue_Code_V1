@@ -1,4 +1,4 @@
-"""3-DOF non-spam teleop lease state for 3-wheel omnidirectional chassis."""
+"""三自由度全向底盘遥控租约状态机（防持续发零帧与断连失控）。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,6 +21,7 @@ class VelocityCommand:
     wz: float = 0.0
 
 
+# 遥控指令状态：维护租约有效期与松开后的短时零速制动突发。
 class TeleopState:
     def __init__(
         self,

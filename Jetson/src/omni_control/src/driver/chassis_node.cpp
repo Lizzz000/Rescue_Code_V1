@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <omni_interfaces/common/ros/ros.hpp>
@@ -20,6 +21,7 @@ using omni_control_driver::PosixSerialPort;
 using omni_control_driver::SessionConfig;
 using omni_control_driver::Stm32Telemetry;
 
+// 底盘节点实现：读取并校验必填参数，以 100 Hz 驱动串口会话并发布遥测。
 ChassisNode::ChassisNode(const rclcpp::NodeOptions & options)
 : rclcpp_lifecycle::LifecycleNode("chassis_node", options)
 {
@@ -35,21 +37,49 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
   try {
     SessionConfig cfg;
     cfg.device = rescue::declareRequired<std::string>(*this, "serial_device");
-    cfg.baudrate = static_cast<std::uint32_t>(rescue::declareRequired<int>(*this, "baudrate"));
+    const int baudrate = rescue::declareRequired<int>(*this, "baudrate");
+    if (baudrate <= 0) {
+      throw rescue::ConfigurationError("baudrate must be positive");
+    }
+    cfg.baudrate = static_cast<std::uint32_t>(baudrate);
     publish_odom_tf_ = rescue::declareRequired<bool>(*this, "publish_odom_tf");
     chassis_radius_ = rescue::declareRequired<double>(*this, "chassis_radius_m");
     wheel_radius_ = rescue::declareRequired<double>(*this, "wheel_radius_m");
     cfg.arbiter_limits.max_linear_mps = rescue::declareRequired<double>(*this, "max_linear_mps");
     cfg.arbiter_limits.max_wz_rad_s = rescue::declareRequired<double>(*this, "max_wz_rad_s");
+    cfg.arbiter_limits.min_linear_mps = rescue::declareRequired<double>(*this, "min_linear_mps");
+    cfg.arbiter_limits.min_wz_rad_s = rescue::declareRequired<double>(*this, "min_wz_rad_s");
     cfg.arbiter_limits.max_acc_vx_mps2 = rescue::declareRequired<double>(*this, "max_acc_vx_mps2");
     cfg.arbiter_limits.max_acc_vy_mps2 = rescue::declareRequired<double>(*this, "max_acc_vy_mps2");
     cfg.arbiter_limits.max_acc_wz_rad_s2 =
       rescue::declareRequired<double>(*this, "max_acc_wz_rad_s2");
-    cfg.arbiter_limits.teleop_timeout = std::chrono::milliseconds(
-      rescue::declareRequired<int>(*this, "teleop_timeout_ms"));
-    cfg.arbiter_limits.cmd_timeout = std::chrono::milliseconds(
-      rescue::declareRequired<int>(*this, "cmd_timeout_ms"));
+    cfg.arbiter_limits.max_jerk_linear_mps3 =
+      rescue::declareRequired<double>(*this, "max_jerk_linear_mps3");
+    cfg.arbiter_limits.max_jerk_wz_rad_s3 =
+      rescue::declareRequired<double>(*this, "max_jerk_wz_rad_s3");
+    const int teleop_timeout_ms = rescue::declareRequired<int>(*this, "teleop_timeout_ms");
+    const int cmd_timeout_ms = rescue::declareRequired<int>(*this, "cmd_timeout_ms");
+    cfg.arbiter_limits.teleop_timeout = std::chrono::milliseconds(teleop_timeout_ms);
+    cfg.arbiter_limits.cmd_timeout = std::chrono::milliseconds(cmd_timeout_ms);
     loop_hz_ = rescue::declareRequired<double>(*this, "loop_hz");
+
+    // 校验几何、限速、防静摩擦、加加速度与超时参数范围
+    if (!std::isfinite(chassis_radius_) || chassis_radius_ <= 0.0 ||
+      !std::isfinite(wheel_radius_) || wheel_radius_ <= 0.0 ||
+      !std::isfinite(loop_hz_) || loop_hz_ <= 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_linear_mps) || cfg.arbiter_limits.max_linear_mps < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_wz_rad_s) || cfg.arbiter_limits.max_wz_rad_s < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.min_linear_mps) || cfg.arbiter_limits.min_linear_mps < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.min_wz_rad_s) || cfg.arbiter_limits.min_wz_rad_s < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_acc_vx_mps2) || cfg.arbiter_limits.max_acc_vx_mps2 < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_acc_vy_mps2) || cfg.arbiter_limits.max_acc_vy_mps2 < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_acc_wz_rad_s2) || cfg.arbiter_limits.max_acc_wz_rad_s2 < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_jerk_linear_mps3) || cfg.arbiter_limits.max_jerk_linear_mps3 < 0.0 ||
+      !std::isfinite(cfg.arbiter_limits.max_jerk_wz_rad_s3) || cfg.arbiter_limits.max_jerk_wz_rad_s3 < 0.0 ||
+      teleop_timeout_ms <= 0 || cmd_timeout_ms <= 0)
+    {
+      throw rescue::ConfigurationError("chassis numeric parameters must be finite and in range");
+    }
 
     session_ = std::make_unique<ChassisSession>(std::make_unique<PosixSerialPort>(), cfg);
 
@@ -80,10 +110,10 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
       [this](
         const omni_interfaces::srv::SetDriveMode::Request::SharedPtr req,
         omni_interfaces::srv::SetDriveMode::Response::SharedPtr res) {
-        if (!session_) {
+        if (!session_ || !loop_timer_) {
           res->accepted = false;
           res->active_mode = 0U;
-          res->message = "not configured";
+          res->message = "chassis inactive";
           return;
         }
         if (req->mode > static_cast<std::uint8_t>(DriveMode::Estop)) {
@@ -130,9 +160,9 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
       [this](
         const std_srvs::srv::Trigger::Request::SharedPtr,
         std_srvs::srv::Trigger::Response::SharedPtr res) {
-        if (!session_) {
+        if (!session_ || !loop_timer_) {
           res->success = false;
-          res->message = "not configured";
+          res->message = "chassis inactive";
           return;
         }
         session_->requestClearWatchdog();
@@ -170,6 +200,11 @@ ChassisNode::CallbackReturn ChassisNode::on_deactivate(const rclcpp_lifecycle::S
   if (session_) {
     session_->shutdownSafe();
   }
+  wheel_pos_rad_ = {{0.0, 0.0, 0.0}};
+  last_wheel_vel_ = {{0.0, 0.0, 0.0}};
+  last_stamp_ms_ = 0U;
+  has_stamp_ = false;
+  tick_count_ = 0U;
   RCLCPP_INFO(get_logger(), "chassis_node deactivated");
   return rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
 }
@@ -204,6 +239,11 @@ void ChassisNode::releaseResources()
   imu_pub_.reset();
   joint_pub_.reset();
   telemetry_pub_.reset();
+  wheel_pos_rad_ = {{0.0, 0.0, 0.0}};
+  last_wheel_vel_ = {{0.0, 0.0, 0.0}};
+  last_stamp_ms_ = 0U;
+  has_stamp_ = false;
+  tick_count_ = 0U;
 }
 
 void ChassisNode::onControlTick()
@@ -212,21 +252,43 @@ void ChassisNode::onControlTick()
     return;
   }
   const bool was_online = session_->linkOnline();
-  bool published_this_tick = false;
+  std::optional<Stm32Telemetry> latest_tick_tlm;
+  bool got_gripper_ack = false;
   session_->step(
     ChassisSession::Clock::now(),
-    [this, &published_this_tick](const Stm32Telemetry & st) {
-      publishTelemetry(st);
-      published_this_tick = true;
+    [this, &latest_tick_tlm](const Stm32Telemetry & st) {
+      updateWheelOdometry(st);
+      latest_tick_tlm = st;
     },
-    [this](const GripperAck &) {
-      publishSnapshot();
+    [&got_gripper_ack](const GripperAck &) {
+      got_gripper_ack = true;
     });
 
-  const bool lost_link = was_online && !session_->linkOnline();
-  if (lost_link || (!published_this_tick && (++tick_count_ % 20U) == 0U)) {
-    publishSnapshot();
+  if (latest_tick_tlm.has_value()) {
+    publishTelemetry(*latest_tick_tlm);
+  } else {
+    const bool lost_link = was_online && !session_->linkOnline();
+    if (got_gripper_ack || lost_link || (++tick_count_ % 20U) == 0U) {
+      publishSnapshot();
+    }
   }
+}
+
+void ChassisNode::updateWheelOdometry(const Stm32Telemetry & st)
+{
+  last_wheel_vel_ = ChassisSession::wheelVelocitiesRadS(
+    st.vx_mps, st.vy_mps, st.wz_rad_s, chassis_radius_, wheel_radius_);
+  if (has_stamp_) {
+    const std::int32_t dt_ms = static_cast<std::int32_t>(st.stamp_ms - last_stamp_ms_);
+    if (dt_ms > 0 && dt_ms < 200) {
+      const double dt_s = static_cast<double>(dt_ms) * 1e-3;
+      for (std::size_t i = 0U; i < 3U; ++i) {
+        wheel_pos_rad_[i] += last_wheel_vel_[i] * dt_s;
+      }
+    }
+  }
+  last_stamp_ms_ = st.stamp_ms;
+  has_stamp_ = true;
 }
 
 void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
@@ -292,26 +354,12 @@ void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
     imu_pub_->publish(imu);
   }
 
-  const auto wheel_vel = ChassisSession::wheelVelocitiesRadS(
-    st.vx_mps, st.vy_mps, st.wz_rad_s, chassis_radius_, wheel_radius_);
-  if (has_stamp_) {
-    const std::uint32_t dt_ms = st.stamp_ms - last_stamp_ms_;
-    if (dt_ms > 0U && dt_ms < 200U) {
-      const double dt_s = static_cast<double>(dt_ms) * 1e-3;
-      for (std::size_t i = 0U; i < 3U; ++i) {
-        wheel_pos_rad_[i] += wheel_vel[i] * dt_s;
-      }
-    }
-  }
-  last_stamp_ms_ = st.stamp_ms;
-  has_stamp_ = true;
-
   if (joint_pub_ && joint_pub_->is_activated()) {
     sensor_msgs::msg::JointState js;
     js.header.stamp = stamp;
     js.name = {"wheel_front_joint", "wheel_left_joint", "wheel_right_joint"};
     js.position = {wheel_pos_rad_[0], wheel_pos_rad_[1], wheel_pos_rad_[2]};
-    js.velocity = {wheel_vel[0], wheel_vel[1], wheel_vel[2]};
+    js.velocity = {last_wheel_vel_[0], last_wheel_vel_[1], last_wheel_vel_[2]};
     joint_pub_->publish(js);
   }
 

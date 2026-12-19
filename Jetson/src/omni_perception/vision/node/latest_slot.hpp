@@ -45,7 +45,7 @@ public:
     }
   }
 
-  // stop() 是永久关闭，没有恢复入口；需要重启时应由调用方重新创建邮箱。
+  // stop() 关闭邮箱并唤醒等待者；需要重启时由所有者在全部线程 join 后显式调用 reopen()。
   void stop()
   {
     std::shared_ptr<T> retired;
@@ -55,6 +55,16 @@ public:
       retired.swap(slot_);
     }
     cv_.notify_all();
+  }
+
+  void reopen()
+  {
+    std::shared_ptr<T> retired;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      retired.swap(slot_);
+      stopped_ = false;
+    }
   }
 
   /// 累计覆盖未消费载荷的次数；用于观察消费端是否落后，不等于成功处理帧数。

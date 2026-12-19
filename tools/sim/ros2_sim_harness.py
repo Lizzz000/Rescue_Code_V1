@@ -2,7 +2,7 @@
 """2027 场地闭环仿真。
 
 --self-test 只使用 Python 标准库，在 Windows 上也不导入 rclpy / PyYAML。
---ros2-closed-loop 在 Linux/WSL2 上拉起 mock_stm32 pty、四个 C++ 节点和本进程里的 ArenaSimNode。
+--ros2-closed-loop 在 Linux/WSL2 上拉起 mock_stm32 pty、三个 C++ 节点和本进程里的 ArenaSimNode。
 --gazebo 用 Gazebo Sim 的平面运动和位姿反馈运行同一闭环，--gui 同时显示场地。
 """
 from __future__ import annotations
@@ -868,7 +868,8 @@ class ArenaWorld:
                 self.first_search_rotation_rad += abs(wz) * dt
                 self.first_search_turn_rad += wz * dt
             if self.gazebo is not None and self.gazebo.wheel_geometry:
-                self.observe_physical_blocks(self.gazebo.blocks)
+                _, block_positions = self.gazebo.snapshot_state()
+                self.observe_physical_blocks(block_positions)
             else:
                 self._scatter(dt)
                 self._separate_robot()
@@ -1499,7 +1500,7 @@ def run_self_test() -> None:
 
 
 def run_closed_loop(args) -> int:
-    """只在这条路径导入 rclpy。失败时 finally 里关掉 mock 和四个 C++ 进程。"""
+    """只在这条路径导入 rclpy。失败时 finally 里关掉 mock 和三个 C++ 进程。"""
     procs = []
     node = None
     rclpy_mod = None
@@ -1563,7 +1564,7 @@ def run_closed_loop(args) -> int:
         env = os.environ.copy()
         env['ROS_DOMAIN_ID'] = str(30 + (os.getpid() % 50))
         env['ROS_LOCALHOST_ONLY'] = '1'
-        # ArenaSimNode 与四个 C++ 子进程必须在同一 DDS 域，rclpy.init() 读的是当前进程环境。
+        # ArenaSimNode 与三个 C++ 子进程必须在同一 DDS 域，rclpy.init() 读的是当前进程环境。
         os.environ['ROS_DOMAIN_ID'] = env['ROS_DOMAIN_ID']
         os.environ['ROS_LOCALHOST_ONLY'] = '1'
         popen_kwargs = {'start_new_session': True} if os.name != 'nt' else {}
@@ -1920,7 +1921,8 @@ def run_closed_loop(args) -> int:
                     sim_time_s, _ = gazebo.snapshot_state()
                     sim_elapsed = sim_time_s - self.gazebo_start_s
                     self.summary['gazebo_elapsed_s'] = round(sim_elapsed, 3)
-                    self.summary['gazebo_real_time_factor'] = round(sim_elapsed / (time.monotonic() - self.started), 4)
+                    self.summary['gazebo_real_time_factor'] = round(
+                        sim_elapsed / max(1e-9, time.monotonic() - self.started), 4)
                 self.exit_code = 0 if passed else 1
 
             def _tick(self) -> None:
@@ -2016,7 +2018,7 @@ def parse_args(argv):
     parser.add_argument('--vision-bin', default='Jetson/build/gazebo_vision/gazebo_vision')
     parser.add_argument('--gui', action='store_true', help='Show the Gazebo field (implies --gazebo)')
     parser.add_argument('--zone', default='', help='1..4, zone_1..zone_4 or alias (default: robot.yaml)')
-    parser.add_argument('--safe-zone', default='', choices=('auto', 'red', 'blue'))
+    parser.add_argument('--safe-zone', default='', choices=('', 'auto', 'red', 'blue'))
     parser.add_argument('--preview', action='store_true', help='Show effective routes without ROS or hardware')
     parser.add_argument('--min-deliveries', type=int, default=3)
     parser.add_argument('--full-match', action='store_true', help='Wait for MISSION_COMPLETE before scoring')

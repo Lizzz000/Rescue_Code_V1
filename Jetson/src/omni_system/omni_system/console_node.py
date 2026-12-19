@@ -57,6 +57,7 @@ class OmniConsoleNode(Node):
         port = int(self.declare_parameter('web_port', 8092).value)
         open_deg = float(self.declare_parameter('gripper_open_deg', 0.0).value)
         close_deg = float(self.declare_parameter('gripper_close_deg', -50.0).value)
+        self._gripper_timeout_ms = int(self.declare_parameter('gripper_cmd_timeout_ms', 1500).value)
         max_linear = float(self.declare_parameter('max_linear_mps', 0.80).value)
         max_wz = float(self.declare_parameter('max_wz_rad_s', 3.50).value)
 
@@ -80,7 +81,10 @@ class OmniConsoleNode(Node):
             gripper_close_deg=close_deg,
         )
 
-        self.web.update_telemetry({'safe_zone': self.declare_parameter('safe_zone', '').value})
+        self.web.update_telemetry({
+            'departure_zone': str(self.declare_parameter('departure_zone', '').value),
+            'safe_zone': str(self.declare_parameter('safe_zone', '').value),
+        })
         self.recent_steps = deque(maxlen=6)
         self.create_subscription(ChassisTelemetry, '/chassis/telemetry', self._on_telemetry, 10)
         transient_qos = QoSProfile(
@@ -218,7 +222,7 @@ class OmniConsoleNode(Node):
         req = GripperCommand.Request()
         req.action = int(action)
         req.target_deg = float(target_deg)
-        req.timeout_ms = 1500
+        req.timeout_ms = self._gripper_timeout_ms
         self._attach_result_logger(self.gripper_client.call_async(req), 'gripper')
 
     def _call_clear_wd(self) -> None:

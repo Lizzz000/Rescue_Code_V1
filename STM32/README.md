@@ -39,7 +39,7 @@ STM32/
 
 ## 4. 最小 App 循环
 
-`chassis_core.h` 已包含正逆运动学、中点里程计、250 ms 看门狗和 3 帧 `DISABLE` 解锁。CubeMX 工程只需在 1 kHz 任务里对接编码器、IMU 和串口 DMA：
+`chassis_core.h` 已包含正逆运动学、中点里程计、250 ms 看门狗和 3 帧 `DISABLE` 解锁，并提供 `ChassisCore_SetGyroCalibration`（同时校准航向积分与 `0x10` 的 `gyro_z_mradps` 零偏/死区）、`min_wheel_mmps`（默认 `0.0f`，三轮等比例防静摩擦最小启动速度补偿且零速保持严格为零）、`max_wheel_mmps`（三轮等比例去饱和）和 `ChassisCore_SetMotorFault`（置位 `CHASSIS_FLAG_MOTOR_FAULT` `bit 3` 并立即输出零速）。CubeMX 工程只需在 1 kHz 任务里对接编码器、IMU 和串口 DMA：
 
 ```c
 #include "chassis_core.h"
@@ -55,11 +55,11 @@ void App_Init(void)
 void App_OnUartBytes(const uint8_t *bytes, size_t len, uint32_t now_ms)
 {
     /* 契约要求：所有 ChassisCore_* 调用必须串行化（同一任务或临界区）；
-     * UartDma_Send 必须在返回前将 bytes 拷贝进 BSP 发送环形缓冲区，不可直接挂接调用者栈/结构体指针。 */
+     * ChassisHal_UartDmaSend 必须在返回前将 bytes 拷贝进 BSP 发送环形缓冲区，不可直接挂接调用者栈/结构体指针。 */
     ChassisCore_OnRxBytes(&g_core, bytes, len, now_ms);
     if (g_core.tx_len > 0U) {
-        UartDma_Send(g_core.tx_frame, g_core.tx_len); /* 即时 0x11 */
-        g_core.tx_len = 0U;
+        size_t sent = ChassisHal_UartDmaSend(g_core.tx_frame, g_core.tx_len); /* 即时 0x11 */
+        ChassisCore_ConsumeTx(&g_core, sent);
     }
     Motor_SetWheelSpeed(g_core.cmd_wheel_mmps);
 }
@@ -73,8 +73,8 @@ void App_Tick1kHz(uint32_t now_ms)
     ChassisCore_Tick1kHz(&g_core, now_ms, wheel_mmps, imu_ready, gyro_z);
     Motor_SetWheelSpeed(g_core.cmd_wheel_mmps);
     if (g_core.tx_len > 0U) {
-        UartDma_Send(g_core.tx_frame, g_core.tx_len); /* 夹爪超时终态 0x11 */
-        g_core.tx_len = 0U;
+        size_t sent = ChassisHal_UartDmaSend(g_core.tx_frame, g_core.tx_len); /* 夹爪超时终态 0x11 */
+        ChassisCore_ConsumeTx(&g_core, sent);
     }
 }
 
@@ -83,8 +83,8 @@ void App_OnGripperDone(uint8_t terminal_status, int16_t pos_01deg)
     /* 到位传 CHASSIS_GRIPPER_REACHED，夹住物块堵转传 CHASSIS_GRIPPER_STALLED */
     ChassisCore_CompleteGripper(&g_core, terminal_status, pos_01deg);
     if (g_core.tx_len > 0U) {
-        UartDma_Send(g_core.tx_frame, g_core.tx_len);
-        g_core.tx_len = 0U;
+        size_t sent = ChassisHal_UartDmaSend(g_core.tx_frame, g_core.tx_len);
+        ChassisCore_ConsumeTx(&g_core, sent);
     }
 }
 
@@ -92,7 +92,7 @@ void App_Tick100Hz(uint32_t now_ms)
 {
     uint8_t frame[40];
     size_t len = ChassisCore_BuildTelemetryFrame(&g_core, now_ms, frame);
-    UartDma_Send(frame, len);
+    ChassisHal_UartDmaSend(frame, len);
 }
 ```
 

@@ -9,6 +9,7 @@
 namespace omni_control_driver
 {
 
+// 底盘使能模式（失能 / 使能 / 急停抱闸）。
 enum class ChassisMode : std::uint8_t
 {
   Disable = 0U,
@@ -16,6 +17,7 @@ enum class ChassisMode : std::uint8_t
   EstopBrake = 2U
 };
 
+// 夹爪动作指令枚举。
 enum class GripperAction : std::uint8_t
 {
   Stop = 0U,
@@ -24,6 +26,7 @@ enum class GripperAction : std::uint8_t
   Reset = 3U
 };
 
+// 夹爪执行状态枚举。
 enum class GripperState : std::uint8_t
 {
   Idle = 0U,
@@ -51,6 +54,7 @@ struct GripperCmd
   std::uint16_t timeout_ms{1500U};
 };
 
+// STM32 上行遥测数据结构（里程计、IMU、电压与故障标志）。
 struct Stm32Telemetry
 {
   std::uint32_t stamp_ms{0U};
@@ -77,6 +81,7 @@ struct GripperAck
   double gripper_pos_deg{0.0};
 };
 
+// 底盘二进制协议编解码器（v2，消息 ID 0x01/0x02/0x10/0x11）。
 class ChassisProtocol
 {
 public:
@@ -140,6 +145,9 @@ public:
     out.watchdog_latched = (flags & kFlagWatchdog) != 0U;
     out.imu_ready = (flags & kFlagImuReady) != 0U;
     out.motor_fault = (flags & kFlagMotorFault) != 0U;
+    if (d[27] > static_cast<std::uint8_t>(GripperState::Rejected)) {
+      return false;
+    }
     out.gripper_state = static_cast<GripperState>(d[27]);
     return true;
   }
@@ -150,6 +158,9 @@ public:
       return false;
     }
     const auto * d = frame.payload.data();
+    if (d[4] > static_cast<std::uint8_t>(GripperState::Rejected)) {
+      return false;
+    }
     out.req_id = readU32(d);
     out.status = static_cast<GripperState>(d[4]);
     out.gripper_pos_deg = static_cast<double>(readI16(d + 5)) * 0.1;

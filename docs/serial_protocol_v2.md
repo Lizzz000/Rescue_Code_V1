@@ -1,6 +1,6 @@
 # STM32 串口通信协议 v2（三轮全向）
 
-物理层：USB 转串口（CH340 / CP2102N / FT232），**`921600 bps, 8N1`**。
+物理层：USB 转串口（CH340 / CP2102N / FT232），**`921600 bps, 8N1`**。Linux POSIX 串口端禁用 `HUPCL` 并开启 `ASYNC_LOW_LATENCY`，配合 `99-omni-chassis.rules` 将 FTDI `latency_timer` 设为 `1`。
 C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[chassis_protocol.h](../STM32/Interface/chassis_protocol.h)、[chassis_hal_hooks.h](../STM32/Interface/chassis_hal_hooks.h)。
 
 ## 1. 帧格式
@@ -18,7 +18,9 @@ C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[cha
 | `0x10` | STM32 → Jetson | 28 B | `<IiihhhhhHhBB` | `stamp_ms`, `odom_x_mm`, `odom_y_mm`, `yaw_mrad`, `vx_mmps`, `vy_mmps`, `wz_mradps`, `gyro_z_mradps`, `battery_mv`, `gripper_pos_01deg`, `flags`, `gripper_state` |
 | `0x11` | STM32 → Jetson | 7 B | `<IBh` | `req_id`, `status(0=IDLE,1=MOVING,2=REACHED,3=STALLED,4=TIMEOUT,5=REJECTED)`, `gripper_pos_01deg` |
 
-本次连接收到有效 `0x10` 后驱动才报告 `link_online`。串口断开或连续 250 ms 没有有效遥测时离线。夹爪回执不延长在线时间。IMU 未就绪时清除就绪标志，底盘改用轮速积分，驱动暂停发布 IMU 消息。
+`0x10` 状态位 `flags` 定义：`bit0 = ENABLED`、`bit1 = WATCHDOG_LATCHED`、`bit2 = IMU_READY`、`bit3 = MOTOR_FAULT`；IMU 就绪时 `gyro_z_mradps` 上报经零偏校准与死区滤波后的角速度。
+
+本次连接收到有效 `0x10` 后驱动才报告 `link_online`。串口断开、连续 250 ms 没有有效遥测、**`stamp_ms` 回退（STM32 重启）**或 **`stamp_ms` 连续超过 250 ms 无递增（时间戳冻结）**时判定离线并切回 `Disable`。夹爪回执不延长在线时间，且活跃 `0x02` 事务期间忽略 `0x10` 中滞后的 `gripper_state`。IMU 未就绪时清除就绪标志，底盘改用轮速积分，驱动暂停发布 IMU 消息。
 
 同一夹爪请求在首次执行后 200 ms 内重传，且编号、动作、目标角和有效超时相同，STM32 只补发当前回执，不重启动作和计时。
 

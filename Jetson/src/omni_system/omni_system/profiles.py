@@ -1,4 +1,4 @@
-"""Role, profile, composable plugin, and lifecycle order definitions for Rescue_omni."""
+"""Rescue_omni 运行档案、可组合组件插件与生命周期启动顺序定义。"""
 
 PROFILES = {
     'observe': ('vision', 'tracker'),
