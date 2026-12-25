@@ -199,10 +199,10 @@ def main() -> int:
         return 1
     skipped: list[str] = []
 
-    # 0. Verify STM32/ contains zero .c implementation files
-    stm32_c_files = list((REPO_ROOT / 'STM32').rglob('*.c'))
-    assert not stm32_c_files, f'Unexpected .c files in STM32/: {stm32_c_files}'
-    print('[OK] STM32/ contains 0 .c files (interface contract only)')
+    # 0. Verify STM32/Interface/ contains zero .c implementation files (pure C99 contract)
+    stm32_interface_c_files = list((REPO_ROOT / 'STM32' / 'Interface').rglob('*.c'))
+    assert not stm32_interface_c_files, f'Unexpected .c files in STM32/Interface/: {stm32_interface_c_files}'
+    print('[OK] STM32/Interface/ contains 0 .c files (interface contract only)')
     _check_cmake_sources()
 
     with tempfile.TemporaryDirectory(prefix='omni_host_tests_') as tmp:
@@ -232,6 +232,21 @@ def main() -> int:
             '-lm',
         ], env)
         _run([str(c99_exe)], env)
+
+        # 2b. C99 DM-H3510 official motor driver & controller host test
+        dm_exe = tmp_dir / 'test_dm_h3510_protocol.exe'
+        _run([
+            gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
+            '-DDM_MOTOR_HOST_TEST',
+            '-I', '../STM32/bsp/boards',
+            '-I', '../STM32/application',
+            '../STM32/application/dm_motor_drv.c',
+            '../STM32/application/dm_motor_ctrl.c',
+            '../tools/protocol/test_dm_h3510_protocol.c',
+            '-o', str(dm_exe),
+            '-lm',
+        ], env)
+        _run([str(dm_exe)], env)
 
         # 3. omni_control driver host tests
         mission_sources = [
