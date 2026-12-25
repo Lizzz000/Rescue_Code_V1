@@ -11,11 +11,9 @@ match:
   active_departure_zone: left_red
   safe_zone: auto  # auto 随出发区，red 为 -X，blue 为 +X。切换时同步视觉内场颜色。
   auto_start: true
-  max_supply_count: 12
-  max_total_deliveries: 16
+  # 启动后连续搬运至暂停。仅限制夹爪一次容纳的物块数量。
   max_targets_per_trip: 3
   operator_clear_required: false
-  match_duration_s: 180.0
   first_trip_single_green: true
 
 # ==================== 2. 赛场全局坐标与各出发区档案 ====================
@@ -67,7 +65,6 @@ gripper:
   grasp_advance_speed_mps: 0.18
   grasp_advance_duration_s: 0.12
   roi:
-    enabled: true
     xywh_norm: [0.35, 0.66, 0.30, 0.32]
     # 闭爪后块心相对底盘中心的前向范围和左右半宽。实车按夹持位置标定。
     forward_range_m: [0.08, 0.20]
@@ -83,16 +80,17 @@ gripper:
     turn_away_deg: 45.0
     strafe_speed_mps: 0.18
 
-# ==================== 5. 安全区半区投放、盲推、后退重对准与里程计校准 ====================
+# ==================== 5. 安全区半区投放、视觉接近、后退重对准与里程计校准 ====================
 drop:
   whole_target_xy: [0.5077, 0.3250]
   left_half_target_xy: [0.5000, 0.3400]
   right_half_target_xy: [0.5000, 0.3400]
   zone_align_tol_xy: [0.020, 0.012]
   zone_align_confirm_frames: 2
+  zone_parallel_tol_deg: 2.0  # 车头横边与安全区横边平行的最大偏差
   zone_align_timeout_s: 4.0
-  blind_push_speed_mps: 0.25
-  blind_push_duration_s: 1.00
+  release_speed_mps: 0.25
+  release_advance_m: 0.25  # 从半区停靠点向前的目标距离，由视觉测量到位
   retreat_speed_mps: 0.25
   retreat_duration_s: 1.10
   realign_update_yaw: false
@@ -110,6 +108,8 @@ control:
     clearance_m: 0.25  # 车心到块心的期望间距，包含车身与物块半径
     lookahead_m: 1.20
     min_confidence: 0.25
+  command_delay_s: 0.040  # 自动导航预留的指令延迟，实车按串口到执行的测量值调整
+  load_boost_limit: 0.10  # 持物稳态平移补偿比例上限，0 关闭补偿
   nav_kp_xy: 1.40
   nav_max_speed_mps: 0.50
   nav_kp_yaw: 2.20
@@ -125,8 +125,7 @@ control:
   # 对准时按车心到停靠点的地面距离调速，增益单位为 1/s。
   servo_kp_zone: 2.20
   servo_max_zone_mps: 0.30
-  servo_kp_cargo_x: 0.65
-  servo_kp_cargo_y: 0.60
+  servo_kp_cargo: 1.80  # 按物块与夹取目标的车体系距离调速，单位 1/s。
   servo_max_cargo_mps: 0.35
   scan_wz_rad_s: 0.45
   scan_half_sector_deg: 75.0

@@ -30,13 +30,16 @@
       <button onclick="post('/api/drive_mode', {mode: 2})">AUTO</button>
       <button onclick="post('/api/drive_mode', {mode: 1})">TELEOP_ONLY</button>
       <button onclick="post('/api/drive_mode', {mode: 0})">DISABLE</button>
-      <button class="danger" onclick="post('/api/drive_mode', {mode: 3})">ESTOP</button><br>
-      <button onclick="post('/api/gripper', {action: 1, target_deg: gripperOpenDeg})">张开夹爪</button>
-      <button onclick="post('/api/gripper', {action: 2, target_deg: gripperCloseDeg})">闭合夹爪</button>
+      <button class="danger" onclick="estop()">ESTOP</button>
+      <button class="warn" onclick="clearEstop()">解除急停</button>
+      <p>解除后底盘保持 DISABLE。恢复自主任务需选择 AUTO，再点击 START。手动操作需选择 TELEOP_ONLY。</p>
+      <button disabled class="manual" onclick="post('/api/gripper', {action: 1, target_deg: gripperOpenDeg})">张开夹爪</button>
+      <button disabled class="manual" onclick="post('/api/gripper', {action: 2, target_deg: gripperCloseDeg})">闭合夹爪</button>
       <button onclick="post('/api/clear_watchdog', {})">解除看门狗</button>
     </div>
     <div class="card">
-      <h3>任务控制 (WASD 平移, Q/E 旋转)</h3>
+      <h3>任务控制</h3>
+      <p id="manual-status">等待底盘状态</p>
       <button onclick="post('/api/mission', {command: 1})">START</button>
       <button onclick="post('/api/mission', {command: 2})">PAUSE</button>
       <button onclick="post('/api/mission', {command: 3})">RESET</button>
@@ -93,6 +96,16 @@
     };
     const held = new Set();
     let repeatTimer = null;
+    let manualEnabled = false;
+
+    function setManualEnabled(enabled) {
+      manualEnabled = enabled;
+      if (!enabled && held.size) stopAll();
+      document.querySelectorAll('.manual').forEach(button => button.disabled = !enabled);
+      document.getElementById('manual-status').textContent = enabled
+        ? '手动调试可用，WASD 平移，Q/E 旋转'
+        : '手动调试需底盘在线并切换到 TELEOP_ONLY';
+    }
 
     function sendHeld() {
       let vx = 0, vy = 0, wz = 0;
@@ -123,8 +136,19 @@
       post('/api/release', {});
     }
 
+    function estop() {
+      stopAll();
+      post('/api/drive_mode', {mode: 3});
+    }
+
+    function clearEstop() {
+      if (!window.confirm('确认现场安全并解除急停？解除后底盘保持禁用。')) return;
+      stopAll();
+      post('/api/clear_estop', {});
+    }
+
     window.addEventListener('keydown', (e) => {
-      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (!manualEnabled || e.ctrlKey || e.altKey || e.metaKey) return;
       if (!keyMap[e.code] || e.repeat) return;
       held.add(e.code);
       sendHeld();
@@ -137,8 +161,43 @@
       else sendHeld();
     });
     window.addEventListener('blur', stopAll);
+    let previewUrl = null;
+    function showPreview(url) {
+      const preview = document.getElementById('preview');
+      if (url) preview.src = url;
+      else preview.removeAttribute('src');
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = url;
+    }
+
+    let previewRequest = null;
+    async function refreshPreview() {
+      if (document.hidden || previewRequest) return;
+      const ctrl = new AbortController();
+      previewRequest = ctrl;
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      try {
+        const image = await fetch('/api/preview.jpg', { signal: ctrl.signal, cache: 'no-store' });
+        if (image.ok && image.status !== 204) {
+          const blob = await image.blob();
+          if (!document.hidden && !ctrl.signal.aborted) showPreview(URL.createObjectURL(blob));
+        } else {
+          showPreview(null);
+        }
+      } catch (_err) {
+        showPreview(null);
+      } finally {
+        clearTimeout(timer);
+        previewRequest = null;
+      }
+    }
+
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) stopAll();
+      if (document.hidden) {
+        stopAll();
+        if (previewRequest) previewRequest.abort();
+        showPreview(null);
+      }
     });
 
     let polling = false;
@@ -151,6 +210,7 @@
         const res = await fetch('/api/status', { signal: ctrl.signal });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const {recent_steps = [], ...status} = await res.json();
+        setManualEnabled(status.manual_enabled === true);
         document.getElementById('offline-banner').style.display = 'none';
         if (typeof status.gripper_open_deg === 'number') gripperOpenDeg = status.gripper_open_deg;
         if (typeof status.gripper_close_deg === 'number') gripperCloseDeg = status.gripper_close_deg;
@@ -176,10 +236,11 @@
         }
         document.getElementById('vision').textContent = vision;
         document.getElementById('status').textContent = JSON.stringify(status, null, 2);
-        if (status.has_preview && !document.hidden) {
-          document.getElementById('preview').src = '/api/preview.jpg?t=' + Date.now();
-        }
+        refreshPreview();
       } catch (_err) {
+        setManualEnabled(false);
+        if (previewRequest) previewRequest.abort();
+        showPreview(null);
         document.getElementById('offline-banner').style.display = 'block';
       } finally {
         clearTimeout(timer);

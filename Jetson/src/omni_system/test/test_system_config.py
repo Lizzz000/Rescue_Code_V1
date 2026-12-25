@@ -10,9 +10,10 @@ sys.path.insert(0, str(ROOT))
 
 from omni_system.config_loader import (
     ConfigError,
-    _minimal_yaml_load,
+    load_yaml,
     compile_node_params,
     load_and_validate,
+    validate_baudrate,
 )
 from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PROFILES
 
@@ -37,6 +38,57 @@ def test_system_config() -> None:
     params = compile_node_params(cfg, workspace_root=SRC.parent)
     assert params['chassis_node']['baudrate'] == 921600
     assert params['mission_node']['auto_start'] is True
+    for removed in ('match_duration_s', 'max_total_deliveries', 'max_supply_count'):
+        assert removed not in cfg['match']
+        assert removed not in params['mission_node']
+        assert removed not in params['target_tracker_node']
+        cfg['match'][removed] = 5
+        try:
+            compile_node_params(cfg)
+        except ConfigError as exc:
+            assert removed in str(exc)
+        else:
+            raise AssertionError(f'legacy stop condition {removed} ignored')
+        del cfg['match'][removed]
+    for group, key, value in (
+        (cfg['drop'], 'blind_push_duration_s', 1.0),
+        (cfg['drop'], 'blind_push_speed_mps', 0.25),
+        (cfg['drop'], 'zone_align_timeout_s', 0.0),
+        (cfg['drop'], 'zone_align_confirm_frames', 0),
+        (cfg['drop'], 'zone_align_confirm_frames', 1.5),
+        (cfg['drop'], 'release_advance_m', 0.0),
+        (cfg['drop'], 'release_speed_mps', 0.0),
+        (cfg['control'], 'servo_kp_cargo_x', 0.65),
+        (cfg['control'], 'servo_kp_cargo_y', 0.60),
+        (cfg['gripper']['roi'], 'enabled', False),
+        (cfg['control'], 'cargo_lateral_gate_norm', 0.0),
+        (cfg['control'], 'servo_kp_cargo', 0.0),
+    ):
+        original = dict(group)
+        group[key] = value
+        try:
+            compile_node_params(cfg)
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError(f'invalid setting {key} accepted')
+        group.clear()
+        group.update(original)
+    assert math.isclose(params['mission_node']['servo_kp_cargo'], 1.8)
+    assert 'supply_class_ids' not in params['target_tracker_node']
+    assert params['mission_node']['max_targets_per_trip'] == 3
+    assert math.isclose(params['mission_node']['zone_parallel_tol_rad'], math.radians(2))
+    assert params['mission_node']['command_delay_s'] == 0.04
+    assert params['mission_node']['load_boost_limit'] == 0.10
+    for name in ('command_delay_s', 'load_boost_limit'):
+        for invalid in (-0.01, 0.16, float('nan')):
+            bad = load_and_validate(ROOT / 'config' / 'robot.yaml')
+            bad['control'][name] = invalid
+            try:
+                compile_node_params(bad)
+            except ConfigError:
+                continue
+            raise AssertionError(f'invalid {name} accepted')
     assert params['mission_node']['image_width'] == 1920
     assert params['system_console_node']['gripper_cmd_timeout_ms'] == 1500
     assert Path(params['detect_node']['seg_model_path']).is_absolute()
@@ -53,8 +105,12 @@ def test_system_config() -> None:
 
     expected_tracker = _extract_required_keys(
         SRC / 'omni_perception' / 'tracking' / 'node' / 'target_tracker_node.cpp')
+    shared_geometry = (SRC / 'omni_interfaces/common/ros/ros.hpp').read_text(encoding='utf-8')
+    projection_keys = set(re.findall(r'declareRequired<double>\(node, "([^"]+)"', shared_geometry))
+    expected_tracker |= projection_keys
     missing_tracker = expected_tracker - set(params['target_tracker_node'])
     assert not missing_tracker, f'Missing target_tracker_node params: {sorted(missing_tracker)}'
+    assert expected_tracker | {'candidate_class_ids', 'candidate_class_points'} == set(params['target_tracker_node'])
 
     expected_chassis = _extract_required_keys(
         SRC / 'omni_control' / 'src' / 'driver' / 'chassis_node.cpp')
@@ -66,6 +122,7 @@ def test_system_config() -> None:
 
     expected_mission = _extract_required_keys(
         SRC / 'omni_control' / 'src' / 'mission' / 'node' / 'mission_node.cpp')
+    expected_mission |= projection_keys
     mission_keys = set(params['mission_node'])
     missing_mission = expected_mission - mission_keys
     extra_mission = mission_keys - expected_mission
@@ -113,19 +170,18 @@ def _empty_lists(value, found: list) -> None:
             _empty_lists(item, found)
 
 
-def test_departure_zones_without_pyyaml() -> None:
+def test_departure_zones() -> None:
     yaml_path = ROOT / 'config' / 'robot.yaml'
-    minimal = _minimal_yaml_load(yaml_path)
-    assert minimal['match']['active_departure_zone'] == 'left_red'
-    assert len(minimal['gripper']['roi']['xywh_norm']) == 4
     cfg = load_and_validate(yaml_path, ROOT / 'config' / 'schema.json')
+    assert cfg['match']['active_departure_zone'] == 'left_red'
+    assert len(cfg['gripper']['roi']['xywh_norm']) == 4
     expected = {
         'zone_1': ('left_red', -1.35, 1.35, -45, False),
         'zone_2': ('right_red', -1.35, -1.35, 45, False),
         'zone_3': ('right_blue', 1.35, 1.35, -135, True),
         'zone_4': ('left_blue', 1.35, -1.35, 135, True),
     }
-    assert set(minimal['arena']['departure_zones']) == set(expected)
+    assert set(cfg['arena']['departure_zones']) == set(expected)
     for name, (alias, x, y, yaw, blue) in expected.items():
         zone = compile_node_params(cfg, departure_zone_override=name)
         named = compile_node_params(cfg, departure_zone_override=alias)
@@ -185,6 +241,7 @@ def test_gripper_projection() -> None:
     camera = cfg['camera']['projection']
     camera['intrinsics_px'] = [810, 815, 970, 545]
     camera['pitch_deg'] = 35.0
+    camera['position_m'] = [0.12, -0.01, 0.29]
     cfg['gripper']['roi']['forward_range_m'] = [0.07, 0.18]
     cfg['control']['blue_avoid']['enabled'] = False
     cfg['shared']['image'] = {'width': 1280, 'height': 720}
@@ -193,12 +250,55 @@ def test_gripper_projection() -> None:
     assert compiled['detect_node']['camera_width'] == mission['image_width'] == 1280
     assert compiled['detect_node']['camera_height'] == compiled['target_tracker_node']['image_height'] == 720
     assert mission['camera_fy_px'] == 815
+    assert mission['camera_z_m'] == 0.29
+    for key in ('camera_fx_px', 'camera_fy_px', 'camera_cx_px', 'camera_cy_px',
+                'camera_z_m', 'camera_pitch_rad'):
+        assert compiled['detect_node'][key] == mission[key] == compiled['target_tracker_node'][key], key
+    for key in ('camera_y_m', 'cargo_target_x', 'cargo_target_y', 'cargo_align_tol_y',
+                'gripper_roi_x_max_m', 'gripper_roi_half_width_m', 'cargo_lateral_gate_norm',
+                'roi_x', 'roi_y', 'roi_w', 'roi_h',
+                'max_targets_per_trip', 'first_trip_single_green', 'orange_class_id'):
+        assert compiled['target_tracker_node'][key] == mission[key], key
     assert math.isclose(mission['camera_pitch_rad'], math.radians(35))
     assert mission['gripper_roi_x_max_m'] == 0.18
     assert mission['blue_avoid_enabled'] is False
 
 
-def test_minimal_yaml_quoted_hash_and_commas() -> None:
+def test_autonomy_startup_contract() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    cfg['match']['auto_start'] = False
+    cfg['camera'].update(width=1920, height=1080)
+    nodes = compile_node_params(cfg)
+    assert nodes['mission_node']['auto_start'] is False
+    assert nodes['system_console_node']['teleop_profile'] is False
+    assert compile_node_params(cfg, profile='teleop')['system_console_node']['teleop_profile'] is True
+
+    for group, key, value, name in (
+        (cfg['match'], 'auto_start', 'false', 'match.auto_start'),
+        (cfg['scatter'], 'enabled', 'false', 'scatter.enabled'),
+        (cfg['camera'], 'width', 960, 'camera.width'),
+        (cfg['camera'], 'height', 540, 'camera.height'),
+        (cfg['shared']['image'], 'width', 0, 'shared.image.width'),
+        (cfg['shared']['image'], 'height', 720.5, 'shared.image.height'),
+        (cfg['vision']['detect'], 'publish_field_results', False, 'publish_field_results'),
+        (cfg['vision']['detect'], 'task', 'seg', 'vision.detect.task'),
+        (cfg['vision']['detect'], 'task', 'field', 'vision.detect.task'),
+    ):
+        original = group[key]
+        group[key] = value
+        try:
+            compile_node_params(cfg)
+        except ConfigError as exc:
+            assert name in str(exc), str(exc)
+        else:
+            raise AssertionError(f'invalid autonomy setting accepted: {name}={value!r}')
+        group[key] = original
+
+    cfg['vision']['detect'].update(task='seg', publish_field_results=False)
+    assert compile_node_params(cfg, profile='observe')['detect_node']['task'] == 'seg'
+
+
+def test_yaml_quoted_hash_and_commas() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         sample = Path(tmp) / 'sample.yaml'
         sample.write_text(
@@ -206,7 +306,7 @@ def test_minimal_yaml_quoted_hash_and_commas() -> None:
             'items: ["a,b", \'c # d\', 42]\n',
             encoding='utf-8',
         )
-        parsed = _minimal_yaml_load(sample)
+        parsed = load_yaml(sample)
         assert parsed['label'] == 'foo # bar'
         assert parsed['items'] == ['a,b', 'c # d', 42]
 
@@ -242,11 +342,126 @@ def test_zone_normalization_and_param_validation() -> None:
         assert 'min_linear_mps' in str(exc)
 
 
+def test_console_serial_params() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    cfg['serial']['teleop_timeout_ms'] = 180
+    assert 'reset_timeout_s' not in cfg['tracking']['select']
+    assert 'active_task_topic' not in cfg['tracking']['select']
+    nodes = compile_node_params(cfg, safe_zone_override='Blue')
+    assert nodes['system_console_node']['teleop_timeout_ms'] == 180
+    assert nodes['chassis_node']['teleop_timeout_ms'] == 180
+    assert nodes['system_console_node']['safe_zone'] == 'blue'
+    assert validate_baudrate('921600') == 921600
+    for value in ('abc', '12345', -1, 115200.5):
+        try:
+            validate_baudrate(value)
+        except ConfigError:
+            continue
+        raise AssertionError(f'invalid baudrate {value} accepted')
+
+
+def test_lifecycle_timeouts() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    with tempfile.TemporaryDirectory() as tmp:
+        empty = Path(tmp) / 'robot.yaml'
+        empty.write_text('version: 1\n', encoding='utf-8')
+        try:
+            load_and_validate(empty, ROOT / 'config' / 'schema.json')
+        except ConfigError as exc:
+            assert 'lifecycle.configure_timeout_s' in str(exc)
+        else:
+            raise AssertionError('schema accepted missing lifecycle timeouts')
+    defaults = compile_node_params(cfg)['lifecycle_manager_node']
+    assert defaults['configure_timeout_s'] == 30.0 and defaults['service_timeout_s'] == 5.0
+    cfg['lifecycle'].update(configure_timeout_s=42.0, service_timeout_s=3.0)
+    custom = compile_node_params(cfg)['lifecycle_manager_node']
+    assert custom['configure_timeout_s'] == 42.0 and custom['service_timeout_s'] == 3.0
+    for key in ('configure_timeout_s', 'service_timeout_s'):
+        for value in (0, -1, True, float('inf')):
+            cfg['lifecycle'][key] = value
+            try:
+                compile_node_params(cfg)
+            except ConfigError as exc:
+                assert key in str(exc)
+            else:
+                raise AssertionError(f'invalid {key} accepted')
+        cfg['lifecycle'][key] = defaults[key]
+
+
+def test_integer_roi_and_class_validation() -> None:
+    def assert_rejected(mutate, expected_fragment: str) -> None:
+        cfg = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
+        mutate(cfg)
+        try:
+            compile_node_params(cfg)
+        except ConfigError as exc:
+            assert expected_fragment in str(exc), f'Expected {expected_fragment!r} in {str(exc)!r}'
+        else:
+            raise AssertionError(f'Expected ConfigError containing {expected_fragment!r}')
+
+    # Valid boundary cases must still pass
+    cfg_zero_cap = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
+    cfg_zero_cap['match']['max_targets_per_trip'] = 0
+    cfg_zero_cap['gripper']['roi']['confirm_frames'] = 2
+    cfg_zero_cap['gripper']['roi']['min_pass_frames'] = 2
+    cfg_zero_cap['control']['cargo_align_confirm_frames'] = 1
+    cfg_zero_cap['shared']['candidate_class_points'] = [0.0, 5.0, 10.0]
+    compiled_ok = compile_node_params(cfg_zero_cap)
+    assert compiled_ok['mission_node']['max_targets_per_trip'] == 0
+    assert compiled_ok['mission_node']['roi_min_pass_frames'] == 2
+    assert compiled_ok['mission_node']['cargo_align_confirm_frames'] == 1
+    assert compiled_ok['target_tracker_node']['candidate_class_points'] == [0.0, 5.0, 10.0]
+
+    # match.max_targets_per_trip: reject negative, bool, float, overflow
+    for bad in (-1, True, False, 2.5, 2.0, 0x80000000):
+        assert_rejected(lambda c, v=bad: c['match'].__setitem__('max_targets_per_trip', v), 'max_targets_per_trip')
+
+    # gripper.roi.xywh_norm width & height must be strictly positive
+    assert_rejected(lambda c: c['gripper']['roi'].__setitem__('xywh_norm', [0.35, 0.66, 0.0, 0.32]), 'gripper.roi.width')
+    assert_rejected(lambda c: c['gripper']['roi'].__setitem__('xywh_norm', [0.35, 0.66, -0.1, 0.32]), 'gripper.roi.width')
+    assert_rejected(lambda c: c['gripper']['roi'].__setitem__('xywh_norm', [0.35, 0.66, 0.30, 0.0]), 'gripper.roi.height')
+    assert_rejected(lambda c: c['gripper']['roi'].__setitem__('xywh_norm', [0.35, 0.66, 0.30, -0.2]), 'gripper.roi.height')
+
+    # gripper.roi confirm_frames / min_pass_frames: 1 <= min_pass_frames <= confirm_frames, non-bool ints
+    for bad in (0, -1, True, 2.5):
+        assert_rejected(lambda c, v=bad: c['gripper']['roi'].__setitem__('confirm_frames', v), 'confirm_frames')
+        assert_rejected(lambda c, v=bad: c['gripper']['roi'].__setitem__('min_pass_frames', v), 'min_pass_frames')
+    assert_rejected(
+        lambda c: c['gripper']['roi'].update({'confirm_frames': 2, 'min_pass_frames': 3}),
+        'min_pass_frames',
+    )
+
+    # control.cargo_align_confirm_frames: non-bool int >= 1
+    for bad in (0, -1, True, 1.5):
+        assert_rejected(lambda c, v=bad: c['control'].__setitem__('cargo_align_confirm_frames', v), 'cargo_align_confirm_frames')
+
+    # shared.classes: distinct non-negative integers, blue excluded from candidate_ids, green included
+    assert_rejected(lambda c: c['shared']['classes'].__setitem__('green', -1), 'shared.classes.green')
+    assert_rejected(lambda c: c['shared']['classes'].__setitem__('blue', True), 'shared.classes.blue')
+    assert_rejected(lambda c: c['shared']['classes'].__setitem__('orange', 0), 'distinct')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_ids', [0, 1, 2]), 'blue')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_ids', [2, 3, 2]), 'duplicates')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_ids', [2, 3]), 'green')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_ids', [True, 2, 3]), 'candidate_ids')
+
+    # shared.candidate_class_points: length parity & finite non-negative numbers
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', [5.0, 10.0]), 'length')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', [5.0, -1.0, 15.0]), 'candidate_class_points')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', [5.0, float('nan'), 15.0]), 'candidate_class_points')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', [5.0, float('inf'), 15.0]), 'candidate_class_points')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', [5.0, True, 15.0]), 'candidate_class_points')
+    assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', []), 'empty list')
+
+
 if __name__ == '__main__':
+    test_autonomy_startup_contract()
+    test_console_serial_params()
+    test_lifecycle_timeouts()
     test_system_config()
-    test_departure_zones_without_pyyaml()
+    test_integer_roi_and_class_validation()
+    test_departure_zones()
     test_safe_zone_selection()
     test_gripper_projection()
-    test_minimal_yaml_quoted_hash_and_commas()
+    test_yaml_quoted_hash_and_commas()
     test_zone_normalization_and_param_validation()
     print('test_system_config PASSED')

@@ -4,11 +4,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <variant>
@@ -20,11 +18,14 @@
 #include "node/stage_gate.hpp"
 #include "node/worker_group.hpp"
 #include "runtime/frame_rate_limiter.hpp"
+#include "runtime/nvmm_lifetime.hpp"
+#include "runtime/runtime_log.hpp"
 
 // 两条发布路径共享只读 BGR；NVMM 只放在推理专用包装里，避免 raw_slot_ 占用表面。
 struct DetectFrame
 {
-  cv::Mat image;
+  cv::Mat image;  // 纯分割帧可为空。
+  bool preview{false};
   std::int64_t stamp_ns{0};
   std::uint64_t sequence{0};
   std::uint64_t generation{0};
@@ -34,14 +35,11 @@ struct DetectFrame
 class DetectRuntime
 {
 public:
-  enum class Log
-  {
-    Info, Reopening, OpenFailed, ReadFailed, InferenceFailed, ResultPublishFailed, RawPublishFailed
-  };
+  using Log = RuntimeLog::Event;
   struct Ports
   {
     std::function<std::int64_t()> source_now;
-    std::function<bool()> wants_raw, wants_mask;
+    std::function<bool()> wants_raw, wants_mask, wants_processed, take_preview;
     std::function<bool(const DetectFrame &, const SegRun &)> publish_seg;
     std::function<bool(const DetectFrame &, const FieldResult &)> publish_field;
     std::function<void(const DetectFrame &)> publish_raw;
@@ -94,8 +92,6 @@ private:
   void resultLoop();
   void wakeWaiters();
   void clearPendingFrames();
-  std::shared_ptr<void> trackNvmm(std::shared_ptr<void> raw);
-  void waitNvmmIdle();
   bool frameIsCurrent(const DetectFrame & frame, int task_bit) const;
   bool segActive() const;
   bool fieldActive() const;
@@ -107,15 +103,20 @@ private:
   double raw_max_fps_{0.0};
   struct InferenceFrame
   {
-    std::shared_ptr<const DetectFrame> frame;
-    mutable std::shared_ptr<void> nvmm;
+    InferenceFrame(
+      DetectFrame image, NvmmLifetime & lifetime, std::shared_ptr<void> surface)
+    : frame(std::move(image)), nvmm(lifetime, std::move(surface)) {}
+
+    DetectFrame frame;
+    NvmmLifetime::Lease nvmm;
   };
-  LatestSlot<const InferenceFrame> inference_slot_;
+  NvmmLifetime nvmm_;
+  LatestSlot<InferenceFrame> inference_slot_;
   LatestSlot<const DetectFrame> raw_slot_;
   // 邮箱只整体替换已完成的结果及其实际输入帧。
   struct CompletedFrame
   {
-    std::shared_ptr<const DetectFrame> frame;
+    DetectFrame frame;
     std::variant<SegRun, FieldResult> result;
   };
   LatestSlot<const CompletedFrame> result_slot_;
@@ -129,10 +130,5 @@ private:
   std::atomic<std::uint64_t> seg_skipped_{0}, field_skipped_{0};
 
   StageGate stage_;
-  // 跟踪在途 NvBufSurface 引用计数；重连关管线前等待 active_nvmm_ 归零，避免锁覆盖 CPU 后处理。
-  std::mutex nvmm_mutex_;
-  std::condition_variable nvmm_cv_;
-  std::size_t active_nvmm_{0};
   WorkerGroup workers_;
-  FrameRateLimiter raw_limiter_;
 };

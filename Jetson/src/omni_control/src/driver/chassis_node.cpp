@@ -83,6 +83,8 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
 
     session_ = std::make_unique<ChassisSession>(std::make_unique<PosixSerialPort>(), cfg);
 
+    session_->setDriveMode(operator_mode_);
+
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/odom", 20);
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("/imu/chassis", 50);
     joint_pub_ = create_publisher<sensor_msgs::msg::JointState>("/joint_states", 20);
@@ -94,7 +96,7 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
 
     auto bind_twist = [this](const std::string & topic, CommandSource src) {
       return create_subscription<geometry_msgs::msg::Twist>(
-        topic, rclcpp::QoS(10),
+        topic, rclcpp::QoS(src == CommandSource::Autonomy ? 1 : 10),
         [this, src](const geometry_msgs::msg::Twist::SharedPtr msg) {
           if (session_ && loop_timer_) {
             session_->updateTwist(
@@ -105,27 +107,36 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
     teleop_sub_ = bind_twist("/cmd_vel/teleop", CommandSource::Teleop);
     autonomy_sub_ = bind_twist("/cmd_vel/autonomy", CommandSource::Autonomy);
 
-    mode_srv_ = create_service<omni_interfaces::srv::SetDriveMode>(
-      "/chassis/set_drive_mode",
-      [this](
-        const omni_interfaces::srv::SetDriveMode::Request::SharedPtr req,
-        omni_interfaces::srv::SetDriveMode::Response::SharedPtr res) {
-        if (!session_ || !loop_timer_) {
-          res->accepted = false;
-          res->active_mode = 0U;
-          res->message = "chassis inactive";
-          return;
-        }
-        if (req->mode > static_cast<std::uint8_t>(DriveMode::Estop)) {
-          res->accepted = false;
-          res->active_mode = static_cast<std::uint8_t>(session_->driveMode());
-          res->message = "invalid drive mode";
-          return;
-        }
-        session_->setDriveMode(static_cast<DriveMode>(req->mode));
-        res->accepted = true;
-        res->active_mode = static_cast<std::uint8_t>(session_->driveMode());
-        res->message = "ok";
+    using ModeService = omni_interfaces::srv::SetDriveMode;
+    const auto bind_mode = [this](const char * name, bool manual) {
+        return create_service<ModeService>(name,
+          [this, manual](const ModeService::Request::SharedPtr req, ModeService::Response::SharedPtr res) {
+            if (!session_ || !loop_timer_) {
+              res->accepted = false;
+              res->message = "chassis inactive";
+              return;
+            }
+            if (req->mode > static_cast<std::uint8_t>(DriveMode::Estop)) {
+              res->accepted = false;
+              res->message = "invalid drive mode";
+            } else {
+              const auto mode = static_cast<DriveMode>(req->mode);
+              res->accepted = manual ? session_->setDriveMode(mode) : session_->requestMissionMode(mode);
+              res->message = res->accepted ? "ok" : "operator override or estop latched";
+            }
+            res->active_mode = static_cast<std::uint8_t>(session_->driveMode());
+            if (manual && res->accepted) {publishSnapshot();}
+          });
+      };
+    mode_srv_ = bind_mode("/chassis/set_drive_mode", true);
+    mission_mode_srv_ = bind_mode("/chassis/request_mission_mode", false);
+    clear_estop_srv_ = create_service<std_srvs::srv::Trigger>(
+      "/chassis/clear_estop",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+        std_srvs::srv::Trigger::Response::SharedPtr res) {
+        res->success = session_ && loop_timer_ && session_->clearEstop();
+        if (res->success) {publishSnapshot();}
+        res->message = res->success ? "estop cleared, drive disabled" : "inactive or not in estop";
       });
 
     gripper_srv_ = create_service<omni_interfaces::srv::GripperCommand>(
@@ -152,7 +163,7 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
           ChassisSession::Clock::now());
         res->accepted = (req_id != 0U);
         res->req_id = req_id;
-        res->message = res->accepted ? "queued" : "invalid target_deg";
+        res->message = res->accepted ? "queued" : "link offline, estop latched or invalid target_deg";
       });
 
     clear_wd_srv_ = create_service<std_srvs::srv::Trigger>(
@@ -163,6 +174,11 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
         if (!session_ || !loop_timer_) {
           res->success = false;
           res->message = "chassis inactive";
+          return;
+        }
+        if (session_->driveMode() == DriveMode::Estop) {
+          res->success = false;
+          res->message = "estop latched";
           return;
         }
         session_->requestClearWatchdog();
@@ -226,10 +242,13 @@ void ChassisNode::releaseResources()
 {
   loop_timer_.reset();
   if (session_) {
+    operator_mode_ = session_->operatorOverride() ? session_->driveMode() : DriveMode::Auto;
     session_->shutdownSafe();
     session_.reset();
   }
   mode_srv_.reset();
+  mission_mode_srv_.reset();
+  clear_estop_srv_.reset();
   gripper_srv_.reset();
   clear_wd_srv_.reset();
   teleop_sub_.reset();
@@ -394,6 +413,7 @@ void ChassisNode::publishSnapshot()
   msg.imu_ready = st.imu_ready;
   msg.motor_fault = st.motor_fault;
   msg.drive_mode = static_cast<std::uint8_t>(stats.drive_mode);
+  msg.operator_override = session_->operatorOverride();
   msg.active_source = static_cast<std::uint8_t>(stats.active_source);
   msg.link_online = stats.link_online;
   msg.baudrate = stats.baudrate;

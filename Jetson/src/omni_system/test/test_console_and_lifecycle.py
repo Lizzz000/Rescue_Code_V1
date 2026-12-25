@@ -2,7 +2,10 @@ import json
 import math
 import sys
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -20,7 +23,8 @@ from omni_system.lifecycle_manager import (
     TRANSITION_CONFIGURE,
     TRANSITION_DEACTIVATE,
 )
-from omni_system.teleop_state import TeleopState
+from omni_system.console_node import OmniConsoleNode
+from omni_system.teleop_state import DriveMode, TeleopState
 from omni_system.web_server import ConsoleWebServer
 
 
@@ -46,14 +50,42 @@ def test_teleop_state_lease_and_clamp() -> None:
     assert teleop.sample_to_publish(10.7) is None
 
 
+def test_drive_mode_lease_release() -> None:
+    node = object.__new__(OmniConsoleNode)
+    node.teleop = TeleopState(lease_s=0.08)
+    node.web = SimpleNamespace(update_telemetry=lambda _: None)
+    errors = []
+    node._report_action_error = errors.append
+    pending = []
+    future = SimpleNamespace(add_done_callback=pending.append)
+    node.mode_client = SimpleNamespace(service_is_ready=lambda: True, call_async=lambda _: future)
+    with patch('omni_system.console_node.SetDriveMode', SimpleNamespace(Request=SimpleNamespace)):
+        for mode, accepted in ((DriveMode.AUTO, False), (DriveMode.TELEOP_ONLY, True),
+                               (DriveMode.AUTO, True), (DriveMode.DISABLED, True)):
+            now = time.monotonic()
+            cmd = node.teleop.set_command(0.4, 0, 0, now)
+            node._call_drive_mode(mode)
+            assert node.teleop.sample_to_publish(now) == cmd
+            pending.pop()(SimpleNamespace(result=lambda: SimpleNamespace(accepted=accepted)))
+            released = accepted and mode != DriveMode.TELEOP_ONLY
+            assert node.teleop.sample_to_publish(now).vx == (0.0 if released else cmd.vx)
+    assert len(errors) == 1
+    node.teleop.set_command(0.4, 0, 0, 1.0)
+    assert node.teleop.sample_to_publish(1.09).vx == 0
+
+
 def test_web_server_validation_and_actions() -> None:
-    teleop = TeleopState()
+    teleop = TeleopState(lease_s=10.0, stop_burst_s=10.0)
     srv = ConsoleWebServer(teleop, ROOT / 'web', port=0, gripper_open_deg=5.0, gripper_close_deg=-45.0)
     srv.start()
     try:
         base = f'http://127.0.0.1:{srv.port}'
+        srv.update_telemetry({'battery_v': float('nan'), 'odom': {'x': float('inf')},
+                              'steps': [1, {'y': -float('inf')}]})
         with urlopen(f'{base}/api/status', timeout=2.0) as resp:
             status = json.loads(resp.read().decode('utf-8'))
+            assert status['battery_v'] is None and status['odom']['x'] is None
+            assert status['steps'] == [1, {'y': None}]
             assert status['gripper_open_deg'] == 5.0
             assert status['gripper_close_deg'] == -45.0
 
@@ -74,6 +106,10 @@ def test_web_server_validation_and_actions() -> None:
 
         # Out-of-range integers & non-finite floats must be rejected with HTTP 400
         for endpoint, bad_payload in (
+            ('/api/drive_mode', {}),
+            ('/api/mission', {}),
+            ('/api/gripper', {}),
+            ('/api/lifecycle', {}),
             ('/api/drive_mode', {'mode': -1}),
             ('/api/drive_mode', {'mode': 999}),
             ('/api/gripper', {'action': 9}),
@@ -82,6 +118,20 @@ def test_web_server_validation_and_actions() -> None:
         ):
             code, _ = _post_json(f'{base}{endpoint}', bad_payload)
             assert code == 400, f'Expected 400 for {endpoint} {bad_payload}, got {code}'
+        assert srv.poll_actions() == []
+
+        # 急停及解除请求都立即清除已有遥控租约，并排入不同的 ROS 动作。
+        for endpoint, payload, action in (
+            ('/api/drive_mode', {'mode': 3}, ('drive_mode', 3)),
+            ('/api/clear_estop', {}, ('clear_estop', None)),
+        ):
+            teleop.set_command(0.4, 0.0, 0.0, time.monotonic())
+            assert teleop.sample_to_publish(time.monotonic()).vx == 0.4
+            code, body = _post_json(f'{base}{endpoint}', payload)
+            assert code == 200 and body['ok'] is True
+            assert srv.poll_actions() == [action]
+            stopped = teleop.sample_to_publish(time.monotonic())
+            assert stopped is not None and (stopped.vx, stopped.vy, stopped.wz) == (0.0, 0.0, 0.0)
 
         # NaN raw JSON rejection
         req = Request(
@@ -95,6 +145,117 @@ def test_web_server_validation_and_actions() -> None:
             raise AssertionError('NaN target_deg must return 400')
         except HTTPError as exc:
             assert exc.code == 400
+    finally:
+        srv.stop()
+
+
+def test_manual_control_requires_takeover() -> None:
+    for teleop_profile in (False, True):
+        teleop = TeleopState()
+        srv = ConsoleWebServer(teleop, ROOT / 'web', port=0, teleop_profile=teleop_profile)
+        srv.start()
+        try:
+            base = f'http://127.0.0.1:{srv.port}/api'
+            assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == 409
+            srv.update_telemetry({'link_online': True, 'drive_mode': DriveMode.AUTO})
+            expected = 200 if teleop_profile else 409
+            assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == expected
+            assert _post_json(f'{base}/gripper', {'action': 1})[0] == expected
+            if teleop_profile:
+                assert srv.poll_actions() == [('gripper', (1, 0.0))]
+            else:
+                assert teleop.sample_to_publish(time.monotonic()) is None
+                assert not srv.poll_actions()
+
+            srv.update_telemetry({'drive_mode': DriveMode.TELEOP_ONLY})
+            assert srv.snapshot_telemetry()['manual_enabled']
+            assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == 200
+            assert teleop.sample_to_publish(time.monotonic()).vx == 0.4
+            assert _post_json(f'{base}/gripper', {'action': 2})[0] == 200
+            srv.update_telemetry({'drive_mode': DriveMode.DISABLED})
+            assert not srv.poll_actions(), 'delayed gripper action survived takeover loss'
+            assert teleop.sample_to_publish(time.monotonic()).vx == 0.0
+            assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == 409
+            assert _post_json(f'{base}/release', {})[0] == 200
+            assert _post_json(f'{base}/mission', {'command': 2})[0] == 200
+            assert _post_json(f'{base}/drive_mode', {'mode': 3})[0] == 200
+            assert srv.poll_actions() == [('mission', 2), ('drive_mode', 3)]
+        finally:
+            srv.stop()
+
+
+def test_preview_subscription_demand() -> None:
+    srv = ConsoleWebServer(TeleopState(), ROOT / 'web', port=0)
+    srv.start()
+    try:
+        node = object.__new__(OmniConsoleNode)
+        node.web = srv
+        node._preview_sub = None
+        node._preview_qos = object()
+        created = []
+        destroyed = []
+
+        def subscribe(msg_type, topic, callback, qos):
+            assert topic == '/detect_node/preview'
+            assert callback == node._on_preview
+            assert qos is node._preview_qos
+            subscription = object()
+            created.append(subscription)
+            return subscription
+
+        node.create_subscription = subscribe
+        node.destroy_subscription = destroyed.append
+        base = f'http://127.0.0.1:{srv.port}'
+        now = [10.0]
+        jpeg = b'\xff\xd8\xff\xd9'
+        with patch('omni_system.web_server.time', SimpleNamespace(monotonic=lambda: now[0])):
+            # 状态轮询本身不需要图像；无人访问时也不缓存晚到的预览帧。
+            srv.update_preview_jpeg(jpeg)
+            with urlopen(f'{base}/api/status', timeout=2.0) as resp:
+                assert not json.loads(resp.read())['has_preview']
+            node._update_preview_subscription()
+            assert not created
+
+            with urlopen(f'{base}/api/preview.jpg', timeout=2.0) as resp:
+                assert resp.status == 204 and resp.headers['Cache-Control'] == 'no-store'
+            node._update_preview_subscription()
+            node._update_preview_subscription()
+            assert len(created) == 1
+            node._on_preview(SimpleNamespace(data=jpeg))
+            with urlopen(f'{base}/api/preview.jpg', timeout=2.0) as resp:
+                assert resp.status == 200 and resp.read() == jpeg
+                assert resp.headers['Cache-Control'] == 'no-store'
+            assert srv.snapshot_telemetry()['has_preview']
+
+            # 相机停止发图时，活跃页面仍可续租，但旧 JPEG 必须过期。
+            now[0] = 11.1
+            with urlopen(f'{base}/api/preview.jpg', timeout=2.0) as resp:
+                assert resp.status == 204
+            node._update_preview_subscription()
+            assert len(created) == 1 and not destroyed
+            assert not srv.snapshot_telemetry()['has_preview']
+            node._on_preview(SimpleNamespace(data=jpeg))
+
+            # 页面恢复访问恰好发生在租约过期后、ROS 下一拍前。
+            now[0] = 13.2
+            with urlopen(f'{base}/api/preview.jpg', timeout=2.0) as resp:
+                assert resp.status == 204
+            node._update_preview_subscription()
+            assert len(created) == 1 and not destroyed
+
+            # 关闭页面后订阅只销毁一次，恢复请求后重新建立。
+            now[0] = 15.3
+            node._update_preview_subscription()
+            node._update_preview_subscription()
+            assert destroyed == [created[0]]
+            srv.update_preview_jpeg(jpeg)
+            with urlopen(f'{base}/api/preview.jpg', timeout=2.0) as resp:
+                assert resp.status == 204
+            node._update_preview_subscription()
+            assert len(created) == 2
+            node._on_preview(SimpleNamespace(data=jpeg))
+            with urlopen(f'{base}/api/preview.jpg', timeout=2.0) as resp:
+                assert resp.status == 200 and resp.read() == jpeg
     finally:
         srv.stop()
 
@@ -153,8 +314,53 @@ def test_lifecycle_coordinator() -> None:
     assert published == [True]
 
 
+def test_lifecycle_transition_budgets() -> None:
+    fake = object.__new__(LifecycleManagerNode)
+    fake._timeout_s = 4.0
+    fake._configure_timeout_s = 45.0
+    fake._change_clients = {'detect_node': SimpleNamespace(
+        wait_for_service=lambda timeout_sec: timeout_sec <= 4.0,
+        call_async=lambda _: SimpleNamespace(result=lambda: SimpleNamespace(success=True)))}
+    waits = []
+    fake._await_future = lambda _, seconds, pump: waits.append((seconds, pump)) is None
+    service = SimpleNamespace(Request=lambda: SimpleNamespace(transition=SimpleNamespace()))
+    with patch('omni_system.lifecycle_manager.ChangeState', service):
+        assert fake._call_change_state('detect_node', TRANSITION_CONFIGURE)
+        assert fake._call_change_state('detect_node', TRANSITION_ACTIVATE)
+        assert fake._call_change_state('detect_node', TRANSITION_DEACTIVATE, pump=True)
+    assert waits == [(45.0, False), (4.0, False), (1.5, True)]
+
+
+def test_lifecycle_partial_failure() -> None:
+    coord = LifecycleCoordinator(['chassis_node', 'detect_node', 'mission_node'])
+    for invalid in (0, 4, 13):
+        coord.set_state('chassis_node', STATE_ACTIVE)
+        ok, msg = coord.bring_up(lambda *_: True, lambda _: invalid)
+        assert not ok and 'chassis_node' in msg and not coord.all_active()
+        assert coord.states['chassis_node'] == invalid
+
+    calls = []
+
+    def transition(name, action):
+        calls.append((name, action))
+        return (name, action) not in (
+            ('mission_node', TRANSITION_DEACTIVATE), ('detect_node', TRANSITION_CLEANUP))
+
+    ok, msg = coord.bring_down(transition, lambda _: STATE_ACTIVE)
+    assert not ok and 'mission_node' in msg and 'detect_node' in msg
+    assert ('mission_node', TRANSITION_CLEANUP) not in calls
+    assert calls[-2:] == [('chassis_node', TRANSITION_DEACTIVATE),
+                          ('chassis_node', TRANSITION_CLEANUP)]
+    assert coord.states['chassis_node'] == STATE_UNCONFIGURED
+
+
 if __name__ == '__main__':
+    test_lifecycle_transition_budgets()
+    test_lifecycle_partial_failure()
     test_teleop_state_lease_and_clamp()
+    test_drive_mode_lease_release()
     test_web_server_validation_and_actions()
+    test_manual_control_requires_takeover()
+    test_preview_subscription_demand()
     test_lifecycle_coordinator()
     print('test_console_and_lifecycle PASSED')

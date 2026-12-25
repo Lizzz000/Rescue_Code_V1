@@ -41,7 +41,6 @@ struct FitOut
   std::string reason;
   EdgeState edge_state[4] = {EdgeState::LOST, EdgeState::LOST, EdgeState::LOST, EdgeState::LOST};
   int measured_edges = 0;
-  bool used_prior_fallback = false;
 };
 
 // ---- 颜色 ----
@@ -132,6 +131,7 @@ struct VisibleHalves
 {
   std::vector<cv::Point2f> left, right, divider;
   double confidence = 0.0;
+  bool near_clipped = false;
 };
 VisibleHalves findVisibleHalves(
   const cv::Mat & lab, const cv::Mat & walls, const cv::Mat & ground, const FieldConfig & cfg);

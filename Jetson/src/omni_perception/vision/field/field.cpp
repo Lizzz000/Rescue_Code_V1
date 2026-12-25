@@ -98,7 +98,7 @@ struct FieldLocator::SearchResult
 {
   std::vector<cv::Point2f> quad;
   std::string reason, quality = "none";
-  std::string rejection;  // 所选几何的评分拒绝原因，搜索、全图回退和提交共用。
+  std::string rejection;  // 所选几何的评分拒绝原因，局部搜索、整帧测量和提交共用。
   CandidateScore score;
   EdgeState edges[4] = {EdgeState::LOST, EdgeState::LOST, EdgeState::LOST, EdgeState::LOST};
   int measured = 0;
@@ -130,7 +130,7 @@ struct FieldLocator::FrameEvidence
     ms_color += (cv::getTickCount() - start) * 1000.0 / cv::getTickFrequency();
   }
 
-  // ROI 独立分割以保留局部边界。全图定位和半区回退共用本帧的颜色与阴影证据。
+  // ROI 独立分割以保留局部边界。全图定位和半区检测共用本帧的颜色与阴影证据。
   const cv::Mat & fullPurple(const FieldConfig & config)
   {
     if (full_purple.empty()) {
@@ -354,8 +354,7 @@ FieldLocator::SearchResult FieldLocator::searchRegion(
       for (int k = 0; k < 4; ++k) {
         search_result.edges[k] = fit_result.edge_state[k];
       }
-      search_result.quality = fit_result.used_prior_fallback ? "prior_fallback" :
-        (fit_result.measured_edges == 4 ? "good" : "degraded");
+      search_result.quality = fit_result.measured_edges == 4 ? "good" : "degraded";
     }
   }
   if (tried == 0) {
@@ -392,28 +391,22 @@ FieldLocator::SearchResult FieldLocator::findCandidate(
       }
       const float ex = (scale - 1.f) * 0.5f * (x1 - x0), ey = (scale - 1.f) * 0.5f * (y1 - y0);
       // 预测可能整体移出画面；两端都裁到图内，避免倒置端点被 Rect 重排成越界正面积。
-      // 无交集得到空窗口，后续照常走全图回退；有交集时保留原外扩及整数截断结果。
+      // 无交集时用整帧测量，有交集时按原比例外扩。
       return cv::Rect(cv::Point(std::clamp(int(x0 - ex), 0, small.cols),
                                std::clamp(int(y0 - ey), 0, small.rows)),
                       cv::Point(std::clamp(int(x1 + ex), 0, small.cols),
                                 std::clamp(int(y1 + ey), 0, small.rows)));
     };
 
-  // 平时围绕预测搜索；定期全图重拟合，或 ROI 无可接受候选时退回全图，避免裁剪边缘成为假边界。
-  SearchResult roi;
+  // 跟踪窗口内没有合格测量时，扩大到整帧重测，避免把裁剪边缘当成场地边界。
   if (evidence.tracking && !force_full) {
     const cv::Rect win = window(predicted, cfg_.track_window_scale);
     if (win.width > 8 && win.height > 8 && win != cv::Rect(0, 0, small.cols, small.rows)) {
-      roi = searchRegion(evidence, small(win), cv::Point2f(float(win.x), float(win.y)));
+      auto roi = searchRegion(evidence, small(win), cv::Point2f(float(win.x), float(win.y)));
       if (!roi.quad.empty() && roi.rejection.empty()) {return roi;}
     }
   }
-  auto full = searchRegion(evidence, small, cv::Point2f(0, 0));
-  if (!full.quad.empty()) {return full;}
-  // 全图无几何时保留 ROI 的候选和评分，只补齐缺失的诊断。
-  if (roi.reason.empty()) {roi.reason = std::move(full.reason);}
-  if (roi.quality == "none") {roi.quality = std::move(full.quality);}
-  return roi;
+  return searchRegion(evidence, small, cv::Point2f(0, 0));
 }
 
 // 帧准备、状态更新与诊断输出分别处理；update() 保留整帧调用顺序。
@@ -504,6 +497,17 @@ void FieldLocator::buildOutput(
     std::vector<cv::Point2f> dst{cv::Point2f(0, 0), cv::Point2f(bs.width - 1.f, 0),
       cv::Point2f(bs.width - 1.f, bs.height - 1.f), cv::Point2f(0, bs.height - 1.f)};
     res.homography = cv::getPerspectiveTransform(res.corners, dst);
+    if (!cv::invert(res.homography, res.homography_inv) || !cv::checkRange(res.homography_inv)) {
+      clearTrackingHistory();
+      res = {};
+      res.state = state_;
+      res.quality = "none";
+      res.reason = "场地单应矩阵不可逆";
+      res.ms_resize = ms_resize;
+      res.ms_detect = ms_detect;
+      res.ms_total = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency();
+      return;
+    }
     const double outside = groundOutsideImage(res.corners, small.size(), bs, res.homography);
     res.ground_outside_image_m2 = outside *
       (cfg_.field_w_m - 2 * cfg_.wall_thickness_m) *
@@ -516,7 +520,6 @@ void FieldLocator::buildOutput(
       res.reason += completion;
     }
     cv::warpPerspective(small, res.bev, res.homography, bs);
-    cv::invert(res.homography, res.homography_inv);
     res.ms_warp = (cv::getTickCount() - t0) * 1000.0 / cv::getTickFrequency() - ms_resize -
       ms_detect;
     const auto split = detectSplitBlack(res.bev, cfg_, small, &res);
@@ -640,8 +643,12 @@ void FieldLocator::recognizeRegions(FrameEvidence & evidence, FieldResult & res)
       res.quality = "visible_half";
       res.reason = "本帧测得半区围边及黑带中线";
       res.hold_reason.clear();
-      res.measured_edges = 4;
+      res.measured_edges = halves.near_clipped ? 3 : 4;
       std::fill(std::begin(res.edge_state), std::end(res.edge_state), EdgeState::MEASURED);
+      if (halves.near_clipped) {
+        res.edge_state[2] = EdgeState::LOST;
+        res.reason = "近墙出画，按本帧远边、侧墙和黑带定位半区";
+      }
     }
   } else if (whole) {
     res.reason += (res.reason.empty() ? "" : "; ") + std::string("黑带证据不足, 只输出整区");

@@ -85,6 +85,8 @@ int main(int argc, char ** argv)
   if (argc < 3) {throw std::runtime_error("gazebo_vision MODEL.onnx LOG_DIR");}
   cv::setNumThreads(2);
   auto node = std::make_shared<rclcpp::Node>("detect_node");
+  rescue::declareRequired<int>(*node, "camera_width");
+  rescue::declareRequired<int>(*node, "camera_height");
   declareFieldParameters(*node);
   const auto config = readFieldParameters(*node);
   FieldLocator field(config);

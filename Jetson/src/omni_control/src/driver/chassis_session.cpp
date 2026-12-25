@@ -14,19 +14,65 @@ ChassisSession::ChassisSession(std::unique_ptr<SerialPort> port, SessionConfig c
 
 bool ChassisSession::setDriveMode(DriveMode mode)
 {
+  if (driveMode() == DriveMode::Estop && mode != DriveMode::Estop) {
+    return false;
+  }
+  // 人工切换控制权时，旧来源的缓存和速度斜坡不能带入新模式。
+  if (mode != driveMode()) {
+    if (mode == DriveMode::Auto || mode == DriveMode::TeleopOnly) {
+      arbiter_.clearCommands();
+    }
+    active_source_ = CommandSource::None;
+    stopGripperRetries();
+  }
+  operator_override_ = mode != DriveMode::Auto;
+  if (mode == DriveMode::Estop) {
+    unlock_burst_remaining_ = 0;
+    active_source_ = CommandSource::None;
+    gripper_ = {};
+  }
   return arbiter_.setDriveMode(mode);
+}
+
+bool ChassisSession::requestMissionMode(DriveMode mode)
+{
+  if (operator_override_ || (mode != DriveMode::Auto && mode != DriveMode::Disabled)) {
+    return false;
+  }
+  return arbiter_.setDriveMode(mode);
+}
+
+bool ChassisSession::clearEstop()
+{
+  if (driveMode() != DriveMode::Estop) {
+    return false;
+  }
+  // 保留人工接管，防止排队中的任务请求在解除后立即重新使能。
+  return arbiter_.setDriveMode(DriveMode::Disabled);
 }
 
 void ChassisSession::updateTwist(
   CommandSource source, const Twist2D & twist, Clock::time_point now)
 {
+  // 断链期间的速度不能在首帧遥测恢复时重新生效。
+  if (!linkOnline() || latest_telemetry_.watchdog_latched || latest_telemetry_.motor_fault) {
+    return;
+  }
+  if (source == CommandSource::Teleop && driveMode() == DriveMode::Auto &&
+    active_source_ != CommandSource::Teleop)
+  {
+    stopGripperRetries();
+  }
   arbiter_.updateTwist(source, twist, now);
 }
 
 std::uint32_t ChassisSession::requestGripper(
   GripperAction action, double target_deg, std::uint16_t timeout_ms, Clock::time_point now)
 {
-  if (!std::isfinite(target_deg)) {
+  if (!linkOnline() || now - *last_telemetry_rx_ >= cfg_.telemetry_timeout ||
+    latest_telemetry_.watchdog_latched || latest_telemetry_.motor_fault ||
+    driveMode() == DriveMode::Estop || !std::isfinite(target_deg))
+  {
     return 0U;
   }
   const std::uint16_t effective_timeout_ms = timeout_ms > 0U ? timeout_ms : 1500U;
@@ -38,7 +84,6 @@ std::uint32_t ChassisSession::requestGripper(
   cmd.action = action;
   cmd.target_deg = target_deg;
   cmd.timeout_ms = effective_timeout_ms;
-  const auto prev_tlm_state = latest_telemetry_.gripper_state;
   gripper_ = {};
   gripper_.command = cmd;
   gripper_.status = GripperState::Moving;
@@ -46,7 +91,6 @@ std::uint32_t ChassisSession::requestGripper(
   // 给即时 ACK 丢失后的遥测回执留 500 ms。
   gripper_.deadline = now + std::chrono::milliseconds(effective_timeout_ms + 500);
   gripper_.attempts_left = 3;
-  gripper_.prev_telemetry_state = prev_tlm_state;
   return cmd.req_id;
 }
 
@@ -62,7 +106,8 @@ void ChassisSession::shutdownSafe()
 {
   if (port_ && port_->isOpen()) {
     VelocityCmd disable{};
-    disable.mode = ChassisMode::Disable;
+    disable.mode = driveMode() == DriveMode::Estop ?
+      ChassisMode::EstopBrake : ChassisMode::Disable;
     for (int i = 0; i < 2; ++i) {
       disable.seq = static_cast<std::uint16_t>(i + 1);
       sendBytes(ChassisProtocol::encodeVelocity(disable));
@@ -109,6 +154,7 @@ bool ChassisSession::sendBytes(const std::vector<std::uint8_t> & bytes)
     return true;
   } else if (res == SerialPort::IoResult::Failed) {
     last_error_ = err;
+    gripper_ = {};
     port_->close();
   }
   return false;
@@ -123,6 +169,8 @@ void ChassisSession::step(
     return;
   }
   if (!port_->isOpen()) {
+    gripper_ = {};
+    arbiter_.clearCommands();
     last_telemetry_rx_.reset();
     if (!reconnect_attempted_ || (now - last_reconnect_try_) >= cfg_.reconnect_interval) {
       reconnect_attempted_ = true;
@@ -147,11 +195,14 @@ void ChassisSession::step(
 
   // 只有本次连接收到的有效 0x10 能证明位姿仍然可用，夹爪回执不续期。
   if (last_telemetry_rx_ && now - *last_telemetry_rx_ >= cfg_.telemetry_timeout) {
+    gripper_ = {};
+    arbiter_.clearCommands();
     last_telemetry_rx_.reset();
   }
   std::array<std::uint8_t, 512> rx_buf{};
   constexpr double kPi = 3.14159265358979323846;
-  for (int i = 0; i < 16; ++i) {
+  bool rebooted = false;
+  for (int i = 0; i < 16 && !rebooted; ++i) {
     std::size_t n = 0U;
     std::string err;
     const auto res = port_->readSome(rx_buf.data(), rx_buf.size(), n, err);
@@ -160,6 +211,7 @@ void ChassisSession::step(
     }
     if (res == SerialPort::IoResult::Failed) {
       last_error_ = err;
+      gripper_ = {};
       port_->close();
       return;
     }
@@ -171,38 +223,46 @@ void ChassisSession::step(
           if (std::fabs(st.yaw_rad) > 3.2) {
             st.yaw_rad = std::remainder(st.yaw_rad, 2.0 * kPi);
           }
-          if (st.stamp_ms != 0U && has_stm32_stamp_ && last_stm32_stamp_ms_ != 0U) {
-            const std::int32_t dt_ms = static_cast<std::int32_t>(st.stamp_ms - last_stm32_stamp_ms_);
-            if (dt_ms < -50) {
-              last_error_ = "stm32 timestamp reset detected";
-              arbiter_.resetRamp();
-              last_stm32_stamp_ms_ = st.stamp_ms;
-              last_stamp_advance_time_ = now;
-              last_telemetry_rx_ = now;
-            } else if (dt_ms > 0) {
-              if (last_error_ == "stm32 telemetry timestamp frozen") {
-                last_error_.clear();
-              }
-              last_stm32_stamp_ms_ = st.stamp_ms;
-              last_stamp_advance_time_ = now;
-              last_telemetry_rx_ = now;
-            } else if ((now - last_stamp_advance_time_) < cfg_.telemetry_timeout) {
-              last_telemetry_rx_ = now;
-            } else {
-              last_telemetry_rx_.reset();
-              last_error_ = "stm32 telemetry timestamp frozen";
-              continue;
-            }
-          } else {
-            last_telemetry_rx_ = now;
+          // 使用模 2^32 的差区分正常回绕和重启。零也是有效时间戳。
+          const auto dt_ms = static_cast<std::int32_t>(st.stamp_ms - last_stm32_stamp_ms_);
+          if (has_stm32_stamp_ && (dt_ms < -50 || (dt_ms < 0 && st.stamp_ms == 0U))) {
+            last_error_ = "stm32 timestamp reset detected";
+            arbiter_.clearCommands();
+            gripper_ = {};
+            last_telemetry_rx_.reset();
             last_stm32_stamp_ms_ = st.stamp_ms;
-            has_stm32_stamp_ = (st.stamp_ms != 0U);
             last_stamp_advance_time_ = now;
+            latest_telemetry_ = st;
+            rebooted = true;
+            // 至少发一拍 Disable，再接受新启动周期的递增遥测。
+            break;
+          }
+          if (has_stm32_stamp_ && dt_ms <= 0) {
+            if (now - last_stamp_advance_time_ >= cfg_.telemetry_timeout) {
+              last_telemetry_rx_.reset();
+              gripper_ = {};
+              last_error_ = "stm32 telemetry timestamp frozen";
+            }
+            continue;
+          } else {
+            if (last_error_ == "stm32 telemetry timestamp frozen" ||
+              last_error_ == "stm32 timestamp reset detected")
+            {
+              last_error_.clear();
+            }
+            last_stm32_stamp_ms_ = st.stamp_ms;
+            has_stm32_stamp_ = true;
+            last_stamp_advance_time_ = now;
+            last_telemetry_rx_ = now;
           }
           const bool allow_unlock = arbiter_.driveMode() == DriveMode::Auto ||
             arbiter_.driveMode() == DriveMode::TeleopOnly;
+          if (st.watchdog_latched || st.motor_fault) {
+            // 恢复时必须等新的控制指令，不能把故障前的速度继续送进下位机。
+            arbiter_.clearCommands();
+            stopGripperRetries();
+          }
           if (st.watchdog_latched && allow_unlock) {
-            arbiter_.resetRamp();
             if (!prev_watchdog_latched_ ||
               (unlock_burst_remaining_ == 0 &&
               (now - last_unlock_attempt_) >= std::chrono::milliseconds(250)))
@@ -214,7 +274,7 @@ void ChassisSession::step(
           prev_watchdog_latched_ = st.watchdog_latched;
           latest_telemetry_ = st;
           // 下位机可能只回一帧即时 Moving，终态写在 0x10 里。
-          if (st.gripper_state == GripperState::Moving) {
+          if (gripper_.first_sent && st.gripper_state == GripperState::Moving) {
             gripper_.saw_telemetry_moving = true;
           }
           if (gripper_.acknowledged &&
@@ -256,7 +316,7 @@ void ChassisSession::step(
     unlock_burst_remaining_ = 0;
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
   } else if (!linkOnline()) {
-    arbiter_.resetRamp();
+    arbiter_.clearCommands();
     active_source_ = CommandSource::None;
     arb.velocity.mode = ChassisMode::Disable;
     arb.velocity.vx_mps = 0.0;
@@ -280,9 +340,18 @@ void ChassisSession::step(
   serviceGripper(now, on_gripper_ack);
 }
 
+void ChassisSession::stopGripperRetries()
+{
+  // 交接控制权时不补发旧动作，已发出的请求仍等待其对应回执。
+  if (gripper_.status != GripperState::Moving) {return;}
+  gripper_.attempts_left = 0;
+  if (!gripper_.first_sent) {gripper_.status = GripperState::Rejected;}
+}
+
 bool ChassisSession::acceptGripperAck(const GripperAck & ack, Clock::time_point now)
 {
-  if (gripper_.command.req_id == 0U || ack.req_id != gripper_.command.req_id ||
+  if (gripper_.status != GripperState::Moving || !gripper_.first_sent ||
+    ack.req_id != gripper_.command.req_id ||
     ack.status == GripperState::Idle || ack.status > GripperState::Rejected)
   {
     return false;
@@ -306,10 +375,17 @@ void ChassisSession::serviceGripper(
     }
     return;
   }
-  if (gripper_.acknowledged || gripper_.attempts_left == 0 || now < gripper_.next_send) {
+  // 与 STM32 的 CHASSIS_CORE_GRIPPER_RETRY_MS 一致，跨出去重窗口会重启动作。
+  if (gripper_.acknowledged || gripper_.attempts_left == 0 || now < gripper_.next_send ||
+    (gripper_.first_sent && now - *gripper_.first_sent > std::chrono::milliseconds(200)))
+  {
     return;
   }
   if (sendBytes(ChassisProtocol::encodeGripper(gripper_.command))) {
+    if (!gripper_.first_sent) {
+      gripper_.first_sent = now;
+      gripper_.prev_telemetry_state = latest_telemetry_.gripper_state;
+    }
     gripper_.next_send = now + std::chrono::milliseconds(50);
     --gripper_.attempts_left;
   }

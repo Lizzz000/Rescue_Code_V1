@@ -27,12 +27,14 @@ class TeleopState:
         self,
         max_linear: float = 0.80,
         max_wz: float = 3.50,
-        lease_s: float = 0.35,
+        lease_s: float = 0.25,
         stop_burst_s: float = 0.20,
     ) -> None:
         self._lock = threading.Lock()
         self._max_linear = max_linear
         self._max_wz = max_wz
+        if not math.isfinite(lease_s) or lease_s <= 0:
+            raise ValueError('teleop lease must be finite and positive')
         self._lease_s = lease_s
         self._stop_burst_s = stop_burst_s
         self._cmd = VelocityCommand()

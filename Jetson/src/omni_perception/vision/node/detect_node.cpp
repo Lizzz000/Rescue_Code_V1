@@ -42,7 +42,7 @@ void logRuntime(
     case Log::InferenceFailed:
     case Log::ResultPublishFailed:
     case Log::RawPublishFailed:
-      RCLCPP_ERROR_THROTTLE(node.get_logger(), *node.get_clock(), 5000, "%s", message.c_str());
+      RCLCPP_ERROR(node.get_logger(), "%s", message.c_str());
       break;
   }
 }
@@ -104,6 +104,11 @@ DetectNode::CallbackReturn DetectNode::on_configure(const rclcpp_lifecycle::Stat
         return seg_mask_pub_ && seg_mask_pub_->is_activated() &&
                seg_mask_pub_->get_subscription_count() > 0;
       },
+      [this] {
+        return processed_pub_ && processed_pub_->is_activated() &&
+               processed_pub_->get_subscription_count() > 0;
+      },
+      [this] {return previewReady();},
       [this](const DetectFrame & frame, const SegRun & run) {return publishSeg(frame, run);},
       [this](const DetectFrame & frame, const FieldResult & run) {return publishField(frame, run);},
       [this](const DetectFrame & frame) {publishRaw(frame);},
@@ -111,7 +116,7 @@ DetectNode::CallbackReturn DetectNode::on_configure(const rclcpp_lifecycle::Stat
         publishTaskState(mask, stamp_ns, epoch);
       },
       [this](DetectRuntime::Log event, const std::string & message) {
-        logRuntime(event, message, *this);
+        if (runtime_log_.allow(event)) {logRuntime(event, message, *this);}
       }});
 
     if (!parameters_declared_) {
@@ -169,8 +174,10 @@ DetectNode::CallbackReturn DetectNode::on_activate(const rclcpp_lifecycle::State
     return CallbackReturn::SUCCESS;
   } catch (const std::exception & error) {
     RCLCPP_ERROR(get_logger(), "detect_node activate failed: %s", error.what());
+    // 基类已启用所有生命周期发布器，启动失败时须和工作线程一起回滚。
     status_timer_.reset();
     if (runtime_) {runtime_->stop();}
+    rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
     return CallbackReturn::FAILURE;
   }
 }
@@ -552,7 +559,8 @@ void DetectNode::publishTaskState(int mask, std::int64_t stamp_ns, std::uint64_t
 std::unique_ptr<sensor_msgs::msg::Image> DetectNode::prepareProcessed(
   const DetectFrame & frame, const std_msgs::msg::Header & header)
 {
-  if (!processed_pub_ || !processed_pub_->is_activated() ||
+  // 新订阅可能出现在本帧采集之后，等下一张已生成 BGR 的帧再发图。
+  if (frame.image.empty() || !processed_pub_ || !processed_pub_->is_activated() ||
     processed_pub_->get_subscription_count() == 0)
   {
     return nullptr;
@@ -636,7 +644,7 @@ bool DetectNode::publishSeg(const DetectFrame & frame, const SegRun & run)
       seg_timing_pub_->publish(timing);
     }
   });
-  if (published && previewReady()) {publishPreview(frame, header, 1, run.detections);}
+  if (published && frame.preview) {publishPreview(frame, header, 1, run.detections);}
   return published;
 }
 
@@ -650,7 +658,7 @@ bool DetectNode::publishField(const DetectFrame & frame, const FieldResult & run
   auto processed = prepareProcessed(frame, header);
   const bool want_results = field_results_pub_ && field_results_pub_->is_activated() &&
     field_results_pub_->get_subscription_count() > 0;
-  const bool want_preview = previewReady();
+  const bool want_preview = frame.preview;
   std::unique_ptr<omni_interfaces::msg::FieldObservation> observation;
   if (want_results || want_preview) {
     observation = std::make_unique<omni_interfaces::msg::FieldObservation>(

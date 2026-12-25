@@ -155,18 +155,18 @@ RecognitionDetections SegTracker::update(const RecognitionDetections & input)
 
 RecognitionDetections SegTracker::collectTracks(std::size_t detection_count)
 {
-  // 按规范类别键遍历输出；这里的新轨迹只携带核心生成字段，原消息位置不参与跟踪身份。
+  // 按规范类别键遍历输出；新轨迹的索引指向本次输出数组，不继承原检测位置。
   RecognitionDetections output;
   output.reserve(detection_count);
-  for (auto it = trackers_.begin(); it != trackers_.end(); ) {
-    auto & state = it->second;
+  for (auto & [class_id, state] : trackers_) {
     // 空帧也调用 update，推进预测和 time_since_update；超过 max_age 才删除未命中轨迹。
     for (const auto & track : state.tracker.update(state.input.topRows(state.rows))) {
       if (!track.box.allFinite() || !std::isfinite(track.confidence)) {continue;}
-      output.push_back(toDetection(track, it->first));
+      auto detection = toDetection(track, class_id);
+      detection.input_index = output.size();
+      output.push_back(std::move(detection));
     }
     // 保留空类别跟踪器直到 reset()，避免单帧误检触发新 OC-SORT 实例绕过 min_hits 预热。
-    ++it;
   }
   return output;
 }

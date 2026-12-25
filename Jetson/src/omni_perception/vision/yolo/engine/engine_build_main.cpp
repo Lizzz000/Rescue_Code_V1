@@ -8,16 +8,17 @@
 
 int main(int argc, char ** argv)
 {
-  if (argc < 2 || argc > 5) {
-    std::cerr << "usage: vision_engine_build <model.onnx> [cache_dir] [optimization_level] [workspace_mb]\n"
-              << "Uses FP16 on TensorRT 10 or the ONNX model's precision on TensorRT 11.\n";
-    return 2;
+  const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
+  if (help || argc < 2 || argc > 8) {
+    auto & output = help ? std::cout : std::cerr;
+    output << "usage: vision_engine_build <model.onnx> [cache_dir] [optimization_level] "
+              "[workspace_mb] [precision] [int8_calib_dir] [dla_core]\n"
+              "TensorRT 10: auto (fp16), fp32, fp16 or int8 (requires int8_calib_dir).\n"
+              "TensorRT 11: auto (model) or model. Use \"\" for no calibration directory.\n"
+              "Device: -1 for GPU (default), otherwise the requested DLA core only.\n";
+    return help ? 0 : 2;
   }
   BuildOptions options;
-  options.workspace_mb = 1024;
-  options.builder_optimization_level = 5;
-  options.dla_core = -1;
-  options.use_timing_cache = true;
   if (argc >= 3 && argv[2][0] != '\0') {options.cache_dir = argv[2];}
   try {
     if (argc >= 4) {
@@ -27,6 +28,12 @@ int main(int argc, char ** argv)
     if (argc >= 5) {
       options.workspace_mb = vision::parseBuildInteger(
         argv[4], 1, vision::kMaxWorkspaceMiB, "workspace_mb");
+    }
+    if (argc >= 6) {options.precision = argv[5];}
+    if (argc >= 7) {options.int8_calib_dir = argv[6];}
+    if (argc >= 8 && std::string_view(argv[7]) != "-1") {
+      options.dla_core = static_cast<int>(
+        vision::parseBuildInteger(argv[7], 0, std::numeric_limits<int>::max(), "dla_core"));
     }
   } catch (const std::invalid_argument & error) {
     std::cerr << error.what() << '\n';
@@ -38,7 +45,6 @@ int main(int argc, char ** argv)
     return result.cancelled ? 3 : 1;
   }
   std::cout << result.engine_path.string() << '\n';
-  std::cout << "precision " << result.precision_used
-            << (result.fallback_applied ? " fallback" : "") << '\n';
+  std::cout << "precision " << result.precision_used << '\n';
   return 0;
 }

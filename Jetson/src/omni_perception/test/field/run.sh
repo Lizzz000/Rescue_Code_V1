@@ -24,7 +24,7 @@ if [ "$which" = all ] || [ "$which" = corners ]; then
 fi
 mkdir -p "$out/obj"
 python3 "$here/field_config.py" "$out/field_config_values.inc"
-flags=(-std=c++17 -O2 -Wall -Wextra -DFIELD_DATA_DIR="\"$here/data\"" -I"$here" -I"$here/../host" -I"$vision" -I"$out" $(pkg-config --cflags opencv4))
+flags=(-std=c++17 -O2 -Wall -Wextra -DFIELD_DATA_DIR="\"$here/data\"" -I"$here" -I"$here/../host" -I"$vision" -I"$vision/../.." -I"$out" $(pkg-config --cflags opencv4))
 libs=($(pkg-config --libs opencv4))
 
 # vision_field 纯核心编成静态库（与板端 CMake 的 vision_field 同一组源文件）

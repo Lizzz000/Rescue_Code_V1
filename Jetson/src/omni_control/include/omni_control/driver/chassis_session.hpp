@@ -49,7 +49,11 @@ public:
 
   ChassisSession(std::unique_ptr<SerialPort> port, SessionConfig cfg);
 
+  // 控制台和任务请求分开仲裁，急停只能经独立的解除操作回到禁用。
   bool setDriveMode(DriveMode mode);
+  bool requestMissionMode(DriveMode mode);
+  bool clearEstop();
+  bool operatorOverride() const noexcept { return operator_override_; }
   DriveMode driveMode() const noexcept { return arbiter_.driveMode(); }
 
   void updateTwist(CommandSource source, const Twist2D & twist, Clock::time_point now);
@@ -73,6 +77,7 @@ public:
     double chassis_radius_m, double wheel_radius_m);
 
 private:
+  void stopGripperRetries();
   bool acceptGripperAck(const GripperAck & ack, Clock::time_point now);
   void serviceGripper(Clock::time_point now, const GripperAckCallback & on_gripper_ack);
   bool sendBytes(const std::vector<std::uint8_t> & bytes);
@@ -80,6 +85,7 @@ private:
   std::unique_ptr<SerialPort> port_;
   SessionConfig cfg_;
   VelocityArbiter arbiter_;
+  bool operator_override_{false};
   SerialFrameParser parser_;
 
   Clock::time_point last_reconnect_try_{};
@@ -91,6 +97,7 @@ private:
     GripperCmd command{};
     GripperState status{GripperState::Idle};
     Clock::time_point deadline{};
+    std::optional<Clock::time_point> first_sent;
     Clock::time_point next_send{};
     int attempts_left{0};
     bool acknowledged{false};

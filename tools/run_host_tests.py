@@ -161,13 +161,22 @@ def _check_cmake_sources() -> None:
     print('[OK] CMake listed source files exist')
 
 
+def _repository_files():
+    for directory, children, files in os.walk(REPO_ROOT):
+        root = Path(directory)
+        children[:] = [name for name in children if name != '.git' and not (
+            root == JETSON_ROOT and name in ('build', 'install', 'log'))]
+        for name in files:
+            yield root / name
+
+
 def _check_zero_legacy() -> None:
     hits: list[str] = []
     self_path = Path(__file__).resolve()
-    for p in REPO_ROOT.rglob('*'):
+    for p in _repository_files():
         if not p.is_file() or p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.trt', '.engine'):
             continue
-        if '.git' in p.parts or p.resolve() == self_path:
+        if p.resolve() == self_path:
             continue
         try:
             text = p.read_text(encoding='utf-8')
@@ -225,31 +234,44 @@ def main() -> int:
         _run([str(c99_exe)], env)
 
         # 3. omni_control driver host tests
+        mission_sources = [
+            'src/omni_control/src/mission/rules/cargo_policy.cpp',
+            'src/omni_control/src/mission/fsm/mission_fsm.cpp',
+            'src/omni_control/src/mission/fsm/cargo_steps.cpp',
+            'src/omni_control/src/mission/fsm/delivery_steps.cpp',
+        ]
         drv_exe = tmp_dir / 'test_driver.exe'
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror',
             '-I', 'src/omni_control/include',
+            '-I', 'src',
             'src/omni_control/test/host/test_driver.cpp',
+            *mission_sources,
             'src/omni_control/src/driver/control/velocity_arbiter.cpp',
             'src/omni_control/src/driver/chassis_session.cpp',
             '-o', str(drv_exe),
         ], env)
         _run([str(drv_exe)], env)
 
-        # 4. omni_control mission host tests (FieldGeometry + CargoPolicy + 15-state FSM)
+        # 4. omni_control mission host tests (FieldGeometry + CargoPolicy + continuous FSM)
         mis_exe = tmp_dir / 'test_mission.exe'
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror',
             '-I', 'src/omni_control/include',
             '-I', 'src',
             'src/omni_control/test/host/test_mission.cpp',
-            'src/omni_control/src/mission/rules/cargo_policy.cpp',
-            'src/omni_control/src/mission/fsm/mission_fsm.cpp',
-            'src/omni_control/src/mission/fsm/cargo_steps.cpp',
-            'src/omni_control/src/mission/fsm/delivery_steps.cpp',
+            *mission_sources,
             '-o', str(mis_exe),
         ], env)
         _run([str(mis_exe)], env)
+
+        _compile_and_run(
+            gxx,
+            ['../tools/sim/test_pickup_loop.cpp', 'src/omni_perception/tracking/selector.cpp',
+             *mission_sources],
+            tmp_dir / 'test_pickup_loop.exe', env,
+            before=['-I', 'src/omni_control/include', '-I', 'src/omni_perception', '-I', 'src'],
+        )
 
         # 5. omni_recorder host tests
         _compile_and_run(
@@ -268,6 +290,14 @@ def main() -> int:
             tmp_dir / 'test_stream_protocol.exe',
             env,
             before=['-I', 'src/omni_recorder/src'],
+        )
+
+        _compile_and_run(
+            gxx,
+            ['src/omni_perception/test/engine/test_engine_cache.cpp',
+             'src/omni_perception/vision/yolo/engine/engine_cache.cpp'],
+            tmp_dir / 'test_engine_cache.exe', env,
+            before=['-I', 'src/omni_perception/vision'],
         )
 
         # 6. omni_perception selector host test（不链接 Eigen / OC-SORT）
@@ -293,6 +323,7 @@ def main() -> int:
                 gxx,
                 ['src/omni_perception/test/tracking/test_association_host.cpp',
                  'src/omni_perception/tracking/tracking.cpp',
+                 'src/omni_perception/tracking/selector.cpp',
                  *(str(src.relative_to(JETSON_ROOT)) for src in sources)],
                 tmp_dir / 'test_association_host.exe', env,
                 before=['-I', 'src/omni_perception', '-I', 'src', '-I', str(core / 'include'),
@@ -302,13 +333,13 @@ def main() -> int:
             skipped.append('OC-SORT (set EIGEN3_INCLUDE_DIR)')
 
         # 7. omni_perception NVMM 像素与回放（SDK 调用由 stubs 替换）
-        for nvmm_name in ('test_nvmm_pixels', 'test_nvmm_replay'):
+        for nvmm_name in ('test_nvmm_pixels', 'test_nvmm_replay', 'test_nvmm_lifetime'):
             _compile_and_run(
                 gxx,
                 [f'src/omni_perception/test/nvmm/{nvmm_name}.cpp'],
                 tmp_dir / f'{nvmm_name}.exe',
                 env,
-                before=['-I', 'src/omni_perception/test/nvmm/stubs', '-I', 'src/omni_perception/vision'],
+                before=['-pthread', '-I', 'src/omni_perception/test/nvmm/stubs', '-I', 'src/omni_perception/vision'],
             )
 
         # 8. 角点顺序不依赖 OpenCV
@@ -339,6 +370,7 @@ def main() -> int:
             print('[SKIP] OpenCV (pkg-config opencv4) not available')
         else:
             cflags, opencv_libs = opencv
+            cflags = ['-I', 'src', *cflags]
             library = _build_vision_field(gxx, env, tmp_dir, cflags)
             vision_include = ['-I', 'src/omni_perception/vision', *cflags]
             _compile_and_run(
@@ -411,8 +443,8 @@ def main() -> int:
     _check_zero_legacy()
 
     # 5. Python AST check across entire repository
-    for py_file in REPO_ROOT.rglob('*.py'):
-        if '.git' in py_file.parts:
+    for py_file in _repository_files():
+        if py_file.suffix != '.py':
             continue
         ast.parse(py_file.read_text(encoding='utf-8'), str(py_file))
     print('[OK] Python AST check passed')

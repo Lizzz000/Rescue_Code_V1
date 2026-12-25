@@ -77,7 +77,7 @@ std::unique_ptr<Detector> Detector::create(
     // 与实际适配器共用固定上游的类别读取规则，避免预检与解码各自猜测布局。
     const auto class_count = yolos::utils::getClassNames(config.seg_labels).size();
     if (!checkTensorRTRuntime(error) ||
-      !verifyEngineFileForClasses(config.seg_model, error, class_count)) {
+      !verifyEngineFileForClasses(config.seg_model, error, class_count, config.dla_core)) {
       return nullptr;
     }
     if (cancelled()) {return nullptr;}
@@ -119,7 +119,7 @@ cv::Size Detector::segInput() const
   return segmentor_ ? segmentor_->getInputShape() : cv::Size();
 }
 // 分割不沿用上一帧检测结果：每次新建 SegRun、透传选项并回填耗时；未加载分割时返回空结果。
-SegRun Detector::segment(const cv::Mat & image, bool want_label_mask, const void * nvmm) const
+SegRun Detector::segment(const void * nvmm, bool want_label_mask) const
 {
   SegRun run;
   if (!segmentor_) {return run;}
@@ -137,7 +137,7 @@ SegRun Detector::segment(const cv::Mat & image, bool want_label_mask, const void
 
   SegTiming timing;
   const auto t0 = std::chrono::steady_clock::now();
-  run.detections = segmentor_->segmentFast(image, options, run.label_mask, &timing, nvmm);
+  run.detections = segmentor_->segmentFast(nvmm, options, run.label_mask, &timing);
   const auto t1 = std::chrono::steady_clock::now();
   run.inference_ms = ms_d(t1 - t0).count();
   run.gpu_ms = timing.gpu_ms;

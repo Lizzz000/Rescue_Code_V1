@@ -59,7 +59,7 @@ RecordConsole::RecordConsole(ConsoleOptions options) : options_(std::move(option
   free_bytes_ = fs::space(options_.output_dir).available;
   std::vector<fs::path> receipts;
   for (const auto& entry : fs::directory_iterator(options_.output_dir)) {
-    const auto name = entry.path().filename().string();
+    const auto name = entry.path().filename().u8string();
     if (entry.is_regular_file() && name.size() > 13 && name.compare(name.size() - 13, 13, ".session.json") == 0)
       receipts.push_back(entry.path());
   }

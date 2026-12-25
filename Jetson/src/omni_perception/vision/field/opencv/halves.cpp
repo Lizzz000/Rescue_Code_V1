@@ -46,21 +46,23 @@ bool purpleNear(const cv::Mat & purple, const Projection & to_image,
   return false;
 }
 
+constexpr double kNearStep = 1.0 / 96.0;
+constexpr int kNearGap = 7;
+
 // 测量近墙前立面底边。只接收从可见地面近端开始、且在图内结束的紫墙段。
 double nearWallEnd(const cv::Mat & purple, const Projection & to_image, double x)
 {
-  constexpr double step_size = 1.0 / 96.0;
   int first = -1, last = -1;
   // 低视角时近墙的可见立面可能比露出的地面更高，搜索上限用可见深度的倍数。
   for (int step = 0; step < 640; ++step) {
-    const double y = 0.92 + step * step_size;
+    const double y = 0.92 + step * kNearStep;
     const auto pixel = sample(to_image, purple.size(), x, y);
     if (pixel.x < 0) {break;}
     if (purple.at<uchar>(pixel)) {
       if (first < 0) {first = step;}
       last = step;
-    } else if (last >= 0 && step - last > 6) {
-      if (last - first >= 5) {return 0.92 + (last + 0.5) * step_size;}
+    } else if (last >= 0 && step - last >= kNearGap) {
+      if (last - first >= 5) {return 0.92 + (last + 0.5) * kNearStep;}
       first = last = -1;
     } else if (first < 0 && y > 1.17) {
       break;
@@ -147,7 +149,48 @@ struct HalfCandidate
   std::vector<cv::Point2f> region;
   std::vector<cv::Point2f> divider;
   double confidence = 0;
+  bool near_clipped = false;
 };
+
+// 投放时近墙底边会先出画。只从本帧实测远端内沿与黑带在地面上的交点和方向恢复深度，
+// 不把画面下沿当作墙底。半区实际宽度、黑带方向、近墙确实出画三项须同时吻合。
+bool clippedGroundEdge(const rescue::CameraProjection & camera, const FieldConfig & cfg,
+  cv::Size size, bool left, const cv::Point2f & outside_far, const std::vector<cv::Point2f> & divider,
+  cv::Point2f & outside_near, cv::Point2f & divider_near)
+{
+  const auto ground = [&](const cv::Point2f & pixel, cv::Point2d & xy) {
+      return camera.imageToBodyAt(pixel.x / size.width, pixel.y / size.height, 0, xy.x, xy.y);
+    };
+  cv::Point2d outer, start, end;
+  if (!ground(outside_far, outer) || !ground(divider[0], start) || !ground(divider[1], end)) {
+    return false;
+  }
+  const auto across = left ? start - outer : outer - start;
+  const double width = cv::norm(across);
+  const double depth = cfg.field_h_m - 2.0 * cfg.wall_thickness_m;
+  const double expected = cfg.field_w_m * 0.5 - cfg.wall_thickness_m;
+  if (width <= 0 || std::abs(width - expected) > cfg.black_width_m) {return false;}
+  const cv::Point2d toward(across.y / width, -across.x / width);
+  const double measured = (end - start).dot(toward);
+  if (measured < depth * 0.5 || measured > depth + cfg.black_width_m ||
+    std::abs((end - start).cross(toward)) > cfg.black_width_m * 0.5) {return false;}
+
+  const auto pixelAt = [&](const cv::Point2d & xy, cv::Point2f & pixel) {
+      double x, y;
+      if (!camera.bodyToImageAt(xy.x, xy.y, 0, x, y)) {return false;}
+      pixel = {float(x * size.width), float(y * size.height)};
+      return true;
+    };
+  // 近墙底边刚进入画面时，其下方仍不足 nearWallEnd 确认整段紫墙所需的采样长度。
+  cv::Point2f last_sample;
+  const auto mid = (start + outer) * 0.5;
+  const double evidence_depth = depth + cfg.wall_thickness_m + measured * kNearStep * kNearGap;
+  if (!pixelAt(mid + toward * evidence_depth, last_sample) || last_sample.y < size.height - 1) {
+    return false;
+  }
+  return pixelAt(outer + toward * depth, outside_near) &&
+         pixelAt(start + toward * depth, divider_near);
+}
 
 HalfCandidate measureHalf(const cv::Mat & lab, const cv::Mat & purple, const cv::Mat & floor,
   const std::vector<cv::Point2f> & visible, bool left, double width, const FieldConfig & cfg,
@@ -199,22 +242,30 @@ HalfCandidate measureHalf(const cv::Mat & lab, const cv::Mat & purple, const cv:
     static_cast<double>(std::min(far_hits, side_hits)) / kSamples);
   if (outer_support < minimum_wall) {return result;}
   const auto near = fitMeasuredLine(near_points, first_col, last_col, minimum_wall, 0.075);
-  if (near.support == 0) {return result;}
-
-  // 沿深度把实测近墙底边内推一段墙厚，得到被近墙遮挡的地面边。
-  const double depth = cfg.field_h_m - 2.0 * cfg.wall_thickness_m;
-  const double scale = depth / (depth + cfg.wall_thickness_m);
-  const double divider_near_row = scale * near.at(band.offset) /
-    (1.0 - scale * near.slope * band.slope);
-  const auto divider_far = project(projection, band.at(0), 0);
-  const auto divider_near = project(projection, band.at(divider_near_row), divider_near_row);
+  const auto divider_far = result.divider[0];
   const auto outside_far = project(projection, outer_side, 0);
-  const auto outside_near = project(projection, outer_side, scale * near.at(outer_side));
+  cv::Point2f outside_near, divider_near;
+  if (near.support > 0) {
+    // 沿深度把实测近墙底边内推一段墙厚，得到被近墙遮挡的地面边。
+    const double depth = cfg.field_h_m - 2.0 * cfg.wall_thickness_m;
+    const double scale = depth / (depth + cfg.wall_thickness_m);
+    const double divider_near_row = scale * near.at(band.offset) /
+      (1.0 - scale * near.slope * band.slope);
+    divider_near = project(projection, band.at(divider_near_row), divider_near_row);
+    outside_near = project(projection, outer_side, scale * near.at(outer_side));
+  } else if (cfg.camera && clippedGroundEdge(*cfg.camera, cfg, lab.size(), left,
+    outside_far, result.divider, outside_near, divider_near))
+  {
+    result.near_clipped = true;
+  } else {
+    return result;
+  }
   if (left) {result.region = {outside_far, divider_far, divider_near, outside_near};}
   else {result.region = {divider_far, outside_far, outside_near, divider_near};}
   if (!isConvexQuad(result.region)) {return {};}
   result.divider = {divider_far, divider_near};
-  result.confidence = std::min({outer_support, near.support, band.support});
+  result.confidence = std::min(outer_support, band.support);
+  if (!result.near_clipped) {result.confidence = std::min(result.confidence, near.support);}
   return result;
 }
 
@@ -387,7 +438,7 @@ VisibleHalves findVisibleHalves(const cv::Mat & lab, const cv::Mat & walls, cons
   if (!left.region.empty() && !right.region.empty() && !sameDivider(left, right)) {return {};}
   auto & divider = left.confidence >= right.confidence ? left.divider : right.divider;
   VisibleHalves answer{std::move(left.region), std::move(right.region), std::move(divider),
-    std::max(left.confidence, right.confidence)};
+    std::max(left.confidence, right.confidence), left.near_clipped || right.near_clipped};
   if (!answer.left.empty()) {
     answer.left[1] = answer.divider[0];
     answer.left[2] = answer.divider[1];

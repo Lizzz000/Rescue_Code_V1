@@ -87,7 +87,7 @@ bool commitVerifiedBinary(
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: Apache-2.0
 // 不依赖 TensorRT 的输入合同：离线精度/校准身份、分割张量布局、协作取消及引擎缓存。
-// 生产加载复用分割张量校验；构建、精度回退和缓存迁移只服务显式离线入口。
+// 生产加载复用分割张量校验；构建和缓存写入只服务显式离线入口。
 // 纯值检查可在无 GPU 环境运行，但不能证明真实引擎可执行。
 
 #include <algorithm>
@@ -106,11 +106,6 @@ bool commitVerifiedBinary(
 #include <string>
 #include <utility>
 #include <vector>
-
-// ---- 离线构建的精度尝试与校准数据身份 ----
-/// TensorRT 10 接受 fp32 / fp16 / int8，int8 失败时再尝试 fp16。
-/// TensorRT 11 只接受 model，精度由 ONNX 确定。不支持的精度返回空列表。
-std::vector<std::string> precisionAttempts(const std::string & requested);
 
 // 给标定器和 engine 缓存同一份确定排序的图片清单和内容指纹，不解码图片或访问 GPU。
 // 清单语义变化须递增 kBuilderRevision，使旧标定集的引擎缓存失效。
@@ -177,75 +172,36 @@ private:
 
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
-// 缓存身份、精确旧名候选和验证后的文件迁移；不依赖 TensorRT、CUDA 或 ROS。
-
-// ---- 离线引擎缓存：模型内容、运行环境与构建条件共同确定身份 ----
+// 离线缓存由完整模型内容、运行环境和构建条件共同确定，不依赖文件时间戳。
 namespace EngineCache
 {
-// modified 仅复现历史键；稳定键依赖完整内容身份及环境/构建条件，不因同步改动 mtime 而重建。
 struct Identity
 {
   std::string filename, content_hash, precision, gpu, tensor_rt, builder_revision, calibration;
   std::uintmax_t bytes{0};
-  std::uint64_t modified{0};
   int dla_core{-1}, optimization_level{5};
   std::size_t workspace_mb{1024};
 };
 
-// 保留历史缓存名使用的 FNV 初值；完整文件内容指纹仍由 calibrationImageHash 计算。
-std::string hash(const std::string & value);
-
-namespace detail
-{
-}  // namespace detail
-
-bool readEmbeddedOnnx(
-  const std::filesystem::path & model, std::uintmax_t bytes,
-  std::string & content_hash, std::string & error);
-
 bool readModel(const std::filesystem::path & model, Identity & identity, std::string & error);
 
-// legacy=true 精确复现 dual-v4 的字段顺序和 mtime 转换；稳定身份只移除 mtime。
-std::string key(const Identity & identity, bool legacy = false);
+std::string key(const Identity & identity);
 
 struct Paths
 {
-  std::filesystem::path engine, failed, timing, calibration;
+  std::filesystem::path engine, timing, calibration;
 };
 
-Paths paths(const std::filesystem::path & directory, const Identity & identity, bool legacy);
-
-std::filesystem::path normalized(const std::filesystem::path & value);
-
-std::filesystem::path directory(
-  const std::filesystem::path & model, const std::filesystem::path & explicit_directory = {});
-
-// 同时兼容符号链接的逻辑名字/父目录和真实名字/父目录；只产生精确身份对应的文件名。
-std::vector<Paths> legacyCandidates(
-  const std::filesystem::path & logical_model, const std::filesystem::path & real_model,
-  const std::filesystem::path & destination, const Identity & logical, const Identity & real);
-
-enum class Promotion {Missing, Rejected, Reused, Copied, Cancelled, Failed};
-struct PromotionResult
-{
-  Promotion status;
-  std::string error;
-};
-using Verifier = std::function<bool(const std::filesystem::path &, std::string &)>;
-
-// 先验证旧文件，再复制到新目录临时文件并复核，最后改名；保留旧缓存，失败绝不触发重新构建。
-PromotionResult promote(
-  const std::filesystem::path & source, const std::filesystem::path & destination,
-  const Verifier & verify, const std::function<bool()> & cancelled = {});
+Paths paths(const std::filesystem::path & directory, const Identity & identity);
 }  // namespace EngineCache
 
 
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
 //
-// 从 ONNX 构建本机 TensorRT 引擎，管理缓存键、反序列化检查和 INT8→FP16 回退。
+// 从 ONNX 构建本机 TensorRT 引擎，管理缓存键、反序列化检查和校准数据。
 // 引擎缓存绑定运行时 TensorRT/GPU 与构建条件；计时缓存仅供构建器复用，不代表模型验证通过。
-// 构建/缓存迁移仅用于独立离线开发入口，生产 DetectNode 不调用 resolveEngine。
+// 构建和写入缓存仅用于独立离线开发入口，生产 DetectNode 不调用 resolveEngine。
 // 生产只复用明确的既有引擎；本模块不执行逐帧推理，也不替运行节点选择降级后端。
 
 #include <cstddef>
@@ -263,7 +219,7 @@ struct BuildOptions
   /// TensorRT 10 使用 "int8" 时提供的标定图像目录。
   std::string int8_calib_dir;
 
-  /// engine 与计时缓存的写出位置；为空时使用 weakly_canonical(ONNX) 的真实父目录。
+  /// engine 与计时缓存的写出位置；为空时使用 canonical(ONNX) 的真实父目录。
   std::string cache_dir;
 
   /// TensorRT tactic workspace 池大小，单位为 MiB。它不是 engine 的内存占用。
@@ -283,14 +239,15 @@ struct BuildOptions
   std::function<bool()> cancel_requested;
 };
 
-// 解析/构建结果；失败时路径为空，实际精度与回退标志供上层日志明确说明。
+// 每个请求只确定一种构建精度，配置冲突时在读缓存前报告错误。
+std::string buildPrecision(const BuildOptions & options, int trt_major, std::string & error);
+
+bool validateDlaCore(int core, int available, std::string & error);
+
 struct BuildResult
 {
   std::filesystem::path engine_path;
-  /// 回退被触发时，可能与 BuildOptions::precision 不同。
   std::string precision_used;
-  bool fallback_applied{false};
-  /// 取消与构建失败分开：取消不触发 FP16 回退，也不写 INT8 失败标记。
   bool cancelled{false};
   /// 成功时为空，否则说明 engine 为何不可用。
   std::string error;
@@ -317,18 +274,18 @@ bool checkTensorRTRuntime(std::string & error);
 bool verifyEngineFile(const std::filesystem::path & engine_path, std::string & error);
 
 /// 生产加载额外使用真实类别表数量消除布局歧义；无法唯一确定时在分配/预热前拒绝。
+/// 指定 DLA 时先检查核心是否可用，再用该核心反序列化。
 bool verifyEngineFileForClasses(
-  const std::filesystem::path & engine_path, std::string & error, std::size_t class_count);
+  const std::filesystem::path & engine_path, std::string & error, std::size_t class_count,
+  int dla_core = -1);
 
 /// 缓存键包含 GPU/SM、运行时 TensorRT、精度/DLA/构建选项、ONNX 文件元信息和标定集指纹。
 /// 只接受内嵌权重的二进制 ONNX（IR 1..10）；外置数据在查缓存前拒绝。
-/// 身份包含真实文件名、大小与完整内容指纹；mtime 不参与稳定键，仅用于精确查找旧缓存。
+/// 身份包含真实文件名、大小与完整内容指纹；mtime 不参与缓存键。
 std::string cacheKey(const std::string & onnx_path, const BuildOptions & options);
 
 /// 离线开发接口：把 `model_path` 解析为一个可加载的 engine；可写缓存，不能接入生产逐帧/启动路径。
 ///
-/// ".trt"/".engine" 路径先经 verifyEngineFile 校验，通过才原样返回。".onnx" 路径会
-/// 先验收稳定缓存，再精确验收旧身份缓存并保留原文件迁移；无有效匹配缓存时才
-/// 构建。TensorRT 10 的隐式 INT8 构建失败时，再以 FP16 构建一次，并写下 "<stem>.<key>.int8-failed"
-/// 标记：输入不变时下次启动直接走 FP16，不再重复耗时的 INT8 构建（删掉标记即可重试）。
+/// ".trt"/".engine" 仅验收。".onnx" 先验收同一身份的缓存，缺失时按指定配置构建一次。
+/// 已有缓存验收失败则原样保留并报告错误。
 BuildResult resolveEngine(const std::string & model_path, const BuildOptions & options);

@@ -4,11 +4,8 @@
     "match.active_departure_zone",
     "match.safe_zone",
     "match.auto_start",
-    "match.max_supply_count",
-    "match.max_total_deliveries",
     "match.max_targets_per_trip",
     "match.operator_clear_required",
-    "match.match_duration_s",
     "match.first_trip_single_green",
     "arena.pile_scatter_xy_m",
     "arena.center_search_standoff_m",
@@ -30,7 +27,7 @@
     "drop.whole_target_xy",
     "drop.left_half_target_xy",
     "drop.right_half_target_xy",
-    "drop.blind_push_duration_s",
+    "drop.release_advance_m",
     "drop.retreat_duration_s",
     "control.nav_pos_tol_m",
     "control.cargo_target_xy",
@@ -44,6 +41,8 @@
     "shared.image.width",
     "shared.image.height",
     "vision.seg_model_path",
+    "lifecycle.service_timeout_s",
+    "lifecycle.configure_timeout_s",
     "console.web_port"
   ]
 }

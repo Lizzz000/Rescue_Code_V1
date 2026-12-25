@@ -30,7 +30,7 @@ if(NOT TARGET vision_field)
     ${FIELD_PKG_DIR}/field/opencv/halves.cpp
     ${FIELD_PKG_DIR}/field/opencv/score.cpp
     ${FIELD_PKG_DIR}/field/opencv/split.cpp)
-  target_include_directories(vision_field PRIVATE ${FIELD_PKG_DIR} ${OpenCV_INCLUDE_DIRS})
+  target_include_directories(vision_field PUBLIC ${FIELD_REPO_SRC} PRIVATE ${FIELD_PKG_DIR} ${OpenCV_INCLUDE_DIRS})
   target_link_libraries(vision_field PUBLIC ${OpenCV_LIBS})
   option(FIELD_TEST_CUDA "Build the standalone CUDA parity test" OFF)
   if(FIELD_TEST_CUDA)

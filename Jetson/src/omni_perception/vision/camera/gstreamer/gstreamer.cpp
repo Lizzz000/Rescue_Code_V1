@@ -93,10 +93,11 @@ struct GstreamerCapture::Impl {
       if (sample) {
         if (cancelled.load(std::memory_order_relaxed)) {break;}
         // 源时间来自 appsink 交付时刻，刻意不采用插件可能重写的 PTS。
-        if (!detail::copySamplePixels(sample, image, error, require_bgr, nvmm)) {return false;}
+        cv::Size size;
+        if (!detail::readSample(sample, image, size, error, require_bgr, nvmm)) {return false;}
         if (terminalError()) {image.release(); nvmm.reset(); return false;}
         if (cancelled.load(std::memory_order_relaxed)) {image.release(); nvmm.reset(); break;}
-        delivered_size = image.size();
+        delivered_size = size;
         at = received_at;
         received_sample = true;
         error.clear();
@@ -157,7 +158,7 @@ struct GstreamerCapture::Impl {
     gint camera_fd = -1;
     if (!controls.empty()) {
       if (gst_element_set_state(pipeline, GST_STATE_READY) == GST_STATE_CHANGE_FAILURE) {
-        error = "cannot open the camera to restore its V4L2 controls";
+        if (!terminalError()) {error = "cannot open the camera to restore its V4L2 controls";}
         return false;
       }
       auto * source = gst_bin_get_by_name(GST_BIN(pipeline), "rescue_camera_source");
@@ -212,7 +213,7 @@ bool GstreamerCapture::open(const std::string & description, const std::atomic<b
 }
 
 bool GstreamerCapture::read(cv::Mat & image, Clock::time_point & at,
-  const std::atomic<bool> & cancelled, std::shared_ptr<void> & nvmm)
+  const std::atomic<bool> & cancelled, std::shared_ptr<void> & nvmm, bool need_bgr)
 {
   image.release();
   nvmm.reset();
@@ -225,14 +226,26 @@ bool GstreamerCapture::read(cv::Mat & image, Clock::time_point & at,
     impl_->primed_at = {};
     return false;
   }
-  if (!impl_->primed.empty()) {
+  if (impl_->primed_nvmm || !impl_->primed.empty()) {
     image = std::move(impl_->primed);
     nvmm = std::move(impl_->primed_nvmm);
     at = impl_->primed_at;
     impl_->primed_at = {};
-    return true;
+  } else if (!impl_->poll(image, at, cancelled, Clock::now() + kWaitBudget, nvmm)) {
+    return false;
   }
-  return impl_->poll(image, at, cancelled, Clock::now() + kWaitBudget, nvmm);
+#if VISION_ENABLE_NVMM
+  // 首帧与后续帧均按本次读取需求转色，open() 不提前访问整帧 CPU 像素。
+  if (nvmm && need_bgr && !copyNvmmBgr(nvmm.get(), image, impl_->error)) {
+    image.release();
+    nvmm.reset();
+    at = {};
+    return false;
+  }
+#else
+  (void)need_bgr;
+#endif
+  return true;
 }
 
 void GstreamerCapture::close()

@@ -1,6 +1,4 @@
-// 缓存身份、内嵌 ONNX 读取和验证后的文件迁移。不构建引擎。
-// TensorRT 构建、精度回退和反序列化验收留在 engine.cpp。
-
+// 离线构建配置、内嵌 ONNX 检查、稳定缓存身份和文件写入，不依赖 TensorRT 或 CUDA。
 #include "yolo/engine/engine.hpp"
 
 #include <algorithm>
@@ -20,8 +18,143 @@
 #include <utility>
 #include <vector>
 
+namespace vision {
+std::size_t parseBuildInteger(
+  std::string_view text, std::size_t minimum, std::size_t maximum, const char * name)
+{
+  if (text.empty()) {throw std::invalid_argument(std::string(name) + " must not be empty");}
+  std::size_t value = 0;
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+  if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+    value < minimum || value > maximum)
+  {
+    throw std::invalid_argument(std::string(name) + " must be a decimal integer in " +
+      std::to_string(minimum) + ".." + std::to_string(maximum));
+  }
+  return value;
+}
+
+bool writeBinaryPayload(std::ostream & stream, const void * data, std::size_t size)
+{
+  if (!data || size == 0 ||
+    size > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
+  {return false;}
+  stream.write(static_cast<const char *>(data), static_cast<std::streamsize>(size));
+  stream.flush();
+  return static_cast<bool>(stream);
+}
+
+bool writeBinaryComplete(
+  const std::filesystem::path & path, const void * data, std::size_t size)
+{
+  if (!data || size == 0 ||
+    size > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
+  {return false;}
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  if (!stream) {return false;}
+  const bool written = writeBinaryPayload(stream, data, size);
+  stream.close();
+  return written && !stream.fail();
+}
+}  // namespace vision
+
+std::string buildPrecision(const BuildOptions & options, int trt_major, std::string & error)
+{
+  error.clear();
+  std::string precision = options.precision;
+  std::transform(precision.begin(), precision.end(), precision.begin(),
+    [](unsigned char c) {return static_cast<char>(std::tolower(c));});
+  if (trt_major >= 11) {
+    if ((precision == "auto" || precision == "model") && options.int8_calib_dir.empty()) {
+      return "model";
+    }
+    error = "TensorRT 11 uses ONNX precision. Use 'model' without int8_calib_dir";
+    return {};
+  }
+  if (precision == "auto") {precision = "fp16";}
+  if (precision != "fp16" && precision != "fp32" && precision != "int8") {
+    error = "unknown precision '" + options.precision + "' (use auto, fp32, fp16 or int8)";
+    return {};
+  }
+  const bool has_calibration = !options.int8_calib_dir.empty();
+  if ((precision == "int8") != has_calibration) {
+    error = "int8_calib_dir is required for int8 and invalid for other precisions";
+    return {};
+  }
+  if (options.dla_core >= 0 && precision == "fp32") {
+    error = "DLA requires fp16 or int8";
+    return {};
+  }
+  return precision;
+}
+
+bool validateDlaCore(int core, int available, std::string & error)
+{
+  if (core == -1 || (core >= 0 && core < available)) {error.clear(); return true;}
+  error = "invalid dla_core=" + std::to_string(core) + ", available DLA cores: " +
+    std::to_string(available) + " (-1 selects GPU)";
+  return false;
+}
+
+std::vector<std::string> calibrationImages(const std::string & dir)
+{
+  std::vector<std::string> images;
+  std::error_code error;
+  std::filesystem::directory_iterator entry(std::filesystem::path(dir), error);
+  const std::filesystem::directory_iterator end;
+  while (!error && entry != end) {
+    std::error_code file_error;
+    if (entry->is_regular_file(file_error)) {
+      std::string extension = entry->path().extension().string();
+      std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char c) {return static_cast<char>(std::tolower(c));});
+      if (extension == ".jpg" || extension == ".jpeg" || extension == ".png" ||
+        extension == ".bmp" || extension == ".webp")
+      {
+        images.push_back(entry->path().string());
+      }
+    }
+    entry.increment(error);
+  }
+  std::sort(images.begin(), images.end());
+  return images;
+}
+
+std::string calibrationImageHash(const std::string & path)
+{
+  std::ifstream image(path, std::ios::binary);
+  if (!image) {return "unreadable";}
+  std::uint64_t hash = 14695981039346656037ULL;
+  std::array<char, 65536> buffer;
+  while (image) {
+    image.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    for (std::streamsize i = 0; i < image.gcount(); ++i) {
+      hash ^= static_cast<unsigned char>(buffer[static_cast<std::size_t>(i)]);
+      hash *= 1099511628211ULL;
+    }
+  }
+  if (!image.eof()) {return "unreadable";}
+  std::ostringstream digest;
+  digest << std::hex << hash;
+  return digest.str();
+}
+
+std::string calibrationDatasetFingerprint(const std::string & dir)
+{
+  if (dir.empty()) {return "none";}
+  const auto images = calibrationImages(dir);
+  std::ostringstream fingerprint;
+  fingerprint << dir.size() << ':' << dir << '#' << images.size();
+  for (const auto & image : images) {
+    const std::string name = std::filesystem::path(image).filename().string();
+    fingerprint << '|' << name.size() << ':' << name << ':' << calibrationImageHash(image);
+  }
+  return fingerprint.str();
+}
+
 namespace EngineCache {
-std::string hash(const std::string & value)
+// 保持现有稳定缓存键的散列初值和字段次序。
+static std::string hash(const std::string & value)
 {
   std::uint64_t digest = 1469598103934665603ULL;
   for (unsigned char byte : value) {
@@ -32,9 +165,7 @@ std::string hash(const std::string & value)
   text << std::hex << digest;
   return text.str();
 }
-}  // namespace EngineCache
 
-namespace EngineCache {
 namespace detail {
 // nvonnxparser 不公开 ModelProto；本项目不引入第二份 protobuf/ONNX 运行时。
 // 按 ONNX v1.17.0 的 onnx.proto（IR <= 10）遍历所有可包含 TensorProto 的路径。
@@ -214,10 +345,8 @@ private:
   bool has_version_{false}, has_graph_{false};
 };
 }  // namespace detail
-}  // namespace EngineCache
 
-namespace EngineCache {
-bool readEmbeddedOnnx(
+static bool readEmbeddedOnnx(
   const std::filesystem::path & model, std::uintmax_t bytes,
   std::string & content_hash, std::string & error)
 {
@@ -234,106 +363,27 @@ bool readModel(const std::filesystem::path & model, Identity & identity, std::st
   identity.bytes = std::filesystem::file_size(model, code);
   if (code) {error = "cannot read model size: " + code.message(); return false;}
   // 必须先拒绝外置权重，再生成任何可命中现有引擎的身份；内嵌模型沿用原键。
-  if (!readEmbeddedOnnx(model, identity.bytes, identity.content_hash, error)) {return false;}
-  const auto modified = std::filesystem::last_write_time(model, code);
-  if (code) {error = "cannot read model timestamp: " + code.message(); return false;}
-  identity.modified = static_cast<std::uint64_t>(modified.time_since_epoch().count());
-  error.clear();
-  return true;
+  return readEmbeddedOnnx(model, identity.bytes, identity.content_hash, error);
 }
 
-std::string key(const Identity & identity, bool legacy)
+std::string key(const Identity & identity)
 {
   std::ostringstream text;
   text << identity.filename << '|' << identity.bytes << '|';
-  if (legacy) {text << identity.modified << '|';}
   text << identity.content_hash << '|' << identity.precision << '|' << identity.dla_core << '|'
-       << identity.gpu << '|' << identity.tensor_rt << '|' << identity.builder_revision << '|'
-       << identity.workspace_mb << '|' << identity.optimization_level << '|'
+       << identity.gpu << '|' << identity.tensor_rt << '|' << identity.builder_revision;
+  // 旧 DLA 计划可能含 GPU 层，不能在严格 DLA 请求中复用。纯 GPU 的键保持不变。
+  if (identity.dla_core >= 0) {text << "-strict-dla";}
+  text << '|' << identity.workspace_mb << '|' << identity.optimization_level << '|'
        << identity.calibration << '|' << hash(identity.calibration);
   return hash(text.str());
 }
 
-Paths paths(const std::filesystem::path & directory, const Identity & identity, bool legacy)
+Paths paths(const std::filesystem::path & directory, const Identity & identity)
 {
   const auto stem = std::filesystem::path(identity.filename).stem().string() +
-    "." + key(identity, legacy);
-  return {directory / (stem + ".trt"), directory / (stem + ".int8-failed"),
+    "." + key(identity);
+  return {directory / (stem + ".trt"),
     directory / (stem + ".timing.cache"), directory / (stem + ".trt.calib")};
-}
-
-std::filesystem::path normalized(const std::filesystem::path & value)
-{
-  std::error_code error;
-  const auto path = std::filesystem::weakly_canonical(value, error);
-  return error ? std::filesystem::absolute(value).lexically_normal() : path;
-}
-
-std::filesystem::path directory(
-  const std::filesystem::path & model, const std::filesystem::path & explicit_directory)
-{
-  return explicit_directory.empty() ? normalized(model).parent_path() : explicit_directory;
-}
-
-std::vector<Paths> legacyCandidates(
-  const std::filesystem::path & logical_model, const std::filesystem::path & real_model,
-  const std::filesystem::path & destination, const Identity & logical, const Identity & real)
-{
-  std::vector<Paths> candidates;
-  for (const auto & directory : {destination, logical_model.parent_path(), real_model.parent_path()}) {
-    const auto parent = directory.empty() ? std::filesystem::current_path() : directory;
-    for (const auto & identity : {logical, real}) {
-      const auto candidate = paths(parent, identity, true);
-      const auto name = normalized(candidate.engine);
-      const bool duplicate = std::any_of(candidates.begin(), candidates.end(), [&](const Paths & item) {
-          return normalized(item.engine) == name;
-        });
-      if (!duplicate) {candidates.push_back(candidate);}
-    }
-  }
-  return candidates;
-}
-
-PromotionResult promote(
-  const std::filesystem::path & source, const std::filesystem::path & destination,
-  const Verifier & verify, const std::function<bool()> & cancelled)
-{
-  const auto stopped = [&] {return cancelled && cancelled();};
-  if (stopped()) {return {Promotion::Cancelled, {}};}
-  std::error_code error;
-  if (!std::filesystem::is_regular_file(source, error)) {return {Promotion::Missing, {}};}
-  std::string reason;
-  if (!verify(source, reason)) {return {Promotion::Rejected, reason};}
-  if (stopped()) {return {Promotion::Cancelled, {}};}
-  if (normalized(source) == normalized(destination)) {return {Promotion::Reused, {}};}
-  if (std::filesystem::is_regular_file(destination, error) && verify(destination, reason)) {
-    return {Promotion::Reused, {}};
-  }
-  if (stopped()) {return {Promotion::Cancelled, {}};}
-  const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-  const std::filesystem::path temporary = destination.string() + ".migrate-" + suffix + ".partial";
-  std::filesystem::copy_file(source, temporary, std::filesystem::copy_options::none, error);
-  if (error) {
-    const auto reason = "cannot copy cached file: " + error.message();
-    std::error_code ignored;
-    std::filesystem::remove(temporary, ignored);
-    return {Promotion::Failed, reason};
-  }
-  const auto remove_temporary = [&] {
-      std::error_code ignored;
-      std::filesystem::remove(temporary, ignored);
-    };
-  if (stopped()) {remove_temporary(); return {Promotion::Cancelled, {}};}
-  if (!verify(temporary, reason)) {
-    remove_temporary();
-    return {Promotion::Failed, "copied cache verification failed: " + reason};
-  }
-  if (stopped()) {remove_temporary(); return {Promotion::Cancelled, {}};}
-  std::filesystem::rename(temporary, destination, error);
-  if (error) {
-    remove_temporary();
-    return {Promotion::Failed, "cannot commit cached file: " + error.message()};
-  }
-  return {Promotion::Copied, {}};
 }
 }  // namespace EngineCache

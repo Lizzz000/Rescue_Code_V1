@@ -33,6 +33,8 @@ bool watchdog_latched
 bool imu_ready
 bool motor_fault
 uint8 drive_mode
+# 人工禁用、遥控接管或急停期间，任务不能切换底盘模式。
+bool operator_override
 uint8 active_source
 bool link_online
 uint32 baudrate

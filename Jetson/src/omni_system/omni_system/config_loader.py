@@ -6,10 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-try:
-    import yaml  # type: ignore
-except ImportError:
-    yaml = None
+import yaml
 
 
 ZONE_ALIASES = {
@@ -45,99 +42,11 @@ def _get_nested(cfg: dict[str, Any], dotted: str) -> Any:
     return cur
 
 
-def _strip_yaml_comment(raw_line: str) -> str:
-    quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(raw_line):
-        if escaped:
-            escaped = False
-            continue
-        if quote == '"' and ch == '\\':
-            escaped = True
-            continue
-        if ch in ('"', "'"):
-            if quote is None:
-                quote = ch
-            elif quote == ch:
-                quote = None
-            continue
-        if ch == '#' and quote is None:
-            return raw_line[:idx].rstrip()
-    return raw_line.rstrip()
-
-
-def _split_yaml_list(inner: str) -> list[str]:
-    items: list[str] = []
-    start = 0
-    quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(inner):
-        if escaped:
-            escaped = False
-            continue
-        if quote == '"' and ch == '\\':
-            escaped = True
-            continue
-        if ch in ('"', "'"):
-            if quote is None:
-                quote = ch
-            elif quote == ch:
-                quote = None
-            continue
-        if ch == ',' and quote is None:
-            items.append(inner[start:idx])
-            start = idx + 1
-    items.append(inner[start:])
-    return items
-
-
-def _parse_scalar(text: str) -> Any:
-    s = text.strip()
-    if s in ('true', 'True'):
-        return True
-    if s in ('false', 'False'):
-        return False
-    if s.startswith('[') and s.endswith(']'):
-        inner = s[1:-1].strip()
-        return [_parse_scalar(item) for item in _split_yaml_list(inner)] if inner else []
-    try:
-        return int(s)
-    except ValueError:
-        pass
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-        return s[1:-1]
-    return s
-
-
-def _minimal_yaml_load(path: Path) -> dict[str, Any]:
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in path.read_text(encoding='utf-8').splitlines():
-        line = _strip_yaml_comment(raw_line)
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(' '))
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        key, _, rest = line.strip().partition(':')
-        if not rest.strip():
-            child: dict[str, Any] = {}
-            stack[-1][1][key.strip()] = child
-            stack.append((indent, child))
-        else:
-            stack[-1][1][key.strip()] = _parse_scalar(rest)
-    return root
-
-
 def load_yaml(path: Path) -> dict[str, Any]:
-    if yaml is not None:
-        data = yaml.safe_load(path.read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) else {}
-    return _minimal_yaml_load(path)
+    data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ConfigError(f'{path} must contain a YAML mapping')
+    return data
 
 
 def _normalize_zone_name(raw: str) -> str:
@@ -160,14 +69,6 @@ def load_and_validate(config_path: Path, schema_path: Path | None = None) -> dic
         if not adv_path.is_absolute():
             adv_path = config_path.parent / adv_path
         merged = _deep_merge(load_yaml(adv_path), base)
-
-    zones = merged.get('arena', {}).get('departure_zones', {})
-    for alias, number in ZONE_ALIASES.items():
-        if number not in zones and alias in zones:
-            zones[number] = zones[alias]
-        zone = zones.get(number, {})
-        if 'start_xy_m' not in zone and 'start_xy_yaw_deg' in zone:
-            zone['start_xy_m'] = _vec(zone['start_xy_yaw_deg'], 3, f'{number}.start_xy_yaw_deg')[:2]
 
     if schema_path is None:
         schema_path = config_path.parent / 'schema.json'
@@ -324,6 +225,13 @@ def _compile_field_params(vision: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _as_bool(value: Any, name: str) -> bool:
+    # YAML 中带引号的 "false" 是非空字符串，不能按 Python 真值启动底盘。
+    if not isinstance(value, bool):
+        raise ConfigError(f'{name} must be a YAML boolean (true or false)')
+    return value
+
+
 def _as_number(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f'{name} must be a number')
@@ -331,6 +239,59 @@ def _as_number(value: Any, name: str) -> float:
     if not math.isfinite(number):
         raise ConfigError(f'{name} must be finite')
     return number
+
+
+def _as_int(
+    value: Any,
+    name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f'{name} must be an integer')
+    if minimum is not None and value < minimum:
+        raise ConfigError(f'{name} must be >= {minimum}')
+    if maximum is not None and value > maximum:
+        raise ConfigError(f'{name} must be <= {maximum}')
+    return value
+
+
+def _shared_class_config(cfg: dict[str, Any]) -> tuple[dict[str, int], list[int], list[float]]:
+    shared = cfg.get('shared', {})
+    if not isinstance(shared, dict):
+        raise ConfigError('shared must be a mapping')
+    classes = shared.get('classes', {})
+    if not isinstance(classes, dict):
+        raise ConfigError('shared.classes must be a mapping')
+    class_ids = {
+        name: _as_int(classes.get(name, default), f'shared.classes.{name}', minimum=0, maximum=0x7FFFFFFF)
+        for name, default in (('green', 0), ('blue', 1), ('black', 2), ('orange', 3))
+    }
+    if len(set(class_ids.values())) != len(class_ids):
+        raise ConfigError('shared.classes IDs must be distinct')
+
+    raw_candidates = shared.get('candidate_ids', [0, 2, 3])
+    if not isinstance(raw_candidates, list) or not raw_candidates:
+        raise ConfigError('shared.candidate_ids must be a non-empty list')
+    candidate_ids = [
+        _as_int(item, 'shared.candidate_ids', minimum=0, maximum=0x7FFFFFFF)
+        for item in raw_candidates
+    ]
+    if len(set(candidate_ids)) != len(candidate_ids):
+        raise ConfigError('shared.candidate_ids must not contain duplicates')
+    if class_ids['blue'] in candidate_ids:
+        raise ConfigError('shared.candidate_ids must not contain shared.classes.blue')
+    if class_ids['green'] not in candidate_ids:
+        raise ConfigError('shared.candidate_ids must contain shared.classes.green')
+
+    raw_points = shared.get('candidate_class_points', [5.0, 10.0, 15.0])
+    if not isinstance(raw_points, list):
+        raise ConfigError('shared.candidate_class_points must be a list')
+    candidate_points = [_nonneg(item, 'shared.candidate_class_points') for item in raw_points]
+    if candidate_points and len(candidate_points) != len(candidate_ids):
+        raise ConfigError('shared.candidate_class_points length must match shared.candidate_ids')
+    return class_ids, candidate_ids, candidate_points
 
 
 def _vec(value: Any, length: int, name: str) -> list[float]:
@@ -343,6 +304,13 @@ def _nonneg(value: Any, name: str) -> float:
     number = _as_number(value, name)
     if number < 0.0:
         raise ConfigError(f'{name} must be >= 0')
+    return number
+
+
+def _positive(value: Any, name: str) -> float:
+    number = _as_number(value, name)
+    if number <= 0.0:
+        raise ConfigError(f'{name} must be > 0')
     return number
 
 
@@ -423,8 +391,8 @@ def _cargo_geometry_params(cfg: dict[str, Any]) -> dict[str, Any]:
         'camera_pitch_rad': math.radians(pitch),
         'cargo_center_height_m': height,
         'gripper_roi_x_min_m': near, 'gripper_roi_x_max_m': far,
-        'gripper_roi_half_width_m': _nonneg(roi.get('half_width_m', 0.045), 'gripper.roi.half_width_m'),
-        'blue_avoid_enabled': bool(avoid.get('enabled', True)),
+        'gripper_roi_half_width_m': _positive(roi.get('half_width_m', 0.045), 'gripper.roi.half_width_m'),
+        'blue_avoid_enabled': _as_bool(avoid.get('enabled', True), 'control.blue_avoid.enabled'),
         'blue_avoid_clearance_m': _nonneg(avoid.get('clearance_m', 0.25), 'control.blue_avoid.clearance_m'),
         'blue_avoid_lookahead_m': _nonneg(avoid.get('lookahead_m', 1.2), 'control.blue_avoid.lookahead_m'),
         'blue_avoid_min_confidence': _nonneg(avoid.get('min_confidence', 0.25), 'control.blue_avoid.min_confidence'),
@@ -434,6 +402,10 @@ def _cargo_geometry_params(cfg: dict[str, Any]) -> dict[str, Any]:
 def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -> dict[str, Any]:
     match = cfg.get('match', {})
     mission = cfg.get('mission', {})
+    for section in ('match', 'mission'):
+        for name in ('max_supply_count', 'max_total_deliveries', 'match_duration_s'):
+            if name in cfg.get(section, {}):
+                raise ConfigError(f'{section}.{name} 已停用。连续搬运请用 PAUSE 停车，移除此键后启动。')
     arena = cfg.get('arena', {})
     scatter = cfg.get('scatter', {})
     gripper = cfg.get('gripper', {})
@@ -441,9 +413,37 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
     recover = gripper.get('roi_fail_recovery', {})
     drop = cfg.get('drop', {})
     control = cfg.get('control', {})
-    shared = cfg.get('shared', {})
-    classes = shared.get('classes', {})
-    img = shared.get('image', {})
+    if 'blind_push_duration_s' in drop or 'blind_push_speed_mps' in drop:
+        raise ConfigError('请移除定时盲推参数，按现场停靠位置标定 drop.release_advance_m 和 drop.release_speed_mps。')
+    if 'enabled' in roi:
+        raise ConfigError('gripper.roi.enabled 已停用，闭爪后必须验收，请移除此键。')
+    if 'servo_kp_cargo_x' in control or 'servo_kp_cargo_y' in control:
+        raise ConfigError('请用 control.servo_kp_cargo（1/s）替换旧的图像轴增益。')
+    confirm_frames = _positive(drop.get('zone_align_confirm_frames', 2), 'drop.zone_align_confirm_frames')
+    if not confirm_frames.is_integer() or confirm_frames > 0xFFFFFFFF:
+        raise ConfigError('drop.zone_align_confirm_frames must be a positive uint32')
+    parallel_deg = _as_number(drop.get('zone_parallel_tol_deg', 2.0), 'drop.zone_parallel_tol_deg')
+    if not 0.0 < parallel_deg <= 10.0:
+        raise ConfigError('drop.zone_parallel_tol_deg must be in (0, 10]')
+    delay = _nonneg(control.get('command_delay_s', 0.04), 'control.command_delay_s')
+    boost = _nonneg(control.get('load_boost_limit', 0.10), 'control.load_boost_limit')
+    if delay > 0.15 or boost > 0.15:
+        raise ConfigError('control.command_delay_s and control.load_boost_limit must be <= 0.15')
+    class_ids, _, _ = _shared_class_config(cfg)
+    max_targets_per_trip = _as_int(
+        match['max_targets_per_trip'], 'match.max_targets_per_trip', minimum=0, maximum=0x7FFFFFFF)
+    roi_confirm_frames = _as_int(
+        roi.get('confirm_frames', 3), 'gripper.roi.confirm_frames', minimum=1, maximum=0x7FFFFFFF)
+    roi_min_pass_frames = _as_int(
+        roi.get('min_pass_frames', 2), 'gripper.roi.min_pass_frames', minimum=1)
+    if roi_min_pass_frames > roi_confirm_frames:
+        raise ConfigError('gripper.roi.min_pass_frames must be <= gripper.roi.confirm_frames')
+    cargo_align_confirm_frames = _as_int(
+        control.get('cargo_align_confirm_frames', 2),
+        'control.cargo_align_confirm_frames',
+        minimum=1,
+        maximum=0x7FFFFFFF,
+    )
     tracking = cfg.get('tracking', {})
     trk = tracking.get('track', {})
 
@@ -475,18 +475,15 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         return _as_number(value, name) * math.pi / 180.0
 
     return {
-        'auto_start': bool(match.get('auto_start', mission.get('auto_start', True))),
-        'max_supply_count': int(match.get('max_supply_count', mission.get('max_supply_count', 2))),
-        'max_total_deliveries': int(match.get('max_total_deliveries', mission.get('max_total_deliveries', 4))),
-        'max_targets_per_trip': int(match.get('max_targets_per_trip', mission.get('max_targets_per_trip', 3))),
-        'first_trip_single_green': bool(match.get('first_trip_single_green', True)),
-        'operator_clear_required': bool(match.get('operator_clear_required', mission.get('operator_clear_required', True))),
-        'match_duration_s': _nonneg(match.get('match_duration_s', mission.get('match_duration_s', 0.0)), 'match.match_duration_s'),
+        'auto_start': _as_bool(match['auto_start'], 'match.auto_start'),
+        'max_targets_per_trip': max_targets_per_trip,
+        'first_trip_single_green': _as_bool(match['first_trip_single_green'], 'match.first_trip_single_green'),
+        'operator_clear_required': _as_bool(match['operator_clear_required'], 'match.operator_clear_required'),
         'active_departure_zone': zone_name,
-        'green_class_id': int(classes.get('green', 0)),
-        'blue_class_id': int(classes.get('blue', 1)),
-        'black_class_id': int(classes.get('black', 2)),
-        'orange_class_id': int(classes.get('orange', 3)),
+        'green_class_id': class_ids['green'],
+        'blue_class_id': class_ids['blue'],
+        'black_class_id': class_ids['black'],
+        'orange_class_id': class_ids['orange'],
         'start_x_m': start[0],
         'start_y_m': start[1],
         'start_yaw_rad': math.atan2(dy, dx),
@@ -500,13 +497,13 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'pile_y_m': pile[1],
         'center_search_standoff_m': _nonneg(arena.get('center_search_standoff_m', 0.20), 'arena.center_search_standoff_m'),
         'arena_half_extent_m': _nonneg(arena.get('arena_half_extent_m', 1.35), 'arena.arena_half_extent_m'),
-        'avoid_opponent_safe_zone': bool(arena.get('avoid_opponent_safe_zone', True)),
+        'avoid_opponent_safe_zone': _as_bool(arena.get('avoid_opponent_safe_zone', True), 'arena.avoid_opponent_safe_zone'),
         'safe_zone_x_m': safe[0],
         'safe_zone_y_m': safe[1],
         'safe_zone_yaw_rad': deg(f'{zone_name}.safe_yaw_deg', safe[2]),
         'left_half_lateral_offset_m': _as_number(zone.get('left_half_lateral_offset_m', 0.155), 'left_half_lateral_offset_m'),
         'right_half_lateral_offset_m': _as_number(zone.get('right_half_lateral_offset_m', -0.155), 'right_half_lateral_offset_m'),
-        'scatter_enabled': bool(scatter.get('enabled', True)),
+        'scatter_enabled': _as_bool(scatter.get('enabled', True), 'scatter.enabled'),
         'scatter_spin_angle_rad': deg('scatter.spin_angle_deg', scatter.get('spin_angle_deg', 360.0)),
         'scatter_spin_wz_rad_s': _as_number(scatter.get('spin_wz_rad_s', 2.20), 'scatter.spin_wz_rad_s'),
         'scatter_spin_vx_mps': _as_number(scatter.get('spin_vx_mps', 0.0), 'scatter.spin_vx_mps'),
@@ -515,18 +512,17 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'gripper_close_deg': _as_number(gripper.get('close_deg', -50.0), 'gripper.close_deg'),
         'gripper_cmd_timeout_ms': int(_nonneg(gripper.get('cmd_timeout_ms', 1500), 'gripper.cmd_timeout_ms')),
         'gripper_wait_timeout_s': _nonneg(gripper.get('wait_timeout_s', 0.0), 'gripper.wait_timeout_s'),
-        'keep_closed_while_moving': bool(gripper.get('keep_closed_while_moving', True)),
+        'keep_closed_while_moving': _as_bool(gripper.get('keep_closed_while_moving', True), 'gripper.keep_closed_while_moving'),
         'grasp_advance_speed_mps': _nonneg(gripper.get('grasp_advance_speed_mps', 0.18), 'gripper.grasp_advance_speed_mps'),
         'grasp_advance_duration_s': _nonneg(gripper.get('grasp_advance_duration_s', 0.12), 'gripper.grasp_advance_duration_s'),
         **_cargo_geometry_params(cfg),
-        'roi_enabled': bool(roi.get('enabled', True)),
         'roi_x': roi_xywh[0],
         'roi_y': roi_xywh[1],
-        'roi_w': _nonneg(roi_xywh[2], 'gripper.roi.width'),
-        'roi_h': _nonneg(roi_xywh[3], 'gripper.roi.height'),
+        'roi_w': _positive(roi_xywh[2], 'gripper.roi.width'),
+        'roi_h': _positive(roi_xywh[3], 'gripper.roi.height'),
         'roi_min_confidence': _nonneg(roi.get('min_confidence', 0.25), 'gripper.roi.min_confidence'),
-        'roi_confirm_frames': int(_nonneg(roi.get('confirm_frames', 3), 'gripper.roi.confirm_frames')),
-        'roi_min_pass_frames': int(_nonneg(roi.get('min_pass_frames', 2), 'gripper.roi.min_pass_frames')),
+        'roi_confirm_frames': roi_confirm_frames,
+        'roi_min_pass_frames': roi_min_pass_frames,
         'roi_timeout_s': _nonneg(roi.get('timeout_s', 0.65), 'gripper.roi.timeout_s'),
         'roi_fail_retreat_speed_mps': _nonneg(recover.get('retreat_speed_mps', 0.22), 'gripper.roi_fail_recovery.retreat_speed_mps'),
         'roi_fail_retreat_duration_s': _nonneg(recover.get('retreat_duration_s', 0.70), 'gripper.roi_fail_recovery.retreat_duration_s'),
@@ -540,14 +536,17 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'right_half_target_y': right_half[1],
         'zone_align_tol_x': _nonneg(zone_tol[0], 'drop.zone_align_tol_x'),
         'zone_align_tol_y': _nonneg(zone_tol[1], 'drop.zone_align_tol_y'),
-        'zone_align_confirm_frames': int(_nonneg(drop.get('zone_align_confirm_frames', 2), 'drop.zone_align_confirm_frames')),
-        'zone_align_timeout_s': _nonneg(drop.get('zone_align_timeout_s', 4.0), 'drop.zone_align_timeout_s'),
-        'blind_push_speed_mps': _nonneg(drop.get('blind_push_speed_mps', 0.25), 'drop.blind_push_speed_mps'),
-        'blind_push_duration_s': _nonneg(drop.get('blind_push_duration_s', 1.00), 'drop.blind_push_duration_s'),
+        'zone_align_confirm_frames': int(confirm_frames),
+        'zone_parallel_tol_rad': math.radians(parallel_deg),
+        'zone_align_timeout_s': _positive(drop.get('zone_align_timeout_s', 4.0), 'drop.zone_align_timeout_s'),
+        'release_speed_mps': _positive(drop.get('release_speed_mps', 0.25), 'drop.release_speed_mps'),
+        'release_advance_m': _positive(drop.get('release_advance_m', 0.25), 'drop.release_advance_m'),
         'retreat_speed_mps': _nonneg(drop.get('retreat_speed_mps', 0.25), 'drop.retreat_speed_mps'),
         'retreat_duration_s': _nonneg(drop.get('retreat_duration_s', 1.15), 'drop.retreat_duration_s'),
-        'realign_update_yaw': bool(drop.get('realign_update_yaw', False)),
+        'realign_update_yaw': _as_bool(drop.get('realign_update_yaw', False), 'drop.realign_update_yaw'),
         'nav_kp_xy': _nonneg(control.get('nav_kp_xy', 1.40), 'control.nav_kp_xy'),
+        'command_delay_s': delay,
+        'load_boost_limit': boost,
         'nav_max_speed_mps': _nonneg(control.get('nav_max_speed_mps', 0.50), 'control.nav_max_speed_mps'),
         'nav_kp_yaw': _nonneg(control.get('nav_kp_yaw', 2.20), 'control.nav_kp_yaw'),
         'nav_max_wz_rad_s': _nonneg(control.get('nav_max_wz_rad_s', 2.00), 'control.nav_max_wz_rad_s'),
@@ -557,19 +556,16 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
         'cargo_target_y': cargo_xy[1],
         'cargo_align_tol_x': _nonneg(cargo_tol[0], 'control.cargo_align_tol_x'),
         'cargo_align_tol_y': _nonneg(cargo_tol[1], 'control.cargo_align_tol_y'),
-        'cargo_align_confirm_frames': int(_nonneg(control.get('cargo_align_confirm_frames', 2), 'control.cargo_align_confirm_frames')),
-        'cargo_lateral_gate_norm': _nonneg(control.get('cargo_lateral_gate_norm', 0.10), 'control.cargo_lateral_gate_norm'),
+        'cargo_align_confirm_frames': cargo_align_confirm_frames,
+        'cargo_lateral_gate_norm': _positive(control.get('cargo_lateral_gate_norm', 0.10), 'control.cargo_lateral_gate_norm'),
         'cargo_servo_timeout_s': _nonneg(control.get('cargo_servo_timeout_s', 6.0), 'control.cargo_servo_timeout_s'),
         'search_patrol_period_s': _nonneg(control.get('search_patrol_period_s', 8.0), 'control.search_patrol_period_s'),
         'servo_kp_zone': _nonneg(control.get('servo_kp_zone', 2.20), 'control.servo_kp_zone'),
         'servo_max_zone_mps': _nonneg(control.get('servo_max_zone_mps', 0.30), 'control.servo_max_zone_mps'),
-        'servo_kp_cargo_x': _nonneg(control.get('servo_kp_cargo_x', 0.65), 'control.servo_kp_cargo_x'),
-        'servo_kp_cargo_y': _nonneg(control.get('servo_kp_cargo_y', 0.60), 'control.servo_kp_cargo_y'),
+        'servo_kp_cargo': _positive(control.get('servo_kp_cargo', 1.8), 'control.servo_kp_cargo'),
         'servo_max_cargo_mps': _nonneg(control.get('servo_max_cargo_mps', 0.35), 'control.servo_max_cargo_mps'),
         'scan_wz_rad_s': _nonneg(control.get('scan_wz_rad_s', 0.45), 'control.scan_wz_rad_s'),
         'scan_half_sector_rad': deg('control.scan_half_sector_deg', control.get('scan_half_sector_deg', 75.0)),
-        'image_width': int(img.get('width', 1920)),
-        'image_height': int(img.get('height', 1080)),
         'vision_task_topic': str(mission.get('vision_task_topic', '/detect_node/active_task')),
         'field_topic': str(mission.get('field_topic', '/detect_node/field/results')),
         'target_topic': str(mission.get('target_topic', '/target_tracker_node/target')),
@@ -578,12 +574,21 @@ def _mission_params(cfg: dict[str, Any], zone_name: str, zone: dict[str, Any]) -
     }
 
 
+def validate_baudrate(value: int | str) -> int:
+    if isinstance(value, str) and value.strip().isdecimal():
+        value = int(value)
+    if not isinstance(value, int) or value not in _VALID_BAUDRATES:
+        raise ConfigError(f'Invalid serial.baudrate {value}, valid: {sorted(_VALID_BAUDRATES)}')
+    return value
+
+
 def compile_node_params(
     cfg: dict[str, Any],
     workspace_root: Path | None = None,
     vision_share: Path | None = None,
     departure_zone_override: str | None = None,
     safe_zone_override: str | None = None,
+    profile: str = 'autonomy',
 ) -> dict[str, dict[str, Any]]:
     """将 YAML 配置编译并校验为各 ROS 2 节点参数字典。"""
     base_dir = workspace_root or Path(__file__).resolve().parents[3]
@@ -592,17 +597,28 @@ def compile_node_params(
     camera = cfg.get('camera', {})
     shared = cfg.get('shared', {})
     img = shared.get('image', {})
-    classes = shared.get('classes', {})
+    class_ids, candidate_ids, candidate_points = _shared_class_config(cfg)
     vision = cfg.get('vision', {})
     det = vision.get('detect', {})
     tracking = cfg.get('tracking', {})
     trk = tracking.get('track', {})
     sel = tracking.get('select', {})
     gripper = cfg.get('gripper', {})
-    mission = cfg.get('match', {})
-    legacy_mission = cfg.get('mission', {})
     console = cfg.get('console', {})
+    lifecycle = cfg.get('lifecycle', {})
+    service_timeout = _as_number(lifecycle.get('service_timeout_s', 5.0), 'lifecycle.service_timeout_s')
+    configure_timeout = _as_number(lifecycle.get('configure_timeout_s', 30.0), 'lifecycle.configure_timeout_s')
+    if min(service_timeout, configure_timeout) <= 0:
+        raise ConfigError('lifecycle.service_timeout_s and lifecycle.configure_timeout_s must be positive')
     zone_name, zone = _selected_zone(cfg, departure_zone_override, safe_zone_override)
+
+    # 检测框坐标是采集像素，采集、选块与夹爪投影必须共用一套尺寸。
+    for axis in ('width', 'height'):
+        size = img.get(axis)
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ConfigError(f'shared.image.{axis} must be a positive integer')
+        if axis in camera and camera[axis] != size:
+            raise ConfigError(f'camera.{axis} conflicts with shared.image.{axis}')
 
     detect_params: dict[str, Any] = {
         'task': str(det.get('task', 'both')),
@@ -618,13 +634,13 @@ def compile_node_params(
         'mask_label_offset': int(det.get('mask_label_offset', 1)),
         'max_masks': int(det.get('max_masks', 32)),
         'publish_masks': bool(det.get('publish_masks', False)),
-        'publish_field_results': bool(det.get('publish_field_results', True)),
+        'publish_field_results': _as_bool(det.get('publish_field_results', True), 'vision.detect.publish_field_results'),
         'publish_raw': bool(det.get('publish_raw', False)),
         'publish_processed': bool(det.get('publish_processed', False)),
         'raw_max_fps': float(det.get('raw_max_fps', 100.0)),
         'camera_device': str(camera.get('device', '/dev/video0')),
-        'camera_width': int(camera.get('width', img['width'])),
-        'camera_height': int(camera.get('height', img['height'])),
+        'camera_width': img['width'],
+        'camera_height': img['height'],
         'camera_fps': int(camera.get('fps', 120)),
         'camera_brightness': int(det.get('camera_brightness', 175)),
         'camera_fourcc': str(camera.get('fourcc', 'MJPG')),
@@ -638,15 +654,24 @@ def compile_node_params(
         'publish_status': bool(det.get('publish_status', True)),
         'frame_id': str(det.get('frame_id', 'camera_optical_frame')),
     }
+    if profile == 'autonomy':
+        if detect_params['task'] != 'both':
+            raise ConfigError('自动搬运需要 vision.detect.task: both')
+        if not detect_params['publish_field_results']:
+            raise ConfigError('自动搬运需要 vision.detect.publish_field_results: true')
     detect_params.update(_compile_field_params(vision))
     if 'use_blue_interior' in zone:
         detect_params['field.use_blue_interior'] = bool(zone['use_blue_interior'])
-    max_supply_count = int(mission.get('max_supply_count', legacy_mission.get('max_supply_count', 2)))
     mission_params = _mission_params(cfg, zone_name, zone)
+    mission_params.update(image_width=img['width'], image_height=img['height'])
+    # 场地边界恢复与半区伺服共用地面投影，横向和前向安装偏移不影响边界间距。
+    ground_projection = (
+        'camera_fx_px', 'camera_fy_px', 'camera_cx_px', 'camera_cy_px',
+        'camera_z_m', 'camera_pitch_rad',
+    )
+    detect_params.update({key: mission_params[key] for key in ground_projection})
 
-    baudrate = int(serial.get('baudrate', 921600))
-    if baudrate not in _VALID_BAUDRATES:
-        raise ConfigError(f'Invalid serial.baudrate {baudrate}, valid: {sorted(_VALID_BAUDRATES)}')
+    baudrate = validate_baudrate(serial.get('baudrate', 921600))
     cmd_timeout_ms = int(serial.get('cmd_timeout_ms', 300))
     teleop_timeout_ms = int(serial.get('teleop_timeout_ms', 250))
     if cmd_timeout_ms <= 0 or teleop_timeout_ms <= 0:
@@ -704,22 +729,30 @@ def compile_node_params(
             'delta_t': int(trk.get('delta_t', 3)),
             'use_byte': bool(trk.get('use_byte', False)),
             'reset_timeout_s': float(trk.get('reset_timeout_s', 1.0)),
-            'image_width': int(img.get('width', 1920)),
-            'image_height': int(img.get('height', 1080)),
-            'blue_min_distance_ratio': float(sel.get('blue_min_distance_ratio', 0.10)),
-            'candidate_class_ids': [int(x) for x in shared.get('candidate_ids', [0, 2, 3])],
-            'candidate_class_points': [float(x) for x in shared.get('candidate_class_points', [5.0, 10.0, 15.0])],
-            'blue_class_id': int(classes.get('blue', 1)),
-            'first_class_id': int(classes.get('green', 0)),
-            'supply_class_ids': [int(classes.get('green', 0)), int(classes.get('black', 2))],
-            'max_supply_count': max_supply_count,
+            'image_width': img['width'],
+            'image_height': img['height'],
+            'candidate_class_ids': candidate_ids,
+            'candidate_class_points': candidate_points,
+            'blue_class_id': class_ids['blue'],
+            'first_class_id': class_ids['green'],
+            'orange_class_id': mission_params['orange_class_id'],
+            **{key: mission_params[key] for key in (
+                *ground_projection, 'camera_x_m', 'camera_y_m',
+                'cargo_center_height_m', 'cargo_target_x', 'cargo_target_y', 'cargo_align_tol_y',
+                'roi_x', 'roi_y', 'roi_w', 'roi_h',
+                'gripper_roi_x_min_m', 'gripper_roi_x_max_m', 'gripper_roi_half_width_m',
+                'grasp_advance_speed_mps', 'grasp_advance_duration_s', 'cargo_lateral_gate_norm',
+                'first_trip_single_green', 'max_targets_per_trip',
+            )},
         },
         'mission_node': mission_params,
         'system_console_node': {
+            'teleop_profile': profile == 'teleop',
             'departure_zone': mission_params['active_departure_zone'],
             'safe_zone': 'blue' if detect_params['field.use_blue_interior'] else 'red',
             'web_host': str(console.get('web_host', '127.0.0.1')),
             'web_port': int(console.get('web_port', 8092)),
+            'teleop_timeout_ms': teleop_timeout_ms,
             'gripper_open_deg': float(gripper.get('open_deg', 0.0)),
             'gripper_close_deg': float(gripper.get('close_deg', -50.0)),
             'gripper_cmd_timeout_ms': int(gripper.get('cmd_timeout_ms', 1500)),
@@ -728,7 +761,8 @@ def compile_node_params(
         },
         'lifecycle_manager_node': {
             'autostart': True,
-            'service_timeout_s': 5.0,
+            'service_timeout_s': service_timeout,
+            'configure_timeout_s': configure_timeout,
         },
         'urdf_args': {
             'chassis_radius': str(chassis_radius_m),

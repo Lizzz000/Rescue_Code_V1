@@ -313,7 +313,7 @@ std::vector<cv::Point2f> priorQuad(const std::vector<cv::Point2f> & pts)
   return orderCorners(quad);
 }
 
-// 阶段: 四边形拟合 —— 分边取最外侧点 -> 鲁棒直线 -> 相邻边求交；缺边用先验/上一帧预测补，角点离先验太远则整体退回先验框。
+// 从本帧轮廓分边取最外侧点，再对鲁棒直线求交。
 // 把紫色像素分配到四条边, 并只保留每条边的"最外侧"点。
 //
 // 为什么不用"按位置比例分组" (上 35%/下 35%/左 30%/右 30%):
@@ -555,22 +555,14 @@ FitOut fitQuad(const QuadEvidence & evidence, const FieldConfig & cfg)
     trimNearCorners(lines[2], evidence, cfg, corners, near_rebuilt);
   }
   std::vector<cv::Point2f> quad = orderCorners(corners);
-  // 角点一致性（单侧）：先验凸包来自实测点，真实外沿只会在缺证据或出画处越出凸包；
-  // 角点落进先验内部且离最近先验角超过容差，才说明直线被带偏，此时退回先验框。画外角点必在凸包外，不受此约束。
+  // 画外角点可以越出凸包。实测边明显内缩时，不能把用于分边的粗框当作拟合结果。
   const double tol = cfg.prior_corner_tol_frac * std::max(dist(prior[0], prior[2]), 1.0);
-  bool inward = false;
-  for (const auto & c : quad) {
-    double m = 1e18;
-    for (const auto & pc : prior) {
-      m = std::min(m, dist(c, pc));
+  for (const auto & corner : quad) {
+    if (cv::pointPolygonTest(prior, corner, false) <= 0) {continue;}
+    if (std::none_of(prior.begin(), prior.end(), [&](const auto & p) {return dist(corner, p) <= tol;})) {
+      out.reason = "实测角点与轮廓不一致";
+      return out;
     }
-    if (m > tol && cv::pointPolygonTest(prior, c, false) > 0) {inward = true;}
-  }
-  if (inward) {
-        // 距离门槛按先验对角线缩放；退回先验只是产生备选几何，仍需调用方检查颜色和边证据。
-    out.quad = std::move(prior);
-    out.used_prior_fallback = true;
-    return out;
   }
   out.quad = std::move(quad);
   return out;
@@ -737,7 +729,8 @@ InnerQuad fitInnerQuad(
   const float w = size.width - 1.f, h = size.height - 1.f;
   const std::vector<cv::Point2f> rect{{0, 0}, {w, 0}, {w, h}, {0, h}};
   const cv::Mat forward = cv::getPerspectiveTransform(outer, rect);
-  const cv::Mat inverse = forward.inv();
+  cv::Mat inverse;
+  if (!cv::invert(forward, inverse) || !cv::checkRange(inverse)) {return {};}
   // 在处理图上保留独立像素证据，避免外框连着背景时，固定大小的鸟瞰把可见地面压成不足几行。
   auto scan_quad = outer;
   if (missing_purple_side == 1 || missing_purple_side == 3) {
@@ -923,11 +916,19 @@ InnerQuad fitInnerQuad(
   const float iw = inner.width - 1.f, ih = inner.height - 1.f;
   const float near_y = static_cast<float>(ih *
     (1.0 + cfg.wall_thickness_m / (cfg.field_h_m - 2.0 * cfg.wall_thickness_m)));
-  const cv::Mat ground = cv::getPerspectiveTransform(
-    std::vector<cv::Point2f>{{0, 0}, {iw, 0}, {iw, near_y}, {0, near_y}}, image);
-  std::vector<cv::Point2f> corners;
-  cv::perspectiveTransform(std::vector<cv::Point2f>{{0, 0}, {iw, 0}, {iw, ih}, {0, ih}}, corners, ground);
-  cv::perspectiveTransform(corners, out.quad, inverse);
+  const auto project = [&](const std::vector<cv::Point2f> & points) {
+      const cv::Mat ground = cv::getPerspectiveTransform(
+        std::vector<cv::Point2f>{{0, 0}, {iw, 0}, {iw, near_y}, {0, near_y}}, points);
+      std::vector<cv::Point2f> corners;
+      cv::perspectiveTransform(std::vector<cv::Point2f>{{0, 0}, {iw, 0}, {iw, ih}, {0, ih}}, corners, ground);
+      cv::perspectiveTransform(corners, out.quad, inverse);
+      // isConvexQuad 同时拒绝非有限叉积，包括任一坐标非有限的情况。
+      return isConvexQuad(out.quad);
+    };
+  if (!project(image)) {
+    out = {};
+    if (!inside || !project({{tx, ty}, {w - tx, ty}, {w - tx, h}, {tx, h}})) {return {};}
+  }
   return out;
 }
 

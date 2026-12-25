@@ -1,6 +1,6 @@
 # Rescue_omni 离线工具与仿真集
 
-所有工具脚本均在仓库根目录执行，不依赖下位机硬件。
+所有工具脚本均在仓库根目录执行，不依赖下位机硬件。宿主机自检与仿真路线预览需要 Python 的 PyYAML 包。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -12,6 +12,13 @@
 | `tools/sim/gazebo_backend.py` / `gazebo_robot.py` / `gazebo_world.py` | Gazebo Sim 场地生成、三轮全向车体 SDF 与传输后端 |
 | `tools/sim/gazebo_vision/` | Gazebo 虚拟相机 + ONNX Runtime CPU 推理仿真视觉节点 |
 
+在 Linux 或 WSL 的 ROS 2 Jazzy 环境构建 `omni_control` 及其依赖后，从仓库根目录运行以下跨节点回归。脚本使用虚拟串口，检查任务重试、急停锁存、节点重新配置和人工恢复。请使用与实车隔离的 ROS 域。
+
+```bash
+source Jetson/install/setup.bash
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=174 python3 tools/protocol/test_estop_ros.py
+```
+
 ## 常用命令（仓库根目录）
 
 ```bash
@@ -22,3 +29,24 @@ python tools/protocol/mock_stm32_chassis.py --self-test
 ```
 
 宿主机脚本还会编译 OC-SORT 核心和跟踪适配层，验证框重叠、检测顺序变化和遮挡恢复。默认从 Linux 的 `/usr/include/eigen3` 或 Windows 编译器安装目录的 `include/eigen3` 读取 Eigen。其他安装位置可将 `EIGEN3_INCLUDE_DIR` 指向包含 `Eigen/Dense` 的目录。未找到头文件时，汇总会标明跳过该组。
+
+`tools/sim/test_pickup_loop.cpp` 由宿主机脚本编译，覆盖两种分辨率下的选块、接近、进爪和验收，并用双橙误夹与蓝块贴窗的仿真坐标做回归。
+
+Linux 闭环为每个运行中的实例独占一个本机 ROS 域，范围为 80–99。`summary.json` 记录域编号。不同进程仍需使用不同日志目录。
+
+ROS 2 自动搬运闭环默认达到完整裁判验收条件后结束，`--timeout-s` 是最长等待时间（默认 85 s）。检查持续搬运时使用 `--duration-s`，整个观测窗口内保持自动任务运行，到期再按投放、复位、复访及违规结果评分。两种参数互斥。提前退出的子进程或意外停机都会使验收失败。
+
+```bash
+python3 tools/sim/ros2_sim_harness.py --ros2-closed-loop --zone 3 --chassis-stress \
+  --duration-s 240 --min-deliveries 3 --log-dir /tmp/omni-continuous-blue
+```
+
+`events.jsonl` 记录目标 ID 切换时的类别、置信度、归一化框中心及尺寸，保留原有状态、抓取验收和投放日志，便于定位反复换目标与抓取超时。
+
+长时间连续供料试验只用于 ROS 2 积分仿真。开局放一块绿，正确投放且堆区清空后再补一绿一黑。补料本身不计件，投放、复访和违规判定保持不变。下面的参数用于检验超过原有时长和件数后能否继续搬运。可在 `events.jsonl` 中按 `event=release` 核对每次落点与时间。
+
+```bash
+python3 tools/sim/ros2_sim_harness.py --ros2-closed-loop --zone 1 --chassis-stress \
+  --install-prefix "$PWD/Jetson/install" --continuous-feed --duration-s 223 \
+  --min-deliveries 17 --log-dir /tmp/omni-continuous-feed
+```

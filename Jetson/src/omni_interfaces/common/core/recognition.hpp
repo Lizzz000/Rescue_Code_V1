@@ -6,6 +6,7 @@
 // Copyright 2026 li
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -47,6 +48,20 @@ struct NormalizedRoi
 {
   // x、y 为左上角，宽高为相对图像尺寸的比例；归一化基准由调用节点提供。
   double x{0}, y{0}, width{0}, height{0};
+
+  bool contains(double cx, double cy) const
+  {
+    return cx >= x && cx <= x + width && cy >= y && cy <= y + height;
+  }
+
+  // 蓝块和未知物的中心入窗，或至少四分之一框面积入窗，均不能闭爪带走。
+  bool coversObstacle(double cx, double cy, double w, double h) const
+  {
+    if (contains(cx, cy)) {return true;}
+    const double dx = std::min(x + width, cx + w * 0.5) - std::max(x, cx - w * 0.5);
+    const double dy = std::min(y + height, cy + h * 0.5) - std::max(y, cy - h * 0.5);
+    return dx > 0.0 && dy > 0.0 && dx * dy >= 0.25 * w * h;
+  }
 };
 
 // 纯值框、置信度与数字类别校验；ROS 边界和算法使用同一判据。

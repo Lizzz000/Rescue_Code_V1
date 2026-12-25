@@ -144,3 +144,38 @@ TEST(OCSortCore, IdentityRemainsPositiveAcrossSigned32BitBoundary) {
   EXPECT_EQ(ids, (std::set<std::uint64_t>{2147483646, 2147483647, 2147483648}));
   KalmanBoxTracker::count.store(saved);
 }
+
+TEST(OCSortCore, ByteAndUnmatchedRematchReuseLapHelper) {
+  OCSort tracker(.5f, 5, 1, .3f, 3, "iou", .2f, true);
+  Eigen::MatrixXf init(2, 6);
+  init.row(0) = detection(10.0f);
+  init.row(1) = detection(200.0f);
+  const auto first = tracker.update(init);
+  ASSERT_EQ(first.size(), 2u);
+
+  // Step target 1 at +20 px/frame (IoU = 0.333 >= 0.3) to build Kalman velocity.
+  Eigen::MatrixXf step1(2, 6);
+  step1 << 10.0f, 10.0f, 50.0f, 50.0f, 0.90f, 0.0f,
+           220.0f, 10.0f, 260.0f, 50.0f, 0.90f, 0.0f;
+  ASSERT_EQ(tracker.update(step1).size(), 2u);
+
+  Eigen::MatrixXf step2(2, 6);
+  step2 << 10.0f, 10.0f, 50.0f, 50.0f, 0.90f, 0.0f,
+           240.0f, 10.0f, 280.0f, 50.0f, 0.90f, 0.0f;
+  const auto before = tracker.update(step2);
+  ASSERT_EQ(before.size(), 2u);
+
+  // Target 0 drops to weak BYTE confidence (second pass).
+  // Target 1 snaps back to 225..265: vs Kalman prediction (~260..300) IoU ~ 0.07 < 0.3,
+  // while vs last_observation (240..280) IoU ~ 0.45 >= 0.3, forcing the unmatched lapMatch rematch.
+  Eigen::MatrixXf next(2, 6);
+  next << 11.0f, 10.0f, 51.0f, 50.0f, 0.25f, 0.0f,
+          225.0f, 10.0f, 265.0f, 50.0f, 0.90f, 0.0f;
+  const auto matched = tracker.update(next);
+  ASSERT_EQ(matched.size(), 2u);
+  for (const auto & track : matched) {
+    const bool right = track.box(0) > 100.0f;
+    const auto & previous = (before[0].box(0) > 100.0f) == right ? before[0] : before[1];
+    EXPECT_EQ(track.id, previous.id);
+  }
+}

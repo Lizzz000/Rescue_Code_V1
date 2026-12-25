@@ -1,4 +1,4 @@
-// 阅读：TensorRT 引擎的构建、文件验收和精度回退。
+// 阅读：TensorRT 引擎的按指定精度构建和文件验收。
 // 缓存身份和内嵌 ONNX 读取在 engine_cache.cpp。
 // 逐帧推理不经过这里。生产启动只加载已经建好的引擎。
 #include "yolo/engine/engine.hpp"
@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -41,25 +42,6 @@ std::string lower(std::string s)
   return s;
 }
 
-// 规范化构建选项，缓存键使用与实际构建相同的精度名。
-std::string buildPrecision(const BuildOptions & options, std::string & error)
-{
-  const std::string p = lower(options.precision);
-#if NV_TENSORRT_MAJOR >= 11
-  if ((p == "auto" || p == "model") && options.int8_calib_dir.empty()) {return "model";}
-  error = "TensorRT 11 uses precision encoded in the ONNX model. Use precision 'model' "
-    "without int8_calib_dir. For mixed precision or INT8, convert the ONNX offline and "
-    "keep FLOAT inputs and outputs (use explicit quantize/dequantize nodes for INT8).";
-#else
-  if (p == "auto") {return "fp16";}
-  if (p == "fp16" || p == "half") {return "fp16";}
-  if (p == "int8" || p == "int8_entropy") {return "int8";}
-  if (p == "fp32" || p == "float32" || p == "none" || p.empty()) {return "fp32";}
-  error = "unknown precision '" + options.precision + "' (use auto, fp32, fp16 or int8)";
-#endif
-  return "";
-}
-
 /// 当前设备的签名，例如 "Orin/sm87"（型号字符串以驱动报告为准）。取不到时返回 "unknown-gpu"。
 std::string deviceSignature()
 {
@@ -68,120 +50,6 @@ std::string deviceSignature()
   cudaDeviceProp prop{};
   if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {return "unknown-gpu";}
   return std::string(prop.name) + "/sm" + std::to_string(prop.major) + std::to_string(prop.minor);
-}
-
-#include <sstream>
-
-// ---- 原 engine.hpp 的 inline 实现（v3 拆分移入，声明仍在 engine.hpp） ----
-namespace vision {
-std::size_t parseBuildInteger(
-  std::string_view text, std::size_t minimum, std::size_t maximum, const char * name)
-{
-  if (text.empty()) {throw std::invalid_argument(std::string(name) + " must not be empty");}
-  std::size_t value = 0;
-  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, 10);
-  if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
-    value < minimum || value > maximum)
-  {
-    throw std::invalid_argument(std::string(name) + " must be a decimal integer in " +
-      std::to_string(minimum) + ".." + std::to_string(maximum));
-  }
-  return value;
-}
-
-bool writeBinaryPayload(std::ostream & stream, const void * data, std::size_t size)
-{
-  if (!data || size == 0 ||
-    size > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
-  {return false;}
-  stream.write(static_cast<const char *>(data), static_cast<std::streamsize>(size));
-  stream.flush();
-  return static_cast<bool>(stream);
-}
-
-bool writeBinaryComplete(
-  const std::filesystem::path & path, const void * data, std::size_t size)
-{
-  if (!data || size == 0 ||
-    size > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
-  {return false;}
-  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-  if (!stream) {return false;}
-  const bool written = writeBinaryPayload(stream, data, size);
-  stream.close();
-  return written && !stream.fail();
-}
-}  // namespace vision
-
-std::vector<std::string> precisionAttempts(const std::string & requested)
-{
-#if NV_TENSORRT_MAJOR >= 11
-  if (requested == "model") {return {requested};}
-  return {};
-#else
-  if (requested != "fp32" && requested != "fp16" && requested != "int8") {
-    return {};
-  }
-  std::vector<std::string> attempts{requested};
-  if (requested == "int8") {attempts.push_back("fp16");}
-  return attempts;
-#endif
-}
-
-std::vector<std::string> calibrationImages(const std::string & dir)
-{
-  std::vector<std::string> images;
-  std::error_code error;
-  std::filesystem::directory_iterator entry(std::filesystem::path(dir), error);
-  const std::filesystem::directory_iterator end;
-  while (!error && entry != end) {
-    std::error_code file_error;
-    if (entry->is_regular_file(file_error)) {
-      std::string extension = entry->path().extension().string();
-      std::transform(extension.begin(), extension.end(), extension.begin(),
-        [](unsigned char c) {return static_cast<char>(std::tolower(c));});
-      if (extension == ".jpg" || extension == ".jpeg" || extension == ".png" ||
-        extension == ".bmp" || extension == ".webp")
-      {
-        images.push_back(entry->path().string());
-      }
-    }
-    entry.increment(error);
-  }
-  std::sort(images.begin(), images.end());
-  return images;
-}
-
-std::string calibrationImageHash(const std::string & path)
-{
-  std::ifstream image(path, std::ios::binary);
-  if (!image) {return "unreadable";}
-  std::uint64_t hash = 14695981039346656037ULL;
-  std::array<char, 65536> buffer;
-  while (image) {
-    image.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    for (std::streamsize i = 0; i < image.gcount(); ++i) {
-      hash ^= static_cast<unsigned char>(buffer[static_cast<std::size_t>(i)]);
-      hash *= 1099511628211ULL;
-    }
-  }
-  if (!image.eof()) {return "unreadable";}
-  std::ostringstream digest;
-  digest << std::hex << hash;
-  return digest.str();
-}
-
-std::string calibrationDatasetFingerprint(const std::string & dir)
-{
-  if (dir.empty()) {return "none";}
-  const auto images = calibrationImages(dir);
-  std::ostringstream fingerprint;
-  fingerprint << dir.size() << ':' << dir << '#' << images.size();
-  for (const auto & image : images) {
-    const std::string name = std::filesystem::path(image).filename().string();
-    fingerprint << '|' << name.size() << ':' << name << ':' << calibrationImageHash(image);
-  }
-  return fingerprint.str();
 }
 
 bool resolveSegOutputLayout(
@@ -319,8 +187,6 @@ bool validateSegEngineTensors(
   return true;
 }
 
-// 缓存身份、内嵌 ONNX 读取和文件迁移在 engine_cache.cpp。
-
 bool BuildCancellation::requested() const noexcept
 {
   if (cancelled_.load()) {return true;}
@@ -328,7 +194,7 @@ bool BuildCancellation::requested() const noexcept
   try {
     if (!predicate_()) {return cancelled_.load();}
   } catch (...) {
-    // 回调失败后不再继续构建或把失败写成 INT8 不可用标记。
+    // 停止谓词异常时锁存取消状态，避免异常逃出 noexcept 回调。
   }
   cancelled_.store(true);
   return true;
@@ -425,7 +291,7 @@ bool checkTensorRTRuntime(std::string & error)
 
 static bool verifyEngineFileImpl(
   const std::filesystem::path & engine_path, std::string & error,
-  const std::size_t * class_count)
+  const std::size_t * class_count, int dla_core)
 {
   const std::string context = " (runtime TensorRT " + runtimeTensorRTVersion() + ", GPU " +
     deviceSignature() + ")";
@@ -445,11 +311,14 @@ static bool verifyEngineFileImpl(
     error = "failed to create a TensorRT runtime" + context;
     return false;
   }
+  if (dla_core != -1) {
+    if (!validateDlaCore(dla_core, runtime->getNbDLACores(), error)) {return false;}
+    runtime->setDLACore(dla_core);
+  }
   // 声明顺序保证 engine 先于 runtime 析构。
   std::unique_ptr<nvinfer1::ICudaEngine> engine(
     runtime->deserializeCudaEngine(blob.data(), blob.size()));
   if (!engine) {
-    // 本函数只返回失败，不构建或回退；生产调用方仍要求预构建引擎，离线构建由独立入口处理。
     error = "cannot deserialize TensorRT engine " + engine_path.string() + context +
       ". A serialized engine only loads with the TensorRT version and GPU it was built for. "
       "Select an existing compatible .trt/.engine built for this runtime environment. "
@@ -494,32 +363,14 @@ static bool verifyEngineFileImpl(
 
 bool verifyEngineFile(const std::filesystem::path & engine_path, std::string & error)
 {
-  return verifyEngineFileImpl(engine_path, error, nullptr);
+  return verifyEngineFileImpl(engine_path, error, nullptr, -1);
 }
 
 bool verifyEngineFileForClasses(
-  const std::filesystem::path & engine_path, std::string & error, std::size_t class_count)
+  const std::filesystem::path & engine_path, std::string & error, std::size_t class_count,
+  int dla_core)
 {
-  return verifyEngineFileImpl(engine_path, error, &class_count);
-}
-
-/// 标定集身份包含目录、稳定排序的候选图片名与完整内容哈希；候选范围与标定器共用。
-/// 等字节数替换图片也会换键；无法解码的候选保守参与指纹，实际取批次时跳过。
-// 清单和内容哈希只改 calibrationDatasetFingerprint()。采样语义变了就递增 kBuilderRevision。
-std::string calibrationFingerprint(const std::string & dir)
-{
-  return calibrationDatasetFingerprint(dir);
-}
-
-std::filesystem::path timingCachePath(
-  const BuildOptions & options,
-  const std::filesystem::path & engine_path)
-{
-  if (!options.use_timing_cache) {return std::filesystem::path();}
-  std::filesystem::path dir = options.cache_dir.empty() ? engine_path.parent_path() :
-    std::filesystem::path(options.cache_dir);
-  if (dir.empty()) {dir = std::filesystem::current_path();}
-  return dir / (engine_path.stem().string() + ".timing.cache");
+  return verifyEngineFileImpl(engine_path, error, &class_count, dla_core);
 }
 
 std::vector<char> readBinary(const std::filesystem::path & path)
@@ -530,14 +381,8 @@ std::vector<char> readBinary(const std::filesystem::path & path)
                            std::istreambuf_iterator<char>());
 }
 
-bool writeBinary(const std::filesystem::path & path, const void * data, std::size_t size)
-{
-  return vision::writeBinaryComplete(path, data, size);
-}
-
-/// 按单一精度做一次构建尝试。这里没有任何回退逻辑。
-bool buildOnce(
-  const std::filesystem::path & onnx, const std::filesystem::path & out,
+static bool buildOnce(
+  const std::filesystem::path & onnx, const EngineCache::Paths & paths,
   const BuildOptions & options,
   const std::string & precision, std::string & error_out,
   BuildCancellation & cancellation)
@@ -548,9 +393,13 @@ bool buildOnce(
       return true;
     };
   if (cancelled()) {return false;}
-  // 声明在 builder 之前，保证 TensorRT 对象析构时 monitor 及其停止状态仍然有效。
+  // 先声明构建器借用的资源，保证它们在 builder 析构后才释放。
   BuildProgressMonitor monitor(cancellation);
   BuildLogger logger;
+#if NV_TENSORRT_MAJOR < 11
+  std::unique_ptr<ImageFolderCalibrator> calibrator;
+#endif
+  std::unique_ptr<nvinfer1::ITimingCache> timing_cache;
 
   std::unique_ptr<nvinfer1::IBuilder> builder(nvinfer1::createInferBuilder(logger));
   if (!builder) {
@@ -558,12 +407,10 @@ bool buildOnce(
     return false;
   }
 
-  const int dla_cores = builder->getNbDLACores();
-  if (options.dla_core >= 0 && dla_cores <= 0) {
-    std::cout << "[engine] dla_core=" << options.dla_core
-              << " requested but this module reports no DLA cores "
-      "(Jetson Orin Nano has none) - building for the GPU"
-              << std::endl;
+  if (options.dla_core != -1 &&
+    !validateDlaCore(options.dla_core, builder->getNbDLACores(), error_out))
+  {
+    return false;
   }
 
   std::unique_ptr<nvinfer1::INetworkDefinition> network(builder->createNetworkV2(0));
@@ -593,7 +440,6 @@ bool buildOnce(
   }
 
   // 在配置、标定缓冲分配及 buildSerializedNetwork 前验收；最终引擎验收仍保留。
-  // 所有精度共用生产输入合同，INT8 失败回退也不能绕过布局拒绝。
   std::vector<SegEngineTensor> inputs;
   for (int i = 0; i < network->getNbInputs(); ++i) {
     const auto * input = network->getInput(i);
@@ -633,40 +479,35 @@ bool buildOnce(
                              options.workspace_mb * vision::kBytesPerMiB);
   config->setBuilderOptimizationLevel(options.builder_optimization_level);
 
-  if (options.dla_core >= 0 && dla_cores > 0) {
-    config->setFlag(nvinfer1::BuilderFlag::kGPU_FALLBACK);
+  if (options.dla_core >= 0) {
     config->setDefaultDeviceType(nvinfer1::DeviceType::kDLA);
     config->setDLACore(options.dla_core);
   }
 
-  // 复用并持久化 tactic timing cache；实际构建时间由目标环境记录，不能从是否命中直接推断。
-  std::unique_ptr<nvinfer1::ITimingCache> timing_cache;
-  const std::filesystem::path timing_path = timingCachePath(options, out);
-  if (options.use_timing_cache && !timing_path.empty()) {
-    const std::vector<char> blob = readBinary(timing_path);
-    // 由 IBuilderConfig 创建计时缓存，再绑定到同一份构建配置。
+  if (options.use_timing_cache) {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(paths.timing, ec);
+    if (ec) {error_out = "cannot inspect timing cache: " + ec.message(); return false;}
+    const auto blob = exists ? readBinary(paths.timing) : std::vector<char>{};
+    if (exists && blob.empty()) {
+      error_out = "empty or unreadable timing cache: " + paths.timing.string();
+      return false;
+    }
     timing_cache.reset(config->createTimingCache(blob.data(), blob.size()));
-    if (timing_cache) {
-      if (!blob.empty()) {
-        std::cout << "[engine] timing cache hit: " << timing_path << std::endl;
-      }
-      config->setTimingCache(*timing_cache, false);
+    if (!timing_cache || !config->setTimingCache(*timing_cache, false)) {
+      error_out = "cannot attach timing cache: " + paths.timing.string();
+      return false;
     }
   }
 
 #if NV_TENSORRT_MAJOR < 11
   // TensorRT 10 支持隐式量化。TensorRT 11 直接使用强类型 ONNX 的类型信息。
-  std::unique_ptr<ImageFolderCalibrator> calibrator;
   if (precision == "int8") {
-    if (options.int8_calib_dir.empty()) {
-      error_out = "precision is int8 but int8_calib_dir is empty";
-      return false;
-    }
     const auto & input_shape = inputs.front().shape;
     const cv::Size input_size(static_cast<int>(input_shape[3]), static_cast<int>(input_shape[2]));
 
     calibrator = std::make_unique<ImageFolderCalibrator>(
-      options.int8_calib_dir, input_size, out.string() + ".calib",
+      options.int8_calib_dir, input_size, paths.calibration.string(),
       network->getInput(0)->getName(), &cancellation);
     if (cancelled()) {return false;}
     if (calibrator->imageCount() == 0) {
@@ -701,19 +542,31 @@ bool buildOnce(
     return false;
   }
 
-  if (options.use_timing_cache && timing_cache && !timing_path.empty()) {
+  const auto stop = [&] {return cancellation.requested();};
+  if (timing_cache) {
     std::unique_ptr<nvinfer1::IHostMemory> serialized(timing_cache->serialize());
     if (cancelled()) {return false;}
-    if (serialized) {
-      writeBinary(timing_path, serialized->data(), serialized->size());
-    }
+    if (!serialized) {error_out = "cannot serialize timing cache"; return false;}
+    const auto verify_timing = [&](const std::filesystem::path & path, std::string & error) {
+        const auto blob = readBinary(path);
+        if (blob.size() != serialized->size() ||
+          std::memcmp(blob.data(), serialized->data(), blob.size()) != 0)
+        {
+          error = "timing cache verification failed: " + path.string();
+          return false;
+        }
+        return true;
+      };
+    if (!vision::commitVerifiedBinary(paths.timing, serialized->data(), serialized->size(),
+        verify_timing, stop, error_out)) {return false;}
   }
 
-  // 写入和关闭均成功，并通过真实 TensorRT 文件验收后才提交正式路径。
-  return vision::commitVerifiedBinary(out, plan->data(), plan->size(), verifyEngineFile,
-    [&] {return cancellation.requested();}, error_out);
+  const auto verify = [&](const std::filesystem::path & path, std::string & error) {
+      return verifyEngineFileImpl(path, error, nullptr, options.dla_core);
+    };
+  return vision::commitVerifiedBinary(paths.engine, plan->data(), plan->size(),
+    verify, stop, error_out);
 }
-
 
 bool isEnginePath(const std::string & path)
 {
@@ -721,23 +574,22 @@ bool isEnginePath(const std::string & path)
   return ext == ".trt" || ext == ".engine";
 }
 
-// 稳定键不受同步工具改动 mtime 影响；legacy 键仅用于精确查找已完成的旧构建。
-bool cacheIdentity(
+static bool cacheIdentity(
   const std::filesystem::path & model, const BuildOptions & options,
   EngineCache::Identity & identity, std::string & error)
 {
-  const auto precision = buildPrecision(options, error);
+  const auto precision = buildPrecision(options, NV_TENSORRT_MAJOR, error);
   if (precision.empty()) {return false;}
   if (!EngineCache::readModel(model, identity, error)) {return false;}
   identity.precision = precision;
   identity.dla_core = options.dla_core;
   identity.gpu = deviceSignature();
+  if (identity.gpu == "unknown-gpu") {error = "cannot identify CUDA device"; return false;}
   identity.tensor_rt = runtimeTensorRTVersion();
   identity.builder_revision = kBuilderRevision;
   identity.workspace_mb = options.workspace_mb;
   identity.optimization_level = options.builder_optimization_level;
-  // 标定目录字符串沿用旧算法，不能先 canonicalize 后使已有 INT8 身份失配。
-  identity.calibration = calibrationFingerprint(options.int8_calib_dir);
+  identity.calibration = calibrationDatasetFingerprint(options.int8_calib_dir);
   return true;
 }
 
@@ -745,14 +597,13 @@ std::string cacheKey(const std::string & onnx_path, const BuildOptions & options
 {
   EngineCache::Identity identity;
   std::string error;
-  if (!cacheIdentity(EngineCache::normalized(onnx_path), options, identity, error)) {
+  if (!cacheIdentity(std::filesystem::canonical(onnx_path), options, identity, error)) {
     throw std::runtime_error("cannot create engine cache identity: " + error);
   }
   return EngineCache::key(identity);
 }
 
 
-// 显式引擎路径只验收后原样返回；仅显式 ONNX 开发请求才进入身份匹配、迁移和必要构建。
 BuildResult resolveEngine(const std::string & model_path, const BuildOptions & options)
 {
   BuildResult result;
@@ -777,8 +628,12 @@ BuildResult resolveEngine(const std::string & model_path, const BuildOptions & o
   std::cout << "[engine] TensorRT runtime " << runtimeTensorRTVersion() << " (headers "
             << compiledTensorRTVersion() << "), GPU " << deviceSignature() << std::endl;
   if (isEnginePath(model_path)) {
+    if (lower(options.precision) != "auto" || !options.int8_calib_dir.empty()) {
+      result.error = "precision and calibration options apply only to ONNX builds";
+      return result;
+    }
     std::string error;
-    const bool verified = verifyEngineFile(model_path, error);
+    const bool verified = verifyEngineFileImpl(model_path, error, nullptr, options.dla_core);
     if (cancelled()) {return result;}
     if (!verified) {result.error = error; return result;}
     result.engine_path = model_path;
@@ -789,153 +644,32 @@ BuildResult resolveEngine(const std::string & model_path, const BuildOptions & o
     result.error = "model_path must be a .onnx, .trt or .engine file, got " + model_path;
     return result;
   }
-  const auto requested = buildPrecision(options, result.error);
-  if (requested.empty()) {return result;}
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(model_path, ec)) {
-    result.error = "model not found: " + model_path;
-    return result;
-  }
-  const std::filesystem::path logical_model(model_path);
-  const auto real_model = std::filesystem::weakly_canonical(logical_model, ec);
+  const auto real_model = std::filesystem::canonical(model_path, ec);
   if (ec) {result.error = "cannot resolve ONNX path: " + ec.message(); return result;}
-  // 未指定目录时使用 ONNX 解析后的真实父目录，符号链接不应把引擎写到临时安装目录。
-  const auto directory = EngineCache::directory(real_model, options.cache_dir);
-  std::filesystem::create_directories(directory, ec);
-  if (ec) {result.error = "cannot create engine cache directory: " + ec.message(); return result;}
-  const auto keep_file = [](const std::filesystem::path &, std::string & error) {
-      error.clear(); return true;
-    };
-  const auto stop = [&] {return cancellation.requested();};
-  std::string last_error;
-  for (const auto & precision : precisionAttempts(requested)) {
-    if (cancelled()) {return result;}
-    BuildOptions attempt = options;
-    attempt.precision = precision;
-    EngineCache::Identity identity;
-    if (!cacheIdentity(real_model, attempt, identity, result.error)) {return result;}
-    if (cancelled()) {return result;}
-    auto logical_identity = identity;
-    logical_identity.filename = logical_model.filename().string();
-    const auto current = EngineCache::paths(directory, identity, false);
-    const auto legacy = EngineCache::legacyCandidates(
-      logical_model, real_model, directory, logical_identity, identity);
+  EngineCache::Identity identity;
+  if (!cacheIdentity(real_model, options, identity, result.error) || cancelled()) {return result;}
 
-    // 附属缓存仅从同模型/运行时/精度/标定身份的旧名迁移，不扫描任意 engine 或失败标记。
-    const auto migrate_sidecars = [&](bool engine_available) {
-        for (const auto & old : legacy) {
-          std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files{
-            {old.calibration, current.calibration}};
-          if (attempt.use_timing_cache) {files.emplace_back(old.timing, current.timing);}
-          for (const auto & file : files) {
-            const auto copied = EngineCache::promote(file.first, file.second, keep_file, stop);
-            if (copied.status == EngineCache::Promotion::Cancelled) {return false;}
-            if (copied.status == EngineCache::Promotion::Failed) {
-              if (!engine_available) {result.error = copied.error; return false;}
-              std::cerr << "[engine] optional cache migration failed: " << copied.error << std::endl;
-            }
-          }
-        }
-        return true;
-      };
-    const auto accept_engine = [&](const char * source) {
-        std::cout << "[engine] " << source << ": " << current.engine << std::endl;
-        result.engine_path = current.engine;
-        result.precision_used = precision;
-        result.fallback_applied = precision != requested;
-        if (result.fallback_applied) {
-          std::cout << "[engine] using FP16 because INT8 is unavailable: " << last_error << std::endl;
-        }
-      };
+  // 默认写入真实模型所在目录，避免符号链接把缓存引向临时安装目录。
+  const auto directory = options.cache_dir.empty() ?
+    real_model.parent_path() : std::filesystem::path(options.cache_dir);
+  const auto current = EngineCache::paths(directory, identity);
+  const bool cached = std::filesystem::exists(current.engine, ec);
+  if (ec) {result.error = "cannot inspect engine cache: " + ec.message(); return result;}
 
-    if (std::filesystem::is_regular_file(current.engine, ec)) {
-      std::string error;
-      const bool verified = verifyEngineFile(current.engine, error);
-      if (cancelled()) {return result;}
-      if (verified) {
-        if (!migrate_sidecars(true)) {cancelled(); return result;}
-        if (cancelled()) {return result;}
-        accept_engine("cache hit");
-        return result;
-      }
-      const auto rejected = current.engine.string() + ".rejected";
-      std::filesystem::rename(current.engine, rejected, ec);
-      if (ec) {
-        result.error = "cannot quarantine invalid cached engine: " + ec.message();
-        return result;
-      }
-      std::cerr << "[engine] cached engine rejected: " << error << std::endl;
-    }
-
-    // 成功的旧 INT8 engine 必须先于失败标记处理，不能被早先一次失败覆盖。
-    for (const auto & old : legacy) {
-      const auto copied = EngineCache::promote(old.engine, current.engine, verifyEngineFile, stop);
-      if (copied.status == EngineCache::Promotion::Cancelled) {cancelled(); return result;}
-      if (copied.status == EngineCache::Promotion::Failed) {
-        result.error = copied.error;
-        return result;  // 存储错误不能变成一次耗时的新构建。
-      }
-      if (copied.status == EngineCache::Promotion::Rejected) {
-        std::cerr << "[engine] legacy cached engine rejected: " << copied.error << std::endl;
-        continue;
-      }
-      if (copied.status == EngineCache::Promotion::Copied ||
-        copied.status == EngineCache::Promotion::Reused)
-      {
-        if (cancelled()) {return result;}
-        if (!migrate_sidecars(true)) {cancelled(); return result;}
-        if (cancelled()) {return result;}
-        std::cout << "[engine] verified legacy cache: " << old.engine << std::endl;
-        accept_engine("cache migrated");
-        return result;
-      }
-    }
-
-    if (precision == "int8") {
-      auto failed = current.failed;
-      bool known_failure = std::filesystem::is_regular_file(failed, ec);
-      if (!known_failure) {
-        for (const auto & old : legacy) {
-          if (!std::filesystem::is_regular_file(old.failed, ec)) {continue;}
-          const auto copied = EngineCache::promote(old.failed, current.failed, keep_file, stop);
-          if (copied.status == EngineCache::Promotion::Cancelled) {cancelled(); return result;}
-          // 复制失败仍保留旧标记的“不要重试 INT8”含义，读取旧文件即可。
-          if (copied.status == EngineCache::Promotion::Failed) {
-            std::cerr << "[engine] failure marker migration failed: " << copied.error << std::endl;
-          }
-          failed = old.failed;
-          known_failure = true;
-          break;
-        }
-      }
-      if (known_failure) {
-        if (!migrate_sidecars(true)) {cancelled(); return result;}
-        if (cancelled()) {return result;}
-        const auto reason = readBinary(failed);
-        last_error = "an earlier INT8 build with the same inputs failed (" +
-          std::string(reason.begin(), reason.end()) + "); remove matching failure markers to retry INT8";
-        std::cerr << "[engine] skipping INT8: " << last_error << std::endl;
-        continue;
-      }
-    }
-    if (!migrate_sidecars(false)) {cancelled(); return result;}
-    if (cancelled()) {return result;}
-    std::cout << "[engine] preparing " << precision << " engine from " << real_model
-              << " (offline build; this can take several minutes on a Jetson"
-              << "; production startup only reuses existing engines)"
-              << std::endl;
-    std::string error;
-    const bool built = buildOnce(real_model, current.engine, attempt, precision, error, cancellation);
-    if (cancelled()) {return result;}
-    if (built) {accept_engine("wrote"); return result;}
-    last_error = error;
-    std::cerr << "[engine] " << precision << " build failed: " << error << std::endl;
-    if (cancelled()) {return result;}
-    if (precision == "int8") {
-      const auto reason = error.empty() ? std::string("unknown error") : error;
-      writeBinary(current.failed, reason.data(), reason.size());
-    }
+  bool ready;
+  if (cached) {
+    ready = verifyEngineFileImpl(current.engine, result.error, nullptr, options.dla_core);
+  } else {
+    std::filesystem::create_directories(directory, ec);
+    if (ec) {result.error = "cannot create engine cache directory: " + ec.message(); return result;}
+    std::cout << "[engine] building " << identity.precision << " from " << real_model
+              << " dla_core=" << options.dla_core << std::endl;
+    ready = buildOnce(real_model, current, options, identity.precision, result.error, cancellation);
   }
-  result.error = last_error.empty() ? "engine build failed" : last_error;
+  if (cancelled() || !ready) {return result;}
+  result.engine_path = current.engine;
+  result.precision_used = identity.precision;
+  std::cout << "[engine] " << (cached ? "cache hit: " : "wrote: ") << current.engine << std::endl;
   return result;
 }

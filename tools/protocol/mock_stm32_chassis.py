@@ -7,6 +7,7 @@ import math
 import struct
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,6 +16,11 @@ from serial_codec_cli import pack_frame, unpack_frame
 RADIUS_M = 0.160
 WATCHDOG_S = 0.250
 GRIPPER_TRAVEL_S = 0.250
+STRESS_PROFILE = {
+    'command_delay_s': 0.040,
+    'velocity_time_constant_s': 0.050,
+    'loaded_translation_gain': 0.90,
+}
 
 
 def _wrap_angle(rad: float) -> float:
@@ -67,7 +73,10 @@ def _sat_i32(value: float) -> int:
 class MockChassis:
     """按 0x01 积分里程计，并模拟看门狗和夹爪两段回执。"""
 
-    def __init__(self) -> None:
+    def __init__(self, chassis_stress=False) -> None:
+        self.chassis_stress = chassis_stress
+        self.pending_velocity = deque()
+        self.target = (0.0, 0.0, 0.0)
         self.pump = FramePump()
         self.x = 0.0
         self.y = 0.0
@@ -117,7 +126,18 @@ class MockChassis:
         payload = struct.pack('<IBh', rid, status, _sat_i16(self.gripper_pos_deg * 10.0))
         return pack_frame(0x11, payload)
 
+    def _stop(self) -> None:
+        self.enabled = False
+        self.pending_velocity.clear()
+        self.target = (0.0, 0.0, 0.0)
+        self.vx = self.vy = self.wz = 0.0
+
     def _apply_velocity(self, frame: dict) -> None:
+        # 仅延迟使能速度。失能、急停和看门狗必须同步丢弃在途指令。
+        if self.chassis_stress and not self.latched and int(frame['mode']) == 1:
+            due = self.now_s + STRESS_PROFILE['command_delay_s']
+            self.pending_velocity.append((due, frame))
+            return
         self.last_cmd_s = self.now_s
         if self.latched:
             if int(frame['mode']) == 0:
@@ -127,10 +147,7 @@ class MockChassis:
                     self.disable_streak = 0
             else:
                 self.disable_streak = 0
-            self.vx = 0.0
-            self.vy = 0.0
-            self.wz = 0.0
-            self.enabled = False
+            self._stop()
             return
         self.disable_streak = 0
         if int(frame['mode']) == 1:
@@ -139,10 +156,7 @@ class MockChassis:
             self.vy = float(frame['vy_mps'])
             self.wz = float(frame['wz_rad_s'])
         else:
-            self.enabled = False
-            self.vx = 0.0
-            self.vy = 0.0
-            self.wz = 0.0
+            self._stop()
 
     def _apply_gripper(self, frame: dict) -> bytes:
         # 与 C99 核心一致，200 ms 内相同的重传只补回执。
@@ -175,21 +189,50 @@ class MockChassis:
     def integrate(self, dt_s: float) -> None:
         if dt_s <= 0.0 or self.latched:
             return
-        dpsi = self.wz * dt_s
+        if self.chassis_stress:
+            start = self.now_s - dt_s
+            while self.pending_velocity and self.pending_velocity[0][0] <= self.now_s:
+                due, frame = self.pending_velocity.popleft()
+                self._integrate_response(max(0.0, due - start))
+                start = max(start, due)
+                self.enabled = True
+                self.last_cmd_s = due
+                self.target = (frame['vx_mps'], frame['vy_mps'], frame['wz_rad_s'])
+            self._integrate_response(self.now_s - start)
+        else:
+            self._integrate_pose(dt_s, self.vx, self.vy, self.wz)
+
+    def _integrate_response(self, dt_s: float) -> None:
+        if not self.enabled or dt_s <= 0.0:
+            return
+        # 闭合堵转作为夹持代理。解析积分一阶速度响应，避免串口轮询周期改变模拟阻力。
+        gain = STRESS_PROFILE['loaded_translation_gain'] if self.gripper_state == 3 else 1.0
+        tau = STRESS_PROFILE['velocity_time_constant_s']
+        alpha = -math.expm1(-dt_s / tau)
+        tx, ty, tw = self.target
+        tx *= gain
+        ty *= gain
+        dx = alpha * (tx - self.vx)
+        dy = alpha * (ty - self.vy)
+        dw = alpha * (tw - self.wz)
+        self._integrate_pose(dt_s, tx - dx*tau/dt_s, ty - dy*tau/dt_s, tw - dw*tau/dt_s)
+        self.vx += dx
+        self.vy += dy
+        self.wz += dw
+
+    def _integrate_pose(self, dt_s: float, vx: float, vy: float, wz: float) -> None:
+        dpsi = wz * dt_s
         mid = self.yaw + 0.5 * dpsi
         cosine = math.cos(mid)
         sine = math.sin(mid)
-        self.x += (cosine * self.vx - sine * self.vy) * dt_s
-        self.y += (sine * self.vx + cosine * self.vy) * dt_s
+        self.x += (cosine * vx - sine * vy) * dt_s
+        self.y += (sine * vx + cosine * vy) * dt_s
         self.yaw = _wrap_angle(self.yaw + dpsi)
 
     def poll(self) -> bytes:
         if self.last_cmd_s is not None and (self.now_s - self.last_cmd_s) > WATCHDOG_S:
             self.latched = True
-            self.enabled = False
-            self.vx = 0.0
-            self.vy = 0.0
-            self.wz = 0.0
+            self._stop()
             self.disable_streak = 0
         if self.gripper_state == 1 and self.gripper_done_s is not None:
             deadline = getattr(self, 'gripper_deadline_s', self.gripper_done_s)
@@ -278,10 +321,32 @@ def self_test() -> None:
     assert unpack_frame(tlm.hex())['flags'] & 0x04
     assert abs(unpack_frame(tlm.hex())['yaw_rad']) <= math.pi + 1e-3
 
+    stress = MockChassis(chassis_stress=True)
+    stress.feed(velocity, 0.0)
+    stress.advance(0.04)
+    assert stress.vy == 0.0 and stress.y == 0.0
+    stress.advance(0.05)
+    assert math.isclose(stress.vy, 0.3 * (1 - math.exp(-1)))
+    stress.feed(close, stress.now_s)
+    for step in range(70):
+        stress.feed(velocity, stress.now_s)
+        stress.advance(0.01)
+    assert stress.gripper_state == 3 and abs(stress.vy - 0.27) < 1e-4
+    estop = pack_frame(0x01, struct.pack('<HBhhh', 3, 2, 0, 0, 0))
+    for stop in (disable, estop):
+        stress.feed(spin + stop, stress.now_s)
+        assert not stress.enabled and stress.vy == 0.0
+        stress.advance(0.10)
+        assert not stress.enabled and stress.wz == 0.0
+    stress.feed(velocity, stress.now_s)
+    for _ in range(32):
+        stress.advance(0.01)
+    assert stress.latched and stress.vy == 0.0 and not stress.pending_velocity
+
     print('mock_stm32_chassis self-test PASSED')
 
 
-def serve_pty(gazebo_imu=False) -> int:
+def serve_pty(gazebo_imu=False, chassis_stress=False) -> int:
     try:
         import os
         import pty
@@ -298,7 +363,7 @@ def serve_pty(gazebo_imu=False) -> int:
     except Exception:
         pass
     print(os.ttyname(slave), flush=True)
-    chassis = MockChassis()
+    chassis = MockChassis(chassis_stress)
     imu_start = None
     imu_yaw = None
     if gazebo_imu:
@@ -362,13 +427,14 @@ def serve_pty(gazebo_imu=False) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Virtual Rescue_omni chassis on a pseudo serial port')
+    parser.add_argument('--chassis-stress', action='store_true', help='Simulate command delay, drive lag and load')
     parser.add_argument('--gazebo-imu', action='store_true')
     parser.add_argument('--self-test', action='store_true', help='Memory loopback, no pty')
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    return serve_pty(args.gazebo_imu)
+    return serve_pty(args.gazebo_imu, args.chassis_stress)
 
 
 if __name__ == '__main__':

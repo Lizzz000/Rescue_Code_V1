@@ -2,6 +2,12 @@
 
 The upstream MIT license remains in `LICENSE`.
 
+2026-12-25
+
+- Extract duplicated BYTE / unmatched-observation `execLapjv` rematching in
+  `OCSort.cpp` into a local `lapMatch()` helper, keep `last_observation.sum()`
+  in `float`, and replace bitwise `|` with logical `||` on track emission.
+
 2026-12-18
 
 - Move pairwise IoU and normalized GIoU into `Overlap.cpp`. Precompute areas

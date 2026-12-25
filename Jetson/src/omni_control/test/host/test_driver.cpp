@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "omni_control/driver/chassis_session.hpp"
+#include "omni_control/mission/fsm/mission_fsm.hpp"
 #include "omni_control/driver/control/velocity_arbiter.hpp"
 #include "omni_control/driver/protocol/chassis_protocol.hpp"
 
@@ -50,15 +51,15 @@ public:
 
   IoResult writeAll(const std::uint8_t * data, std::size_t len, std::string &) override
   {
-    if (block_next_write_) {
-      block_next_write_ = false;
+    if (len > 2U && data[2] == block_next_message_) {
+      block_next_message_ = 0U;
       return IoResult::WouldBlock;
     }
     tx_frames_.emplace_back(data, data + len);
     return IoResult::Ok;
   }
 
-  bool block_next_write_{false};
+  std::uint8_t block_next_message_{0U};
 
   void pushRx(const std::vector<std::uint8_t> & bytes)
   {
@@ -159,11 +160,111 @@ std::vector<std::uint8_t> gripperAckFrame(std::uint32_t req_id, std::uint8_t sta
   return SerialFrameCodec::encode(ChassisProtocol::kMsgGripperAck, payload);
 }
 
+std::vector<std::uint8_t> telemetryFrameWithStamp(
+  std::uint32_t stamp_ms, std::uint8_t gripper_state, std::uint8_t flags = 0U)
+{
+  std::vector<std::uint8_t> payload(ChassisProtocol::kTelemetryLen, 0U);
+  payload[0] = static_cast<std::uint8_t>(stamp_ms & 0xFFU);
+  payload[1] = static_cast<std::uint8_t>((stamp_ms >> 8U) & 0xFFU);
+  payload[2] = static_cast<std::uint8_t>((stamp_ms >> 16U) & 0xFFU);
+  payload[3] = static_cast<std::uint8_t>((stamp_ms >> 24U) & 0xFFU);
+  payload[26] = flags;
+  payload[27] = gripper_state;
+  return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
+}
+
 std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
 {
   std::vector<std::uint8_t> payload(28U, 0U);
   payload[27] = gripper_state;
   return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
+}
+
+void testMissionCannotReleaseEstop()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  omni_control_mission::OmniMissionStateMachine mission;
+  omni_control_mission::MissionInput input;
+  input.link_online = true;
+  input.raw_robot_pose = {0, 0, 0, true};
+  const auto running = mission.step(input);
+  const auto requested = static_cast<DriveMode>(running.desired_drive_mode);
+  assert(requested == DriveMode::Auto);
+  assert(session.setDriveMode(DriveMode::Estop));
+  // 模拟急停前已在途的自动请求，以及遥测触发的重试。
+  assert(!session.setDriveMode(requested));
+  assert(!session.requestMissionMode(requested));
+  assert(!session.requestMissionMode(DriveMode::Disabled));
+  assert(!session.setDriveMode(DriveMode::TeleopOnly));
+  assert(!session.setDriveMode(DriveMode::Disabled));
+  assert(session.requestGripper(GripperAction::Close, -50, 1500, t) == 0U);
+  session.requestClearWatchdog();
+  input.now_s = 0.31;
+  input.operator_override = session.operatorOverride();
+  const auto stopped = mission.step(input);
+  assert(mission.state() == omni_control_mission::MissionState::Idle);
+  assert(!stopped.publish_twist && stopped.gripper_cmd_seq == 0U);
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t + 310ms, nullptr, nullptr);
+  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::EstopBrake));
+  session.shutdownSafe();
+  assert(session.driveMode() == DriveMode::Estop);
+  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::EstopBrake));
+  session.step(t + 600ms, nullptr, nullptr);
+  assert(!session.requestMissionMode(requested));
+  assert(session.clearEstop());
+  assert(!session.clearEstop());
+  assert(!session.requestMissionMode(requested));
+  assert(session.driveMode() == DriveMode::Disabled);
+  session.updateTwist(CommandSource::Autonomy, {0.5, 0, 0}, t + 610ms);
+  assert(session.setDriveMode(DriveMode::Auto));
+  input.operator_override = session.operatorOverride();
+  input.now_s = 0.62;
+  mission.step(input);
+  assert(mission.state() == omni_control_mission::MissionState::Idle);
+  raw->pushRx(telemetryFrameWithStamp(620, 0U));
+  session.step(t + 620ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::None);
+  assert(mission.handleControl(omni_control_mission::MissionControlCmd::Start, input.now_s));
+  assert(session.requestMissionMode(requested));
+  assert(session.setDriveMode(DriveMode::TeleopOnly));
+  assert(!session.requestMissionMode(requested));
+  assert(session.driveMode() == DriveMode::TeleopOnly);
+  // 接管期间到达的自主速度不能在交还控制权时重放。
+  session.updateTwist(CommandSource::Autonomy, {0.5, 0, 0}, t + 630ms);
+  assert(session.setDriveMode(DriveMode::Auto));
+  session.step(t + 640ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::None);
+  session.updateTwist(CommandSource::Autonomy, {0.5, 0, 0}, t + 650ms);
+  session.step(t + 660ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::Autonomy);
+}
+
+void testLinkGapDropsOldVelocity()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t + 1ms, nullptr, nullptr);
+  session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 2ms);
+  session.step(t + 3ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::Autonomy);
+  // 遥测已断 250 ms，但最后一条自主速度仍在 300 ms 有效期内。
+  raw->pushRx(telemetryFrameWithStamp(255, 0U));
+  session.step(t + 255ms, nullptr, nullptr);
+  assert(session.stats().link_online && session.stats().active_source == CommandSource::None);
+  session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 256ms);
+  session.step(t + 257ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::Autonomy);
 }
 
 void testStopDiscardsCommands()
@@ -192,6 +293,114 @@ void testStopDiscardsCommands()
   }
 }
 
+void testGripperRequiresFreshLinkAndSentRequest()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  assert(session.requestGripper(GripperAction::Open, 0, 1500, t) == 0U);
+  raw->pushRx(telemetryFrameWithStamp(1U, 0));
+  session.step(t + 1ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 0);
+  const auto id = session.requestGripper(GripperAction::Close, -50, 1500, t + 2ms);
+  assert(id != 0U);
+  raw->block_next_message_ = ChassisProtocol::kMsgGripperCmd;
+  session.step(t + 5ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 0);
+  // 上位机重启后可能复用编号，首次实际写出前到达的同号回执属于旧事务。
+  raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Reached)));
+  session.step(t + 10ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  assert(session.stats().last_gripper_ack_status == GripperState::Moving);
+  // 执行线程卡顿后，不能在下位机 200 ms 去重窗之外重发并重新启动机械动作。
+  raw->pushRx(telemetryFrameWithStamp(220U, 1));
+  session.step(t + 220ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Reached)));
+  session.step(t + 225ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Reached);
+  assert(session.requestGripper(GripperAction::Open, 0, 1500, t + 470ms) == 0U);
+}
+
+void testGripperTransferOfControl()
+{
+  using namespace std::chrono_literals;
+  for (bool via_mode : {false, true}) {
+    auto mock = std::make_unique<MockSerialPort>();
+    auto * raw = mock.get();
+    ChassisSession session(std::move(mock), SessionConfig{});
+    const auto t = ChassisSession::Clock::now();
+    session.step(t, nullptr, nullptr);
+    raw->pushRx(telemetryFrame(0U));
+    session.step(t + 1ms, nullptr, nullptr);
+    const auto id = session.requestGripper(GripperAction::Close, -50, 1500, t + 2ms);
+    session.step(t + 10ms, nullptr, nullptr);
+    // 正常抓取时底盘保持零速，不影响等待回执的事务。
+    session.updateTwist(CommandSource::Autonomy, {}, t + 20ms);
+    session.step(t + 60ms, nullptr, nullptr);
+    assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 2);
+    if (via_mode) {
+      assert(session.setDriveMode(DriveMode::TeleopOnly));
+    } else {
+      session.updateTwist(CommandSource::Teleop, {0, 0.1, 0}, t + 70ms);
+    }
+    session.step(t + 110ms, nullptr, nullptr);
+    assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 2);
+    raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Stalled)));
+    session.step(t + 120ms, nullptr, nullptr);
+    assert(session.stats().last_gripper_req_id == id);
+    assert(session.stats().last_gripper_ack_status == GripperState::Stalled);
+    // 接管完成后，上位机新发的调试动作仍可执行。
+    const auto manual = session.requestGripper(GripperAction::Open, 0, 1500, t + 121ms);
+    session.updateTwist(CommandSource::Teleop, {}, t + 122ms);
+    session.step(t + 130ms, nullptr, nullptr);
+    assert(manual != 0U && manual != id);
+    assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 3);
+    raw->pushRx(gripperAckFrame(manual, static_cast<std::uint8_t>(GripperState::Moving)));
+    raw->pushRx(telemetryFrameWithStamp(140U, static_cast<std::uint8_t>(GripperState::Moving)));
+    session.step(t + 140ms, nullptr, nullptr);
+    // 重复的 0x10 不得让新请求提前完成。
+    raw->pushRx(telemetryFrameWithStamp(140U, static_cast<std::uint8_t>(GripperState::Reached)));
+    session.step(t + 150ms, nullptr, nullptr);
+    assert(session.stats().last_gripper_ack_status == GripperState::Moving);
+    raw->pushRx(telemetryFrameWithStamp(160U, static_cast<std::uint8_t>(GripperState::Reached)));
+    session.step(t + 160ms, nullptr, nullptr);
+    assert(session.stats().last_gripper_ack_status == GripperState::Reached);
+  }
+}
+
+void testFaultClearsVelocity()
+{
+  using namespace std::chrono_literals;
+  for (const auto fault : {ChassisProtocol::kFlagWatchdog, ChassisProtocol::kFlagMotorFault}) {
+    auto mock = std::make_unique<MockSerialPort>();
+    auto * raw = mock.get();
+    ChassisSession session(std::move(mock), SessionConfig{});
+    const auto t = ChassisSession::Clock::now();
+    session.step(t, nullptr, nullptr);
+    raw->pushRx(telemetryFrame(0));
+    session.step(t + 1ms, nullptr, nullptr);
+    session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 2ms);
+    raw->pushRx(telemetryFrameWithStamp(10U, 0, fault));
+    session.step(t + 10ms, nullptr, nullptr);
+    // 已发出的上位机命令可能在故障期间才到达，不能在解除后恢复。
+    session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 15ms);
+    assert(session.requestGripper(GripperAction::Close, -50, 1500, t + 15ms) == 0U);
+    raw->pushRx(telemetryFrameWithStamp(20U, 0));
+    session.step(t + 20ms, nullptr, nullptr);
+    session.step(t + 30ms, nullptr, nullptr);
+    session.step(t + 40ms, nullptr, nullptr);
+    assert(session.stats().active_source == CommandSource::None);
+    assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 0);
+    session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 41ms);
+    session.step(t + 50ms, nullptr, nullptr);
+    assert(session.stats().active_source == CommandSource::Autonomy);
+  }
+}
+
 void testShutdownCancelsGripper()
 {
   using namespace std::chrono_literals;
@@ -199,6 +408,8 @@ void testShutdownCancelsGripper()
   auto * raw = mock.get();
   ChassisSession session(std::move(mock), SessionConfig{});
   const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  raw->pushRx(telemetryFrame(0U));
   session.step(t, nullptr, nullptr);
   const auto old_id = session.requestGripper(GripperAction::Close, -50, 1500, t);
   session.step(t + 10ms, nullptr, nullptr);
@@ -208,6 +419,7 @@ void testShutdownCancelsGripper()
   session.step(t + 510ms, nullptr, nullptr);
   assert(raw->isOpen() && countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
   raw->pushRx(gripperAckFrame(old_id, static_cast<std::uint8_t>(GripperState::Reached)));
+  raw->pushRx(telemetryFrameWithStamp(520, 0));
   session.step(t + 520ms, nullptr, nullptr);
   assert(session.stats().last_gripper_req_id == 0);
   assert(session.stats().last_gripper_ack_status == GripperState::Idle);
@@ -225,6 +437,8 @@ void testIdleAckDoesNotCancelTimeout()
   ChassisSession session(std::move(mock), SessionConfig{});
   const auto t = ChassisSession::Clock::now();
   session.step(t, nullptr, nullptr);
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t, nullptr, nullptr);
   const auto id = session.requestGripper(GripperAction::Close, -50, 100, t);
   session.step(t + 10ms, nullptr, nullptr);
   raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Idle)));
@@ -232,10 +446,17 @@ void testIdleAckDoesNotCancelTimeout()
   assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
   session.step(t + 60ms, nullptr, nullptr);
   session.step(t + 110ms, nullptr, nullptr);
+  for (auto elapsed : {200ms, 400ms}) {
+    raw->pushRx(telemetryFrameWithStamp(elapsed.count(), 0));
+    session.step(t + elapsed, nullptr, nullptr);
+  }
   session.step(t + 599ms, nullptr, nullptr);
   assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 3);
   assert(session.stats().last_gripper_ack_status == GripperState::Moving);
   session.step(t + 600ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Timeout);
+  raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Moving)));
+  session.step(t + 610ms, nullptr, nullptr);
   assert(session.stats().last_gripper_ack_status == GripperState::Timeout);
 }
 
@@ -275,7 +496,7 @@ void testLinkRequiresFreshTelemetry()
   session.step(t0 + 260ms, nullptr, nullptr);
   assert(!session.stats().link_online);
 
-  raw->pushRx(telemetryFrame(0U));
+  raw->pushRx(telemetryFrameWithStamp(490, 0U));
   session.step(t0 + 490ms, nullptr, nullptr);
   assert(session.stats().link_online);
   raw->close();
@@ -291,6 +512,8 @@ void testGripperMovingAckStopsRetryAndTelemetryPromotes()
   ChassisSession session(std::move(mock), SessionConfig{});
   const auto t0 = ChassisSession::Clock::now();
   session.step(t0, nullptr, nullptr);
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t0, nullptr, nullptr);
 
   const auto req = session.requestGripper(GripperAction::Close, -50.0, 1500U, t0);
   assert(req != 0U);
@@ -303,7 +526,7 @@ void testGripperMovingAckStopsRetryAndTelemetryPromotes()
   assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1U);
   assert(session.stats().last_gripper_ack_status == GripperState::Moving);
 
-  raw->pushRx(telemetryFrame(static_cast<std::uint8_t>(GripperState::Stalled)));
+  raw->pushRx(telemetryFrameWithStamp(220U, static_cast<std::uint8_t>(GripperState::Stalled)));
   session.step(t0 + std::chrono::milliseconds(220), nullptr, nullptr);
   assert(session.stats().last_gripper_ack_status == GripperState::Stalled);
 
@@ -311,7 +534,7 @@ void testGripperMovingAckStopsRetryAndTelemetryPromotes()
   session.step(t0 + std::chrono::milliseconds(360), nullptr, nullptr);
   raw->pushRx(gripperAckFrame(second, static_cast<std::uint8_t>(GripperState::Moving)));
   session.step(t0 + std::chrono::milliseconds(380), nullptr, nullptr);
-  raw->pushRx(telemetryFrame(static_cast<std::uint8_t>(GripperState::Reached)));
+  raw->pushRx(telemetryFrameWithStamp(400U, static_cast<std::uint8_t>(GripperState::Reached)));
   session.step(t0 + std::chrono::milliseconds(400), nullptr, nullptr);
   assert(session.stats().last_gripper_ack_status == GripperState::Reached);
 }
@@ -354,9 +577,13 @@ void testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored()
   assert(frames[0].payload[2] == static_cast<std::uint8_t>(ChassisMode::EstopBrake));
 
   // Stale 0x11 ACK for req 1 does not clobber req 2
-  session.setDriveMode(DriveMode::Auto);
-  const auto req1 = session.requestGripper(GripperAction::Close, -50.0, 0U, t0);
-  const auto req2 = session.requestGripper(GripperAction::Open, 0.0, 0U, t0 + std::chrono::milliseconds(10));
+  assert(session.clearEstop());
+  assert(session.setDriveMode(DriveMode::Auto));
+  raw->pushRx(telemetryFrameWithStamp(11U, 0));
+  session.step(t0 + std::chrono::milliseconds(11), nullptr, nullptr);
+  const auto req1 = session.requestGripper(GripperAction::Close, -50.0, 0U, t0 + std::chrono::milliseconds(12));
+  const auto req2 = session.requestGripper(GripperAction::Open, 0.0, 0U, t0 + std::chrono::milliseconds(13));
+  assert(req1 != 0U && req2 != 0U && req1 != req2);
   raw->pushRx(gripperAckFrame(req1, static_cast<std::uint8_t>(GripperState::Stalled)));
   session.step(t0 + std::chrono::milliseconds(20), nullptr, nullptr);
   assert(session.stats().last_gripper_req_id == req2);
@@ -386,20 +613,28 @@ void testInvalidGripperStateAndTimeoutCallbackAndWouldBlock()
   ChassisSession session(std::move(mock), SessionConfig{});
   const auto t0 = ChassisSession::Clock::now();
   session.step(t0, nullptr, nullptr);
+  raw->pushRx(telemetryFrame(0U));
+  session.step(t0, nullptr, nullptr);
 
   const auto req = session.requestGripper(GripperAction::Close, -50.0, 200U, t0);
-  raw->block_next_write_ = true;  // velocity frame blocked
+  raw->block_next_message_ = ChassisProtocol::kMsgVelocityCmd;
   session.step(t0 + std::chrono::milliseconds(1), nullptr, nullptr);
   assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1U);
 
   // Block the gripper retry once, then let it succeed on the next tick (still 3 total attempts)
-  raw->block_next_write_ = false;
+  raw->block_next_message_ = ChassisProtocol::kMsgGripperCmd;
   session.step(t0 + std::chrono::milliseconds(55), nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1U);
+  session.step(t0 + std::chrono::milliseconds(60), nullptr, nullptr);
   assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 2U);
   session.step(t0 + std::chrono::milliseconds(110), nullptr, nullptr);
   assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 3U);
 
   bool saw_timeout = false;
+  for (int ms : {200, 400, 600}) {
+    raw->pushRx(telemetryFrameWithStamp(ms, 0));
+    session.step(t0 + std::chrono::milliseconds(ms), nullptr, nullptr);
+  }
   session.step(
     t0 + std::chrono::milliseconds(701),
     nullptr,
@@ -412,16 +647,44 @@ void testInvalidGripperStateAndTimeoutCallbackAndWouldBlock()
   assert(session.stats().last_gripper_ack_status == GripperState::Timeout);
 }
 
-std::vector<std::uint8_t> telemetryFrameWithStamp(
-  std::uint32_t stamp_ms, std::uint8_t gripper_state)
+void testReconnectAndTimestampReset()
 {
-  std::vector<std::uint8_t> payload(ChassisProtocol::kTelemetryLen, 0U);
-  payload[0] = static_cast<std::uint8_t>(stamp_ms & 0xFFU);
-  payload[1] = static_cast<std::uint8_t>((stamp_ms >> 8U) & 0xFFU);
-  payload[2] = static_cast<std::uint8_t>((stamp_ms >> 16U) & 0xFFU);
-  payload[3] = static_cast<std::uint8_t>((stamp_ms >> 24U) & 0xFFU);
-  payload[27] = gripper_state;
-  return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
+  using namespace std::chrono_literals;
+  auto port = std::make_unique<MockSerialPort>();
+  auto * raw = port.get();
+  ChassisSession session(std::move(port), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(125, 0));
+  session.step(t + 10ms, nullptr, nullptr);
+  session.requestGripper(GripperAction::Close, -50, 1500, t + 10ms);
+  session.step(t + 20ms, nullptr, nullptr);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  raw->close();
+  session.step(t + 600ms, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(900, 0));
+  session.step(t + 610ms, nullptr, nullptr);
+  assert(session.linkOnline());
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 615ms);
+  raw->pushRx(telemetryFrameWithStamp(0, 0));
+  session.step(t + 620ms, nullptr, nullptr);
+  assert(!session.linkOnline() && session.stats().last_error.find("reset") != std::string::npos);
+  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
+  raw->pushRx(telemetryFrameWithStamp(0, 0));
+  session.step(t + 630ms, nullptr, nullptr);
+  assert(!session.linkOnline());
+  raw->pushRx(telemetryFrameWithStamp(10, 0));
+  session.step(t + 640ms, nullptr, nullptr);
+  assert(session.linkOnline() && session.stats().last_error.empty());
+  assert(session.stats().active_source == CommandSource::None);
+  session.shutdownSafe();
+  session.step(t + 1200ms, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(0xfffffff6U, 0));
+  session.step(t + 1210ms, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(0U, 0));
+  session.step(t + 1220ms, nullptr, nullptr);
+  assert(session.linkOnline() && session.stats().last_error.empty());
 }
 
 void testScurveAndDriverHardening()
@@ -476,7 +739,8 @@ void testScurveAndDriverHardening()
   session.setDriveMode(DriveMode::Estop);
   session.step(t0 + 20ms, nullptr, nullptr);
   assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::EstopBrake));
-  session.setDriveMode(DriveMode::Auto);
+  assert(session.clearEstop());
+  assert(session.setDriveMode(DriveMode::Auto));
 
   // 3. Stale 0x10 terminal state matching prev_telemetry_state ignored within 80 ms
   raw->pushRx(telemetryFrameWithStamp(100U, static_cast<std::uint8_t>(GripperState::Stalled)));
@@ -568,7 +832,12 @@ void testScurveAndDriverHardening()
 
 int main()
 {
+  testMissionCannotReleaseEstop();
+  testLinkGapDropsOldVelocity();
   testStopDiscardsCommands();
+  testGripperRequiresFreshLinkAndSentRequest();
+  testGripperTransferOfControl();
+  testFaultClearsVelocity();
   testShutdownCancelsGripper();
   testIdleAckDoesNotCancelTimeout();
   testPlanarRampPreservesDirection();
@@ -579,6 +848,7 @@ int main()
   testGripperMovingAckStopsRetryAndTelemetryPromotes();
   testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored();
   testInvalidGripperStateAndTimeoutCallbackAndWouldBlock();
+  testReconnectAndTimestampReset();
   testScurveAndDriverHardening();
   std::printf("test_control_driver PASSED\n");
   return 0;

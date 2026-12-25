@@ -20,6 +20,8 @@ inline void declareFieldParameters(NodeT & node)
 #define DECLARE_FIELD(kind, name) rescue::declareRequired<kind>(node, "field." #name);
   VISION_FIELD_PARAMETERS(DECLARE_FIELD)
 #undef DECLARE_FIELD
+  for (const char * key : {"camera_fx_px", "camera_fy_px", "camera_cx_px", "camera_cy_px",
+    "camera_z_m", "camera_pitch_rad"}) {rescue::declareRequired<double>(node, key);}
 }
 
 // 先检查 ROS int64 的表示范围，再收窄到纯值核心的 int。
@@ -53,6 +55,22 @@ inline FieldConfig readFieldParameters(const NodeT & node)
 #define READ_FIELD(kind, name) config.name = fieldValue(node, "field." #name, static_cast<kind *>(nullptr));
   VISION_FIELD_PARAMETERS(READ_FIELD)
 #undef READ_FIELD
+  auto & camera = config.camera.emplace();
+  camera.image_width_px = fieldInteger(node, "camera_width");
+  camera.image_height_px = fieldInteger(node, "camera_height");
+  camera.fx_px = node.get_parameter("camera_fx_px").as_double();
+  camera.fy_px = node.get_parameter("camera_fy_px").as_double();
+  camera.cx_px = node.get_parameter("camera_cx_px").as_double();
+  camera.cy_px = node.get_parameter("camera_cy_px").as_double();
+  camera.z_m = node.get_parameter("camera_z_m").as_double();
+  camera.pitch_rad = node.get_parameter("camera_pitch_rad").as_double();
+  // 地面向量仅用相对位置，原点取相机正下方。
+  camera.x_m = camera.y_m = 0.0;
+  if (camera.image_width_px <= 0 || camera.image_height_px <= 0 ||
+    !(camera.fx_px > 0 && camera.fy_px > 0 && camera.z_m > 0))
+  {
+    throw rescue::ConfigurationError("field projection requires image dimensions, focal lengths and height");
+  }
   try {
     validateFieldConfig(config);
   } catch (const std::invalid_argument & error) {

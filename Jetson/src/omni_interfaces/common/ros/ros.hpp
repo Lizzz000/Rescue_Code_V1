@@ -1,5 +1,6 @@
 #pragma once
 #include <omni_interfaces/common/core/core.hpp>
+#include <omni_interfaces/common/core/camera_projection.hpp>
 // ---- 识别 ROS 边界 ----
 // 职责：把 ROS 消息转成纯值，不代替业务准入。
 // Copyright 2026 li
@@ -17,12 +18,13 @@
 // 接收端共用的 ROS 无状态校验；框与类别委托纯值层，阶段截止和超时历史由各节点持有。
 struct RecognitionValidation
 {
-  // 三个枚举均从 0 连续编号；只验证范围，不判断时间、水位或业务就绪。
+  // 状态 13 已停用，保留既有故障状态编号。
   // 接收者必须在推进自己的状态水位前调用，避免非法新状态挡住合法旧状态。
   static bool missionStatusEnums(const omni_interfaces::msg::MissionStatus & value) noexcept
   {
     using MissionStatus = omni_interfaces::msg::MissionStatus;
-    return value.state <= MissionStatus::STATE_FAULT_RECOVERY &&
+    return (value.state <= MissionStatus::STATE_RETURN_TO_CENTER ||
+           value.state == MissionStatus::STATE_FAULT_RECOVERY) &&
            value.trip_phase <= MissionStatus::TRIP_SUBSEQUENT &&
            value.drop_side <= MissionStatus::DROP_RIGHT;
   }
@@ -119,6 +121,31 @@ T declareRequired(
   } catch (const std::exception & error) {
     throw ConfigurationError(std::string("required parameter '") + name + "': " + error.what());
   }
+}
+
+// 选块器与任务控制器必须使用同一组内外参和夹口尺寸。
+template<class NodeT>
+void declarePickupGeometry(
+  NodeT & node, CameraProjection & camera, GripperRegion & gripper, NormalizedRoi & roi,
+  const rcl_interfaces::msg::ParameterDescriptor & descriptor =
+    rcl_interfaces::msg::ParameterDescriptor{})
+{
+  roi.x = declareRequired<double>(node, "roi_x", descriptor);
+  roi.y = declareRequired<double>(node, "roi_y", descriptor);
+  roi.width = declareRequired<double>(node, "roi_w", descriptor);
+  roi.height = declareRequired<double>(node, "roi_h", descriptor);
+  camera.fx_px = declareRequired<double>(node, "camera_fx_px", descriptor);
+  camera.fy_px = declareRequired<double>(node, "camera_fy_px", descriptor);
+  camera.cx_px = declareRequired<double>(node, "camera_cx_px", descriptor);
+  camera.cy_px = declareRequired<double>(node, "camera_cy_px", descriptor);
+  camera.x_m = declareRequired<double>(node, "camera_x_m", descriptor);
+  camera.y_m = declareRequired<double>(node, "camera_y_m", descriptor);
+  camera.z_m = declareRequired<double>(node, "camera_z_m", descriptor);
+  camera.pitch_rad = declareRequired<double>(node, "camera_pitch_rad", descriptor);
+  camera.plane_z_m = declareRequired<double>(node, "cargo_center_height_m", descriptor);
+  gripper.x_min_m = declareRequired<double>(node, "gripper_roi_x_min_m", descriptor);
+  gripper.x_max_m = declareRequired<double>(node, "gripper_roi_x_max_m", descriptor);
+  gripper.half_width_m = declareRequired<double>(node, "gripper_roi_half_width_m", descriptor);
 }
 
 namespace qos
@@ -230,18 +257,14 @@ int runLifecycleRole(int argc, char ** argv, bool managed = false)
       const auto configured = node->configure();
       if (configured.id() != lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
         std::cerr << "configuration: lifecycle configure failed for " << node->get_name() << '\n';
-        if (rclcpp::ok()) {rclcpp::shutdown();}
-        return 2;
-      }
-      const auto activated = node->activate();
-      if (activated.id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+        result = 2;
+      } else if (node->activate().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
         std::cerr << "runtime: lifecycle activate failed for " << node->get_name() << '\n';
-        node->cleanup();
-        if (rclcpp::ok()) {rclcpp::shutdown();}
-        return 1;
+        result = 1;
       }
     }
-    if (rclcpp::ok()) {
+    // 失败和正常退出共用下方的状态检查，离开 try 后先析构节点再关闭 ROS。
+    if (result == 0 && rclcpp::ok()) {
       rclcpp::executors::SingleThreadedExecutor executor;
       executor.add_node(node->get_node_base_interface());
       executor.spin();

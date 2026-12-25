@@ -91,6 +91,13 @@ int main()
     frame.surface.batchSize = 0;
     rejected(frame, "empty surface batch");
   }
+  for (const auto planes : {0u, 4u, std::numeric_limits<unsigned>::max()}) {
+    Frame frame;
+    frame.params.planeParams.num_planes = planes;
+    std::string error;
+    check(!vision_camera::detail::validNvmmLayout(&frame.surface, error),
+      "invalid NVMM plane count is rejected before EGL mapping");
+  }
   for (const auto filled : {0u, 2u}) {
     Frame frame;
     frame.surface.numFilled = filled;
@@ -103,6 +110,8 @@ int main()
     Frame frame(format);
     int copies = 0;
     std::string error;
+    check(vision_camera::detail::validNvmmLayout(&frame.surface, error) && mapped == 0,
+      "CUDA layout validation does not map CPU pixels");
     check(consume(frame, copies, error) && copies == 1,
       "default planar I420/full-range I420/BGRx supports separately padded planes");
     check(mapped == 1 && synced == 1 && unmapped == 1, "successful copy maps/syncs/unmaps once");

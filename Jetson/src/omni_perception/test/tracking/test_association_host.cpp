@@ -26,11 +26,11 @@ void checkOverlap()
   assert(empty.rows() == 0 && empty.cols() == 4);
 }
 
-RecognitionDetection detection(double x)
+RecognitionDetection detection(double x, const std::string & class_id = "2")
 {
   RecognitionDetection result;
   result.box = {x, 50, 40, 40, 0};
-  result.hypothesis = RecognitionHypothesis{"2", 0.9};
+  result.hypothesis = RecognitionHypothesis{class_id, 0.9};
   return result;
 }
 
@@ -52,11 +52,64 @@ void checkTrackAssociation()
   const auto & left = first[0].box.center_x < 100 ? first[0] : first[1];
   assert(recovered.front().id == left.id);
 }
+
+// 跟踪输出是新的输入数组；选择器返回的位置必须能直接取回被锁定的完整轨迹。
+void checkTrackSelection()
+{
+  SegTracker tracker(TrackerParameters::validated(.3, 3, 1, .3, 3, .2, true));
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1, {}, {5, 10, 15});
+  auto green = detection(350, "0");
+  auto black = detection(850, "2");
+  auto orange = detection(500, "3");
+  green.input_index = 91;
+  black.input_index = 12;
+  orange.input_index = 43;
+
+  const auto first = tracker.update({orange, green, black});
+  assert(first.size() == 3);
+  const auto selected = selector.select(first);
+  assert(selected.has_value());
+  const auto & locked = first.at(*selected);
+  assert(locked.hypothesis->class_id == "3");
+  assert(std::abs(locked.box.center_x - orange.box.center_x) < 5);
+  const auto locked_id = locked.id;
+  for (std::size_t i = 0; i < first.size(); ++i) {
+    assert(first[i].input_index == i);
+  }
+
+  // 输入重排且绿块暂时消失，橙块输出位置改变，锁定身份须保持。
+  orange.box.center_x += 2;
+  const auto reordered = tracker.update({black, orange});
+  assert(reordered.size() == 2);
+  const auto shifted = selector.select(reordered);
+  assert(shifted.has_value() && shifted != selected);
+  assert(reordered.at(*shifted).id == locked_id);
+  assert(reordered.at(*shifted).hypothesis->class_id == "3");
+
+  // 橙块短暂遮挡时，即使其他货物仍在场也不能发布其他目标。
+  assert(!selector.select(tracker.update({green, black})).has_value());
+  assert(!selector.select(tracker.update({black, green})).has_value());
+  const auto recovered = tracker.update({green, orange, black});
+  const auto recovery = selector.select(recovered);
+  assert(recovery.has_value());
+  assert(recovered.at(*recovery).id == locked_id);
+  assert(recovered.at(*recovery).hypothesis->class_id == "3");
+  assert(std::abs(recovered.at(*recovery).box.center_x - orange.box.center_x) < 5);
+
+  // 蓝块遮挡之前的锁定目标，必须当帧发布安全的绿块。
+  const auto blocked = tracker.update({black, detection(502, "1"), orange, green});
+  const auto safe = selector.select(blocked);
+  assert(safe.has_value());
+  assert(blocked.at(*safe).id != locked_id);
+  assert(blocked.at(*safe).hypothesis->class_id == "0");
+  assert(std::abs(blocked.at(*safe).box.center_x - green.box.center_x) < 5);
+}
 }  // namespace
 
 int main()
 {
   checkOverlap();
   checkTrackAssociation();
+  checkTrackSelection();
   std::cout << "test_association_host PASSED\n";
 }

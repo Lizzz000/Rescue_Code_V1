@@ -27,10 +27,10 @@ enum class MissionState : std::uint8_t
   RoiFailRecovery = 7U,
   NavToSafeZone = 8U,
   AlignSafeHalfZone = 9U,
-  BlindPushReleaseRetreat = 10U,
+  VisualReleaseRetreat = 10U,
   PostDropRealignOdom = 11U,
   ReturnToCenter = 12U,
-  MissionComplete = 13U,
+  // 状态 13 已停用，保留 ROS 故障状态编号。
   FaultRecovery = 14U
 };
 
@@ -62,11 +62,11 @@ struct Twist2D
 struct MissionInput
 {
   double now_s{0.0};
-  // 场地全局位姿由状态机内部的校准器生成。这里保留原字段，未填 raw 时当作原始里程计。
-  Pose2D robot_pose{};
+  // 这里只接收下位机原始里程计。场地位姿由状态机内部的校准器生成。
   Pose2D raw_robot_pose{};
 
   bool link_online{false};
+  bool operator_override{false};
   bool odom_reset{false};
   bool imu_ready{false};
   bool watchdog_latched{false};
@@ -86,6 +86,7 @@ struct MissionInput
 
   std::uint64_t field_seq{0U};
   double field_yaw_error_rad{0.0};
+  double yaw_rate_rad_s{0.0};
   bool whole_valid{false};
   double whole_norm_x{0.5};
   double whole_norm_y{0.5};
@@ -125,18 +126,14 @@ struct MissionConfig
 {
   bool auto_start{true};
   CargoIds cargo_ids{};
-  std::uint32_t max_supply_count{2U};
-  std::uint32_t max_total_deliveries{4U};
-  // 单趟绿+黑上限。0 表示不限制。比赛用的 12/16 放在 robot.yaml，这里保持旧测试默认。
+  // 单次夹取绿、黑合计容量。0 表示不限制。
   std::uint32_t max_targets_per_trip{3U};
   bool first_trip_single_green{true};
-  // 软件故障是否必须等操作员清除。默认 true，避免放宽已有故障锁存测试。
+  // 软件故障是否必须等操作员清除。
   bool operator_clear_required{true};
   double fault_clear_hold_s{0.50};
   // 0 表示只信夹爪回执，不另加软件超时。
   double gripper_wait_timeout_s{0.0};
-  // 0 表示不启用比赛倒计时。
-  double match_duration_s{0.0};
   double arena_half_extent_m{1.35};
   bool avoid_opponent_safe_zone{true};
 
@@ -160,14 +157,10 @@ struct MissionConfig
   double grasp_advance_speed_mps{0.18};
   double grasp_advance_duration_s{0.12};
 
-  bool roi_enabled{true};
-  double roi_x{0.35};
-  double roi_y{0.66};
-  double roi_w{0.30};
-  double roi_h{0.32};
+  NormalizedRoi roi{0.35, 0.66, 0.30, 0.32};
   // 相机投影、车体系夹爪匹配区和运送避障参数。
-  CameraProjection camera{};
-  GripperRegion gripper_region{};
+  rescue::CameraProjection camera{};
+  rescue::GripperRegion gripper_region{};
   bool blue_avoid_enabled{true};
   double blue_avoid_clearance_m{0.25};
   double blue_avoid_lookahead_m{1.2};
@@ -191,12 +184,15 @@ struct MissionConfig
   double zone_align_tol_y{0.012};
   std::uint32_t zone_align_confirm_frames{2U};
   double zone_align_timeout_s{4.0};
-  double blind_push_speed_mps{0.25};
-  double blind_push_duration_s{1.00};
+  double zone_parallel_tol_rad{2.0 * kPi / 180.0};
+  double release_speed_mps{0.25};
+  double release_advance_m{0.25};
   double retreat_speed_mps{0.25};
   double retreat_duration_s{1.15};
   bool realign_update_yaw{false};
 
+  double command_delay_s{0.04};
+  double load_boost_limit{0.10};
   double nav_kp_xy{1.40};
   double nav_max_speed_mps{0.50};
   double nav_kp_yaw{2.20};
@@ -213,14 +209,12 @@ struct MissionConfig
   double search_patrol_period_s{8.0};
   double servo_kp_zone{0.55};
   double servo_max_zone_mps{0.30};
-  double servo_kp_cargo_x{0.65};
-  double servo_kp_cargo_y{0.60};
+  double servo_kp_cargo{1.8};  // 车体系位置误差到平移速度，单位 1/s。
   double servo_max_cargo_mps{0.35};
   double safe_search_half_angle_rad{45.0 * kPi / 180.0};
   double safe_search_wz_rad_s{1.50};
   double scan_wz_rad_s{0.45};
   double scan_half_sector_rad{75.0 * kPi / 180.0};
-  double safe_wait_seg_timeout_s{0.80};
   double safe_wait_field_timeout_s{0.80};
   double align_lost_grace_s{0.40};
 };
@@ -233,6 +227,7 @@ public:
   MissionOutput step(const MissionInput & in);
   bool handleControl(MissionControlCmd cmd, double now_s);
 
+  const MissionConfig & config() const noexcept { return cfg_; }
   MissionState state() const noexcept { return state_; }
   const char * stateName() const noexcept;
   TripPhase tripPhase() const noexcept { return trip_phase_; }
@@ -260,12 +255,13 @@ private:
     OpenJaws = 0U,
     Retreat = 1U,
     CloseJaws = 2U,
-    TurnAway = 3U
+    TurnAway = 3U,
+    Reposition = 4U
   };
 
   enum class ReleaseStep : std::uint8_t
   {
-    BlindPush = 0U,
+    VisualApproach = 0U,
     OpenGripper = 1U,
     Retreat = 2U
   };
@@ -275,7 +271,8 @@ private:
     Approach = 0U,
     SideStep = 1U,
     PassBlue = 2U,
-    WaitField = 3U
+    WaitField = 3U,
+    Reacquire = 4U
   };
 
   enum class GripperWait : std::uint8_t
@@ -287,7 +284,6 @@ private:
 
   static double wrapAngle(double rad);
   static double clampAbs(double v, double limit);
-  Pose2D resolvedRaw(const MissionInput & in) const;
   Twist2D holonomic(double dx, double dy, double yaw, double dyaw) const;
   bool driveTo(MissionOutput & out, const Pose2D & pose, double x, double y, double yaw, bool require_yaw) const;
   void beginGripper(bool open, double now_s);
@@ -300,6 +296,7 @@ private:
   void acceptCargo(DropSide side, std::uint32_t supply_delta, double now_s);
   void finishRecoveryToSearch(double now_s);
   double arenaFacingYaw() const;
+  bool driveToPatrolPoint(MissionOutput & out);
   void patrolGoal(double & x, double & y, double & yaw) const;
   void applyCargoScan(MissionOutput & out, const Pose2D & pose);
   double holdYaw(const Pose2D & pose) const;
@@ -337,7 +334,7 @@ private:
   std::uint32_t right_half_visits_{0U};
   bool holding_cargo_{false};
   bool gripper_is_closed_{false};
-  // 启动夹爪失败降级后，夹爪状态未知；第一次抓取前必须再确认张开。
+  // 夹爪事务中断后状态未知，下一次抓取前必须确认张开。
   bool gripper_requires_open_{false};
 
   Pose2D anchored_pose_{};
@@ -346,13 +343,12 @@ private:
   double initial_elapsed_s_{0.0};
   double last_transit_s_{-1.0};
   bool reached_pile_{false};
+  bool departure_yaw_set_{false};
   double departure_raw_yaw_{0.0};
   int safe_scan_dir_{0};
   SafeStep safe_step_{SafeStep::Approach};
   BlueDetour detour_{};
   std::uint64_t safe_field_seq_{0U};
-  double safe_wait_since_s_{-1.0};
-  bool safe_seg_skipped_{false};
   double align_lost_since_s_{-1.0};
 
   std::uint32_t gripper_seq_{0U};
@@ -360,19 +356,20 @@ private:
   bool gripper_waiting_{false};
   bool gripper_wants_open_{false};
   double gripper_cmd_start_s_{-1.0};
-  double match_start_s_{-1.0};
   MissionState resume_state_{MissionState::Idle};
   bool paused_{false};
   double paused_at_s_{-1.0};
 
   GraspStep grasp_step_{GraspStep::OpenBeforeGrasp};
   RecoverStep recover_step_{RecoverStep::OpenJaws};
-  ReleaseStep release_step_{ReleaseStep::BlindPush};
+  double retreat_heading_rad_{0.0};
+  ReleaseStep release_step_{ReleaseStep::VisualApproach};
   std::uint32_t align_streak_{0U};
   std::uint64_t last_align_seq_{0U};
 
   bool scatter_inited_{false};
   bool turn_inited_{false};
+  bool turn_yaw_synced_{false};
   double accum_turn_rad_{0.0};
   double last_turn_yaw_{0.0};
 

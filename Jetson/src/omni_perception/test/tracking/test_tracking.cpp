@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "tracking/tracking.hpp"
+#include "omni_interfaces/common/core/frame_gate.hpp"
 #include <set>
 
 namespace {
@@ -101,14 +102,14 @@ TEST(TrackingAdapter, ReusedClassBufferOnlyProcessesCurrentRows)
 
 TEST(TargetSelection, LargeNumericIdentitiesRetainTieAndLockSemantics)
 {
-  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1);
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1);
   auto larger = detection(500), smaller = detection(500);
   larger.id = "9007199254740993";
   smaller.id = "9007199254740992";
   smaller.input_index = 1;
   // 代价相同取数值较小的轨迹 ID。
   EXPECT_EQ(selector.select({larger, smaller}), 1u);
-  // 已锁目标不因邻块分数更高而切换；旧 switch_margin 不再决定换目标。
+  // 已锁目标不因邻块分数更高而切换。
   larger.box.center_y += 40;
   EXPECT_EQ(selector.select({larger, smaller}), 1u);
   larger.box.center_y += 60;
@@ -125,9 +126,9 @@ TEST(TargetSelection, LargeNumericIdentitiesRetainTieAndLockSemantics)
 
 TEST(TargetSelection, LockedTargetWaitsTwoLostFramesWithoutStaleOutput)
 {
-  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1, {}, {5, 10, 15});
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1, {}, {5, 10, 15});
   const auto green = candidate(0, 500, 800, "0", .95);
-  const auto orange = candidate(1, 500, 800, "3", .95);
+  const auto orange = candidate(1, 590, 800, "3", .95);
   ASSERT_EQ(selector.select({green}), 0u);
   // 短暂丢失两帧：返回空目标而不发旧坐标，也不改选分数更高的橙块。
   EXPECT_FALSE(selector.select({orange}));
@@ -144,9 +145,9 @@ TEST(TargetSelection, LockedTargetWaitsTwoLostFramesWithoutStaleOutput)
 
 TEST(TargetSelection, BlueBlockingUnlocksImmediatelyAndPhaseResetDropsLock)
 {
-  TargetSelector selector(1000, 1000, .10, {0, 2, 3}, 1, {}, {5, 10, 15});
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1, {}, {5, 10, 15});
   const auto green = candidate(0, 500, 800, "0", .95);
-  const auto orange = candidate(1, 500, 400, "3", .95);
+  const auto orange = candidate(1, 720, 400, "3", .95);
   const auto blue = candidate(2, 500, 800, "1", .95);
   ASSERT_EQ(selector.select({green}), 0u);
   // 锁定目标被蓝块挡住时当帧解锁，可立即选择同一帧中的安全目标。
@@ -159,7 +160,7 @@ TEST(TargetSelection, BlueBlockingUnlocksImmediatelyAndPhaseResetDropsLock)
 
 TEST(TargetSelection, BlueObstacleOverridesPreviousIdentityAndTripEligibility)
 {
-  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1);
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1);
   auto first = detection(500, "0"), later = detection(700, "2");
   first.id = "16777217";
   later.id = "16777218";
@@ -178,31 +179,34 @@ TEST(TargetSelection, BlueObstacleOverridesPreviousIdentityAndTripEligibility)
 
 TEST(TargetSelection, CompetitionPointsTradeOffAgainstDistance)
 {
-  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1, {}, {5, 10, 15});
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1, {}, {5, 10, 15});
   const auto green = candidate(0, 500, 840, "0", .95);
-  const auto black = candidate(1, 500, 800, "2", .6);
+  auto black = candidate(1, 500, 800, "2", .6);
   auto orange = candidate(2, 500, 780, "3", .55);
   EXPECT_EQ(selector.select({green, black}), 1u);
   selector.reset();
+  black.box.center_x = 410;
   EXPECT_EQ(selector.select({black, orange}), 2u);
   selector.reset();
   orange.box.center_y = 390;
   EXPECT_EQ(selector.select({green, orange}), 0u);
   selector.reset();
   orange.box.center_y = 780;
-  const auto isolated_green = candidate(0, 500, 600, "0", .95);
+  black.box.center_x = 500;
+  const auto isolated_green = candidate(0, 500, 580, "0", .95);
   EXPECT_EQ(selector.select({isolated_green, black, orange}), 0u);
   selector.reset();
   selector.setLaterTransports(false);
   orange.box.center_y = 870;
-  EXPECT_EQ(selector.select({green, black, orange}), 0u);
+  EXPECT_FALSE(selector.select({green, black, orange}));
+  EXPECT_EQ(selector.select({green}), 0u);
 }
 
 TEST(TargetSelection, NearbyCargoCountsOnEveryTrip)
 {
-  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1);
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1);
   const auto nearby = candidate(0, 500, 840, "0", .95);
-  const auto isolated = candidate(1, 500, 640, "0", .85);
+  const auto isolated = candidate(1, 610, 800, "0", .85);
   const auto neighbour = candidate(2, 515, 810, "2", .6);
   for (const bool later : {false, true}) {
     selector.setLaterTransports(later);
@@ -215,7 +219,7 @@ TEST(TargetSelection, NearbyCargoCountsOnEveryTrip)
 
 TEST(TargetSelection, CrowdingIncreasesWithNeighbourCountAndProximity)
 {
-  TargetSelector selector(1000, 1000, .05, {0, 2, 3}, 1);
+  TargetSelector selector(1000, 1000, {0, 2, 3}, 1);
   const auto left = candidate(0, 350, 800, "0", .9);
   const auto right = candidate(1, 650, 800, "0", .9);
   const auto left_neighbour = candidate(2, 350, 770, "2", .9);
@@ -228,9 +232,9 @@ TEST(TargetSelection, CrowdingIncreasesWithNeighbourCountAndProximity)
 
 TEST(TargetSelection, PointsMustMatchTheCandidateClasses)
 {
-  EXPECT_THROW((TargetSelector(1000, 1000, .05, {0, 2, 3}, 1, {}, {5, 10})),
+  EXPECT_THROW((TargetSelector(1000, 1000, {0, 2, 3}, 1, {}, {5, 10})),
     std::invalid_argument);
-  EXPECT_THROW((TargetSelector(1000, 1000, .05, {0, 2, 3}, 1, {}, {5, -10, 15})),
+  EXPECT_THROW((TargetSelector(1000, 1000, {0, 2, 3}, 1, {}, {5, -10, 15})),
     std::invalid_argument);
 }
 

@@ -28,30 +28,25 @@ double OmniMissionStateMachine::clampAbs(double v, double limit)
   return std::max(-limit, std::min(limit, v));
 }
 
-Pose2D OmniMissionStateMachine::resolvedRaw(const MissionInput & in) const
-{
-  if (in.raw_robot_pose.valid) {
-    return in.raw_robot_pose;
-  }
-  if (in.robot_pose.valid) {
-    return in.robot_pose;
-  }
-  return {};
-}
-
 Twist2D OmniMissionStateMachine::holonomic(
   double dx, double dy, double yaw, double dyaw) const
 {
   const double wz = clampAbs(cfg_.nav_kp_yaw * dyaw, cfg_.nav_max_wz_rad_s);
+  if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(yaw)) {
+    return {0.0, 0.0, wz};
+  }
   const double c = std::cos(yaw);
   const double s = std::sin(yaw);
   const double ex_b = c * dx + s * dy;
   const double ey_b = -s * dx + c * dy;
   // 同比例限速，避免斜向移动时两个分量分别饱和，把直线路径拉成弧线。
   const double distance = std::hypot(dx, dy);
+  if (!std::isfinite(distance)) {
+    return {0.0, 0.0, wz};
+  }
   double gain = cfg_.nav_kp_xy;
-  if (gain * distance > cfg_.nav_max_speed_mps) {
-    gain = cfg_.nav_max_speed_mps / distance;
+  if (distance > 0.0 && gain * distance > cfg_.nav_max_speed_mps) {
+    gain = std::max(0.0, cfg_.nav_max_speed_mps) / distance;
   }
   return {gain * ex_b, gain * ey_b, wz};
 }
@@ -59,20 +54,29 @@ Twist2D OmniMissionStateMachine::holonomic(
 bool OmniMissionStateMachine::driveTo(
   MissionOutput & out, const Pose2D & pose, double x, double y, double yaw, bool require_yaw) const
 {
-  if (!pose.valid) {
+  if (!pose.valid || !std::isfinite(pose.x_m) || !std::isfinite(pose.y_m) ||
+    !std::isfinite(pose.yaw_rad) || !std::isfinite(x) || !std::isfinite(y) ||
+    !std::isfinite(yaw))
+  {
+    out.twist = {};
     return false;
   }
   const double dx = x - pose.x_m;
   const double dy = y - pose.y_m;
-  const double dyaw = wrapAngle(yaw - pose.yaw_rad);
-  const bool pos_ok = std::hypot(dx, dy) <= cfg_.nav_pos_tol_m;
+  const double dyaw = require_yaw ? wrapAngle(yaw - pose.yaw_rad) : 0.0;
+  const double dist = std::hypot(dx, dy);
+  if (!std::isfinite(dist)) {
+    out.twist = {};
+    return false;
+  }
+  const bool pos_ok = dist <= cfg_.nav_pos_tol_m;
   const bool yaw_ok = !require_yaw || std::fabs(dyaw) <= cfg_.nav_yaw_tol_rad;
   out.publish_twist = true;
   if (pos_ok && yaw_ok) {
     out.twist = {};
     return true;
   }
-  out.twist = holonomic(dx, dy, pose.yaw_rad, require_yaw ? dyaw : 0.0);
+  out.twist = holonomic(dx, dy, pose.yaw_rad, dyaw);
   return false;
 }
 
@@ -185,6 +189,7 @@ void OmniMissionStateMachine::latchFault(MissionOutput & out, const char * why)
 
 void OmniMissionStateMachine::enterState(MissionState next, double now_s)
 {
+  const auto previous = state_;
   state_ = next;
   phase_start_s_ = now_s;
   align_streak_ = 0U;
@@ -196,13 +201,12 @@ void OmniMissionStateMachine::enterState(MissionState next, double now_s)
     last_transit_s_ = -1.0;
   } else if (next == MissionState::ScatterPile) {
     scatter_inited_ = false;
+    turn_yaw_synced_ = false;
   } else if (next == MissionState::NavToSafeZone) {
     safe_scan_dir_ = 0;
     safe_step_ = SafeStep::Approach;
     detour_ = {};
     safe_field_seq_ = 0U;
-    safe_wait_since_s_ = -1.0;
-    safe_seg_skipped_ = false;
   } else if (next == MissionState::AlignSafeHalfZone) {
     align_lost_since_s_ = -1.0;
   } else if (next == MissionState::GraspCargo) {
@@ -213,19 +217,26 @@ void OmniMissionStateMachine::enterState(MissionState next, double now_s)
       gripper_waiting_ = false;
     }
   } else if (next == MissionState::SearchAndServoCargo) {
+    servo_track_id_.clear();
     patrol_active_ = false;
     scan_idle_start_s_ = -1.0;
     servo_lock_start_s_ = -1.0;
     cargo_lost_since_s_ = -1.0;
   } else if (next == MissionState::RoiFailRecovery) {
-    ++consecutive_roi_failures_;
-    recover_step_ = RecoverStep::OpenJaws;
-    gripper_attempts_ = 0U;
-    gripper_waiting_ = false;
+    if (previous == MissionState::SearchAndServoCargo) {
+      // 尚未抓取，保留返程闭爪事务。定位后从堆边换视角，避免连续转向越搜越远。
+      recover_step_ = arena_pose_.valid ? RecoverStep::Reposition : RecoverStep::TurnAway;
+    } else {
+      ++consecutive_roi_failures_;
+      recover_step_ = RecoverStep::OpenJaws;
+      gripper_attempts_ = 0U;
+      gripper_waiting_ = false;
+    }
     turn_inited_ = false;
+    turn_yaw_synced_ = false;
     accum_turn_rad_ = 0.0;
-  } else if (next == MissionState::BlindPushReleaseRetreat) {
-    release_step_ = ReleaseStep::BlindPush;
+  } else if (next == MissionState::VisualReleaseRetreat) {
+    release_step_ = ReleaseStep::VisualApproach;
     gripper_attempts_ = 0U;
     gripper_waiting_ = false;
   } else if (next == MissionState::ReturnToCenter) {
@@ -257,9 +268,6 @@ void OmniMissionStateMachine::shiftActiveTimers(double paused_s)
   }
   if (cargo_lost_since_s_ >= 0.0) {
     cargo_lost_since_s_ += paused_s;
-  }
-  if (safe_wait_since_s_ >= 0.0) {
-    safe_wait_since_s_ += paused_s;
   }
   if (align_lost_since_s_ >= 0.0) {
     align_lost_since_s_ += paused_s;
@@ -298,7 +306,14 @@ double OmniMissionStateMachine::arenaFacingYaw() const
 void OmniMissionStateMachine::patrolGoal(double & x, double & y, double & yaw) const
 {
   const double facing = arenaFacingYaw();
-  const double radius = std::max(cfg_.center_search_standoff_m, 0.25);
+  double radius = std::max(cfg_.center_search_standoff_m, 0.25);
+  if (state_ == MissionState::RoiFailRecovery) {
+    // 对准失败后从堆边向外留出夹取视距，让近侧物块重新进入画面。
+    double forward, left;
+    if (cfg_.camera.imageToBody(cfg_.cargo_target_x, cfg_.cargo_target_y, forward, left)) {
+      radius += std::max(0.0, forward);
+    }
+  }
   const double offsets[3] = {0.9, -0.9, 0.0};
   const double azimuth = facing + offsets[patrol_slot_ % 3U];
   x = cfg_.pile_x_m - radius * std::cos(azimuth);
@@ -390,10 +405,9 @@ const char * OmniMissionStateMachine::stateName() const noexcept
     case MissionState::RoiFailRecovery: return "ROI_FAIL_RECOVERY";
     case MissionState::NavToSafeZone: return "NAV_TO_SAFE_ZONE";
     case MissionState::AlignSafeHalfZone: return "ALIGN_SAFE_HALF_ZONE";
-    case MissionState::BlindPushReleaseRetreat: return "BLIND_PUSH_RELEASE_RETREAT";
+    case MissionState::VisualReleaseRetreat: return "VISUAL_RELEASE_RETREAT";
     case MissionState::PostDropRealignOdom: return "POST_DROP_REALIGN_ODOM";
     case MissionState::ReturnToCenter: return "RETURN_TO_CENTER";
-    case MissionState::MissionComplete: return "MISSION_COMPLETE";
     case MissionState::FaultRecovery: return "FAULT_RECOVERY";
   }
   return "UNKNOWN";
@@ -424,18 +438,25 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
       }
       return true;
     case MissionControlCmd::Pause:
-      if (state_ == MissionState::MissionComplete || state_ == MissionState::FaultRecovery ||
-        latched_software_fault_)
-      {
-        return false;
+      if (state_ == MissionState::FaultRecovery) {
+        // 保留故障和清除条件。故障解除后再冻结恢复步骤，不能因接管结束自行启动。
+        paused_ = true;
+        return true;
       }
       if (state_ == MissionState::Idle) {
         // 启动前或已暂停时再次暂停：只取消本次自动启动，不覆盖已保存的恢复状态。
         auto_start_consumed_ = true;
         return true;
       }
-      // 只切到 Idle 显示暂停，原状态、子步骤、夹爪在途回执和阶段计时都保留。
+      // 暂停会打断连续观测。开爪指令尚未发出时必须重新确认，已发出的事务继续等待回执。
+      align_streak_ = 0U;
+      if (state_ == MissionState::VisualReleaseRetreat &&
+        release_step_ == ReleaseStep::OpenGripper && gripper_attempts_ == 0U)
+      {
+        release_step_ = ReleaseStep::VisualApproach;
+      }
       paused_ = true;
+      turn_yaw_synced_ = false;
       resume_state_ = state_;
       paused_at_s_ = now_s;
       auto_start_consumed_ = true;
@@ -446,6 +467,7 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
       trip_phase_ = TripPhase::First;
       drop_side_ = DropSide::None;
       locked_cargo_.clear();
+      servo_track_id_.clear();
       delivered_supply_count_ = 0U;
       delivered_total_count_ = 0U;
       confirmed_supply_delta_ = 0U;
@@ -464,6 +486,7 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
       align_streak_ = 0U;
       scatter_inited_ = false;
       turn_inited_ = false;
+      turn_yaw_synced_ = false;
       accum_turn_rad_ = 0.0;
       roi_confirmation_.reset(0U);
       return_close_finished_ = false;
@@ -478,7 +501,7 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
       clear_fault_requested_ = false;
       auto_start_consumed_ = true;
       latched_software_fault_ = false;
-      match_start_s_ = -1.0;
+      departure_yaw_set_ = false;
       gripper_cmd_start_s_ = -1.0;
       paused_ = false;
       resume_state_ = MissionState::Idle;
@@ -498,21 +521,31 @@ bool OmniMissionStateMachine::handleControl(MissionControlCmd cmd, double now_s)
 MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
 {
   MissionOutput out;
-  const Pose2D raw = resolvedRaw(in);
+  const auto & raw = in.raw_robot_pose;
   if (in.odom_reset) {
+    patrol_active_ = false;
+    if (state_ == MissionState::Idle && paused_) {
+      // 保持 Idle。下次 START 按持物和到堆状态重新进入导航或搜索，弃用失效的子步骤。
+      paused_ = false;
+      resume_state_ = MissionState::Idle;
+      paused_at_s_ = -1.0;
+    }
+    if (gripper_waiting_) {
+      gripper_requires_open_ = true;
+    }
+    gripper_waiting_ = false;
     calibrator_.reset();
     anchored_pose_ = {};
     arena_pose_ = {};
     if (raw.valid) {
       departure_raw_yaw_ = raw.yaw_rad;
+      departure_yaw_set_ = true;
+    } else {
+      departure_yaw_set_ = false;
     }
-    if (state_ != MissionState::Idle &&
-      state_ != MissionState::MissionComplete &&
-      state_ != MissionState::FaultRecovery)
-    {
+    if (state_ != MissionState::Idle && state_ != MissionState::FaultRecovery) {
       state_ = MissionState::FaultRecovery;
       fault_healthy_since_s_ = -1.0;
-      gripper_waiting_ = false;
       out.desired_drive_mode = 0U;
       out.detail = "stm32_odom_reset";
       return out;
@@ -521,23 +554,11 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
   const bool online = in.link_online && raw.valid;
   arena_pose_ = calibrator_.anchored() && online ? calibrator_.toArenaPose(raw) : Pose2D{};
 
-  // 到时后保持终态。持续的故障不能在下一拍重新触发恢复流程。
-  if (state_ == MissionState::MissionComplete) {
+  if (in.operator_override) {
+    handleControl(MissionControlCmd::Pause, in.now_s);
     out.desired_drive_mode = 0U;
-    out.detail = "mission_complete";
-    return out;
-  }
-  if (cfg_.match_duration_s > 0.0 && match_start_s_ >= 0.0 &&
-    in.now_s - match_start_s_ >= cfg_.match_duration_s)
-  {
-    out.desired_drive_mode = 0U;
-    out.publish_twist = true;
-    gripper_waiting_ = false;
-    paused_ = false;
-    resume_state_ = MissionState::Idle;
-    paused_at_s_ = -1.0;
-    enterState(MissionState::MissionComplete, in.now_s);
-    out.detail = "match_time_up";
+    out.desired_vision_task = in.active_vision_task;
+    out.detail = "operator_override";
     return out;
   }
 
@@ -559,21 +580,22 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
     }
     return out;
   }
-  if (!online && state_ == MissionState::StartupPrep) {
+  if (!online && !fault && state_ == MissionState::StartupPrep) {
     out.detail = "waiting_for_telemetry";
     return out;
   }
   if ((!online || fault) && state_ != MissionState::FaultRecovery) {
     state_ = MissionState::FaultRecovery;
     fault_healthy_since_s_ = -1.0;
+    if (gripper_waiting_) {gripper_requires_open_ = true;}
     gripper_waiting_ = false;
     out.request_clear_watchdog = in.watchdog_latched;
     out.desired_drive_mode = 0U;
     out.detail = !online ? "link_offline" : (in.motor_fault ? "motor_fault" : "watchdog_latched");
     return out;
   }
-  if (match_start_s_ < 0.0 && state_ != MissionState::FaultRecovery) {
-    match_start_s_ = in.now_s;
+  if (!departure_yaw_set_ && online) {
+    departure_yaw_set_ = true;
     // STM32 已对陀螺仪角速度积分。减去出发时的初始航向，不引入 x/y。
     departure_raw_yaw_ = raw.yaw_rad;
   }
@@ -582,7 +604,6 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
 
   switch (state_) {
     case MissionState::Idle:
-    case MissionState::MissionComplete:
       break;
 
     case MissionState::StartupPrep:
@@ -612,7 +633,7 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
     case MissionState::AlignSafeHalfZone:
       alignSafeHalf(in, out, raw);
       break;
-    case MissionState::BlindPushReleaseRetreat:
+    case MissionState::VisualReleaseRetreat:
       releaseAndRetreat(in, out);
       break;
     case MissionState::PostDropRealignOdom:
@@ -639,16 +660,7 @@ void OmniMissionStateMachine::prepareStart(const MissionInput & in, MissionOutpu
     enterState(MissionState::TransitToPile, in.now_s);
     out.detail = "transit_to_pile";
   } else if (result == GripperWait::Failed) {
-    // 比赛中出发区里夹爪失败不能把车锁死，降级后仍驶向物块堆。
-    if (!cfg_.operator_clear_required) {
-      gripper_is_closed_ = false;
-      gripper_requires_open_ = true;
-      gripper_waiting_ = false;
-      enterState(MissionState::TransitToPile, in.now_s);
-      out.detail = "startup_gripper_degraded";
-    } else {
-      latchFault(out, "startup_gripper_failed");
-    }
+    latchFault(out, "startup_gripper_failed");
   } else {
     out.detail = cfg_.keep_closed_while_moving ? "closing_gripper" : "opening_gripper";
   }
@@ -690,7 +702,11 @@ void OmniMissionStateMachine::scatterPile(const MissionInput & in, MissionOutput
   if (!scatter_inited_) {
     phase_start_s_ = in.now_s;
     scatter_inited_ = true;
+    turn_yaw_synced_ = true;
     accum_turn_rad_ = 0.0;
+    last_turn_yaw_ = raw.yaw_rad;
+  } else if (!turn_yaw_synced_) {
+    turn_yaw_synced_ = true;
     last_turn_yaw_ = raw.yaw_rad;
   }
   const double elapsed = in.now_s - phase_start_s_;
@@ -738,10 +754,6 @@ void OmniMissionStateMachine::recoverFault(const MissionInput & in, MissionOutpu
       out.desired_drive_mode = 2U;
       if (holding_cargo_) {
         enterState(MissionState::NavToSafeZone, in.now_s);
-      } else if (delivered_total_count_ >= cfg_.max_total_deliveries) {
-        enterState(MissionState::MissionComplete, in.now_s);
-        out.detail = "mission_complete";
-        return;
       } else if (calibrator_.anchored()) {
         enterState(MissionState::ReturnToCenter, in.now_s);
       } else if (reached_pile_) {
@@ -749,7 +761,13 @@ void OmniMissionStateMachine::recoverFault(const MissionInput & in, MissionOutpu
       } else {
         enterState(MissionState::StartupPrep, in.now_s);
       }
-      out.detail = "recovered";
+      if (paused_) {
+        handleControl(MissionControlCmd::Pause, in.now_s);
+        out.desired_drive_mode = 0U;
+        out.detail = "paused_after_fault";
+      } else {
+        out.detail = "recovered";
+      }
     }
   } else {
     fault_healthy_since_s_ = -1.0;

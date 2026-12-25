@@ -1,4 +1,8 @@
 # 高级参数配置（一般无需现场修改，由 robot.yaml 的 advanced_config 自动合并）
+lifecycle:
+  service_timeout_s: 5.0
+  configure_timeout_s: 30.0  # 冷启动时需加载推理引擎并完成预热
+
 shared:
   # 类别 ID 映射与可抓取候选类别
   classes:
@@ -126,10 +130,7 @@ tracking:
     reset_timeout_s: 1.0
   # 目标选择策略参数
   select:
-    active_task_topic: /detect_node/active_task
     mission_status_topic: /mission/status
-    reset_timeout_s: 1.0
-    blue_min_distance_ratio: 0.10
 
 mission:
   # 任务节点与视觉交互的话题/服务名

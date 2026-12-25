@@ -6,23 +6,45 @@
 namespace omni_control_mission
 {
 
+bool OmniMissionStateMachine::driveToPatrolPoint(MissionOutput & out)
+{
+  double x, y, yaw;
+  patrolGoal(x, y, yaw);
+  if (!driveTo(out, arena_pose_, x, y, yaw, true)) {
+    return false;
+  }
+  patrol_slot_ = (patrol_slot_ + 1U) % 3U;
+  return true;
+}
+
 void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput & out)
 {
-  if (!holding_cargo_ && delivered_total_count_ >= cfg_.max_total_deliveries) {
-    enterState(MissionState::MissionComplete, in.now_s);
-    out.detail = "mission_complete";
-    return;
-  }
   out.desired_vision_task = "seg";
+  const auto stale_servo_lock = [&]() {
+    if (servo_lock_start_s_ < 0.0 || cargo_lost_since_s_ < 0.0) {
+      return false;
+    }
+    const double lost_for = in.now_s - cargo_lost_since_s_;
+    return lost_for >= cfg_.cargo_servo_timeout_s ||
+           (lost_for >= 1.0 && (in.now_s - servo_lock_start_s_) >= cfg_.cargo_servo_timeout_s);
+  };
   const bool vision_ready = in.active_vision_task == "seg" && in.target_valid;
   CargoDecision decision{};
   if (vision_ready) {
-    decision = evaluateCargoPolicy(
-      in.target_class_id, cfg_.cargo_ids, trip_phase_,
-      delivered_supply_count_, cfg_.max_supply_count);
+    decision = evaluateCargoPolicy(in.target_class_id, cfg_.cargo_ids, trip_phase_);
   }
   if (!vision_ready || !decision.accepted) {
     align_streak_ = 0U;
+    // 空检测帧仍可巡查。相机断流时停车，恢复后先在当前位置重新观察。
+    if (in.active_vision_task != "seg" || !in.raw_detections_fresh) {
+      patrol_active_ = false;
+      scan_idle_start_s_ = -1.0;
+      servo_lock_start_s_ = -1.0;
+      cargo_lost_since_s_ = -1.0;
+      out.publish_twist = true;
+      out.detail = "waiting_for_seg";
+      return;
+    }
     if (!patrol_active_ && servo_lock_start_s_ >= 0.0) {
       if (cargo_lost_since_s_ < 0.0) {
         cargo_lost_since_s_ = in.now_s;
@@ -33,19 +55,17 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
         out.detail = "cargo_lost_grace";
         return;
       }
-      cargo_lost_since_s_ = -1.0;
+      // 结束停车等待后可以扫描。持续丢失满一轮或失锁 >= 1 s 且总锁定已超限时放弃本次计时，避免新目标触发假超时。
+      if (stale_servo_lock()) {
+        servo_lock_start_s_ = -1.0;
+        cargo_lost_since_s_ = -1.0;
+      }
     }
-    servo_lock_start_s_ = -1.0;
+    if (!arena_pose_.valid) {patrol_active_ = false;}
     if (patrol_active_) {
-      double goal_x = 0.0;
-      double goal_y = 0.0;
-      double goal_yaw = 0.0;
-      patrolGoal(goal_x, goal_y, goal_yaw);
-      if (driveTo(out, arena_pose_, goal_x, goal_y, goal_yaw, true)) {
+      if (driveToPatrolPoint(out)) {
         patrol_active_ = false;
         scan_idle_start_s_ = in.now_s;
-        patrol_slot_ = (patrol_slot_ + 1U) % 3U;
-        out.twist = {};
         out.detail = "patrol_arrived";
       } else {
         out.detail = "search_patrol";
@@ -56,8 +76,16 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
       scan_idle_start_s_ = in.now_s;
     }
     if (arena_pose_.valid && (in.now_s - scan_idle_start_s_) >= cfg_.search_patrol_period_s) {
+      servo_lock_start_s_ = -1.0;
+      cargo_lost_since_s_ = -1.0;
       patrol_active_ = true;
-      out.detail = "search_patrol";
+      if (driveToPatrolPoint(out)) {
+        patrol_active_ = false;
+        scan_idle_start_s_ = in.now_s;
+        out.detail = "patrol_arrived";
+      } else {
+        out.detail = "search_patrol";
+      }
       return;
     }
     applyCargoScan(out, arena_pose_);
@@ -66,12 +94,18 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
   }
   patrol_active_ = false;
   scan_idle_start_s_ = -1.0;
+  if (stale_servo_lock()) {
+    servo_lock_start_s_ = -1.0;
+  }
   cargo_lost_since_s_ = -1.0;
-  // 两个同色物块不能凑成一次连续对准，换轨迹后重新计时。
+  // 换轨只清空连续对准帧。交替追逐相邻目标时不能反复延长本轮伺服时限。
   if (servo_track_id_ != in.target_track_id) {
     servo_track_id_ = in.target_track_id;
     align_streak_ = 0U;
-    servo_lock_start_s_ = -1.0;
+  }
+  // 第一帧就落在容差内时也已开始锁定，短暂遮挡不能马上转入旋转搜索。
+  if (servo_lock_start_s_ < 0.0) {
+    servo_lock_start_s_ = in.now_s;
   }
   locked_cargo_ = in.target_class_id;
   drop_side_ = decision.drop_side;
@@ -79,21 +113,12 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
   const double ey = cfg_.cargo_target_y - in.target_norm_y;
   const bool aligned = std::fabs(ex) <= cfg_.cargo_align_tol_x &&
     std::fabs(ey) <= cfg_.cargo_align_tol_y;
-  if (aligned) {
-    if (confirmAlignment(in.target_seq, cfg_.cargo_align_confirm_frames)) {
-      enterState(MissionState::GraspCargo, in.now_s);
-      out.publish_twist = true;
-      out.twist = {};
-      out.detail = "cargo_aligned";
-      return;
-    }
+  if (aligned && confirmAlignment(in.target_seq, cfg_.cargo_align_confirm_frames)) {
+    enterState(MissionState::GraspCargo, in.now_s);
     out.publish_twist = true;
     out.twist = {};
+    out.detail = "cargo_aligned";
     return;
-  }
-  align_streak_ = 0U;
-  if (servo_lock_start_s_ < 0.0) {
-    servo_lock_start_s_ = in.now_s;
   }
   if ((in.now_s - servo_lock_start_s_) >= cfg_.cargo_servo_timeout_s) {
     enterState(MissionState::RoiFailRecovery, in.now_s);
@@ -103,18 +128,30 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     return;
   }
   out.publish_twist = true;
-  double vx = 0.0;
-  double vy = -cfg_.servo_kp_cargo_x * ex;
-  // 前进前先对正，并用 smoothstep 在门控区间平滑切入前向速度，避免夹爪侧面推走物块或速度阶跃。
-  if (ey <= 0.0) {
-    vx = cfg_.servo_kp_cargo_y * ey;
-  } else if (cfg_.cargo_lateral_gate_norm > 1e-6 &&
-    std::fabs(ex) < cfg_.cargo_lateral_gate_norm)
+  if (aligned) {
+    out.twist = {};
+    return;
+  }
+  align_streak_ = 0U;
+  // 物块与夹取参考点在同一高度平面。以米为单位闭环，远近处的相同横移用同一增益。
+  double forward, left, target_forward, target_left;
+  if (!cfg_.camera.imageToBody(in.target_norm_x, in.target_norm_y, forward, left) ||
+    !cfg_.camera.imageToBody(cfg_.cargo_target_x, cfg_.cargo_target_y, target_forward, target_left))
   {
-    const double gate = cfg_.cargo_lateral_gate_norm;
-    const double u = std::clamp((gate - std::fabs(ex)) / (0.35 * gate), 0.0, 1.0);
-    const double scale = u * u * (3.0 - 2.0 * u);
-    vx = scale * cfg_.servo_kp_cargo_y * ey;
+    out.detail = "waiting_for_cargo_projection";
+    return;
+  }
+  double vx = cfg_.servo_kp_cargo * (forward - target_forward);
+  double vy = cfg_.servo_kp_cargo * (left - target_left);
+  // 横差大时先侧移，接近中心后平滑加入前进分量。后退不会把物块推远。
+  const double gate = cfg_.cargo_lateral_gate_norm;
+  if (vx > 0.0 && std::isfinite(gate) && gate > 0.0) {
+    if (std::fabs(ex) >= gate) {
+      vx = 0.0;
+    } else {
+      const double u = std::clamp((gate - std::fabs(ex)) / (0.35 * gate), 0.0, 1.0);
+      vx *= u * u * (3.0 - 2.0 * u);
+    }
   }
   const double speed = std::hypot(vx, vy);
   if (speed > cfg_.servo_max_cargo_mps && speed > 1e-9) {
@@ -203,15 +240,6 @@ void OmniMissionStateMachine::confirmCargo(const MissionInput & in, MissionOutpu
 {
   out.desired_vision_task = "seg";
   out.detail = "confirm_roi";
-  if (!cfg_.roi_enabled) {
-    std::uint32_t delta = 0U;
-    if (locked_cargo_ == cfg_.cargo_ids.green || locked_cargo_ == cfg_.cargo_ids.black) {
-      delta = 1U;
-    }
-    acceptCargo(drop_side_, delta, in.now_s);
-    out.detail = "roi_bypassed";
-    return;
-  }
   if ((in.now_s - phase_start_s_) >= cfg_.roi_timeout_s) {
     enterState(MissionState::RoiFailRecovery, in.now_s);
     out.detail = "roi_timeout";
@@ -221,12 +249,9 @@ void OmniMissionStateMachine::confirmCargo(const MissionInput & in, MissionOutpu
   if (!roi_confirmation_.takeFrame(in.raw_detections_seq, usable)) {
     return;
   }
-  const NormalizedRoi roi{cfg_.roi_x, cfg_.roi_y, cfg_.roi_w, cfg_.roi_h};
   const RoiVerdict verdict = RoiVerifier::verifyGripperRoi(
-    in.raw_detections, roi, cfg_.camera, cfg_.gripper_region, cfg_.roi_min_confidence,
-    cfg_.cargo_ids, trip_phase_,
-    cfg_.first_trip_single_green, delivered_supply_count_, cfg_.max_supply_count,
-    cfg_.max_targets_per_trip, delivered_total_count_, cfg_.max_total_deliveries);
+    in.raw_detections, cfg_.roi, cfg_.camera, cfg_.gripper_region, cfg_.roi_min_confidence,
+    cfg_.cargo_ids, trip_phase_, cfg_.first_trip_single_green, cfg_.max_targets_per_trip);
   if (verdict.blue_present) {
     enterState(MissionState::RoiFailRecovery, in.now_s);
     out.detail = verdict.reason;
@@ -246,6 +271,17 @@ void OmniMissionStateMachine::confirmCargo(const MissionInput & in, MissionOutpu
 void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutput & out, const Pose2D & raw)
 {
   out.desired_vision_task = "seg";
+  if (recover_step_ == RecoverStep::Reposition) {
+    if (arena_pose_.valid && in.now_s - phase_start_s_ < cfg_.cargo_servo_timeout_s) {
+      out.detail = "cargo_reposition";
+      if (driveToPatrolPoint(out)) {
+        finishRecoveryToSearch(in.now_s);
+        out.detail = "patrol_arrived";
+      }
+      return;
+    }
+    recover_step_ = RecoverStep::TurnAway;
+  }
   if (recover_step_ == RecoverStep::OpenJaws) {
     const auto result = runGripper(out, in, true);
     if (result == GripperWait::Success) {
@@ -316,8 +352,13 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
       last_turn_yaw_ = raw.yaw_rad;
       accum_turn_rad_ = 0.0;
       turn_inited_ = true;
+      turn_yaw_synced_ = true;
       phase_start_s_ = in.now_s;
     } else {
+      if (!turn_yaw_synced_) {
+        last_turn_yaw_ = raw.yaw_rad;
+        turn_yaw_synced_ = true;
+      }
       accum_turn_rad_ += wrapAngle(raw.yaw_rad - last_turn_yaw_);
       last_turn_yaw_ = raw.yaw_rad;
     }

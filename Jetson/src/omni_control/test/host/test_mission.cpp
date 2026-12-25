@@ -8,10 +8,12 @@
 #include "omni_control/mission/field/field_geometry.hpp"
 #include "omni_control/mission/field/odometry_calibrator.hpp"
 #include "omni_control/mission/fsm/mission_fsm.hpp"
+#include "omni_control/mission/fsm/transport_feedback.hpp"
+#include "omni_control/mission/vision/observation_window.hpp"
 #include "omni_control/mission/rules/roi_verifier.hpp"
 #include "omni_control/mission/rules/transport_policy.hpp"
 #include "omni_control/mission/vision/blue_avoidance.hpp"
-#include "omni_control/mission/vision/camera_projection.hpp"
+#include <omni_interfaces/common/core/camera_projection.hpp>
 
 using namespace omni_control_mission;
 
@@ -100,7 +102,6 @@ Pose2D arenaOf(const Sim & sim)
 void writeRaw(MissionInput & in, const Sim & sim)
 {
   in.raw_robot_pose = {sim.raw_x, sim.raw_y, sim.raw_yaw, true};
-  in.robot_pose = in.raw_robot_pose;
 }
 
 void integrate(Sim & sim, const Twist2D & twist, double dt)
@@ -130,9 +131,8 @@ void presetTask(const OmniMissionStateMachine & fsm, MissionInput & in)
       in.active_vision_task = fsm.homePose().valid ? "seg" : "field";
       break;
     case MissionState::AlignSafeHalfZone:
-    case MissionState::BlindPushReleaseRetreat:
+    case MissionState::VisualReleaseRetreat:
     case MissionState::PostDropRealignOdom:
-    case MissionState::MissionComplete:
     case MissionState::Idle:
       in.active_vision_task = "field";
       break;
@@ -171,7 +171,7 @@ NormDetection box(const char * class_id, double cx, double cy, double w = 0.08, 
 
 NormDetection bodyBox(const char * class_id, double x_m, double y_m)
 {
-  const CameraProjection camera;
+  const rescue::CameraProjection camera;
   double cx = 0.0;
   double cy = 0.0;
   assert(camera.bodyToImage(x_m, y_m, cx, cy));
@@ -184,15 +184,11 @@ RoiVerdict verifyRoi(
   const std::vector<NormDetection> & dets,
   TripPhase phase,
   bool first_single,
-  std::uint32_t delivered_supply,
-  std::uint32_t max_supply,
-  std::uint32_t max_targets,
-  std::uint32_t delivered_total,
-  std::uint32_t max_total)
+  std::uint32_t max_targets)
 {
   return RoiVerifier::verifyGripperRoi(
-    dets, kTestRoi, CameraProjection{}, GripperRegion{}, 0.25, CargoIds{}, phase,
-    first_single, delivered_supply, max_supply, max_targets, delivered_total, max_total);
+    dets, kTestRoi, rescue::CameraProjection{}, rescue::GripperRegion{}, 0.25, CargoIds{}, phase,
+    first_single, max_targets);
 }
 
 void testFieldGeometry()
@@ -205,25 +201,11 @@ void testFieldGeometry()
   assert(field_geometry::validObservation(obs));
   field_geometry::sanitizeCenters(obs);
   assert(obs.whole_center.valid && !obs.left_center.valid);
-
-  // 归一化坐标按宽高分别缩放，偏航角必须先还原成像素，否则 16:9 画幅会放大 1.78 倍。
-  const double width = 1920.0;
-  const double height = 1080.0;
-  Pt top_left{0.30, 0.40, 0.0};
-  Pt top_right{0.30 + 400.0 / width, 0.40 - 120.0 / height, 0.0};
-  assert(near(field_geometry::farEdgeYawErrorRad(top_left, top_right, width, height),
-    std::atan2(120.0, 400.0), 1e-12));
-  const double wrong_aspect = std::atan2(120.0 / height, 400.0 / width);
-  assert(std::fabs(field_geometry::farEdgeYawErrorRad(top_left, top_right, width, height) -
-    wrong_aspect) > 0.1);
-  top_right.y = 0.40 + 120.0 / height;
-  assert(near(field_geometry::farEdgeYawErrorRad(top_left, top_right, width, height),
-    -std::atan2(120.0, 400.0), 1e-12));
 }
 
 void testFieldYawProjection()
 {
-  const CameraProjection camera;
+  const rescue::CameraProjection camera;
   const double half_width_m = 0.30;
   const auto cornersFor = [&](double offset_rad, double distance_m, Pt & left, Pt & right) {
     // 远边在场地正前方 distance_m 处；机器人相对场地方向偏 offset_rad。
@@ -248,28 +230,25 @@ void testFieldYawProjection()
       Pt right;
       cornersFor(offset, distance, left, right);
       // 对应仿真 FieldLandmark 的场中 1.47 m 与停靠点 0.67 m；旧像素斜率只有 2.02°/3.94°。
-      const double projected = field_geometry::farEdgeYawErrorRad(camera, left, right);
-      assert(near(projected, -offset, 1e-9));
-      const double pixel = field_geometry::farEdgeYawErrorRad(left, right, 1920.0, 1080.0);
+      const auto projected = field_geometry::farEdgeYawErrorRad(camera, left, right);
+      assert(projected && near(*projected, -offset, 1e-9));
+      const double pixel = std::atan2(
+        (left.y - right.y) * camera.image_height_px, (right.x - left.x) * camera.image_width_px);
       const double expected_pixel = -(offset_deg / 10.0) * (distance < 1.0 ? 3.943 : 2.017);
       assert(near(pixel, deg(expected_pixel), deg(0.01)));
     }
   }
 
-  // 相机水平时远边端点无法与地面相交，必须退回原像素斜率法。
-  CameraProjection horizontal = camera;
+  // 光线不落地或远边退化时，不允许把像素斜率传给底盘。
+  rescue::CameraProjection horizontal = camera;
   horizontal.pitch_rad = 0.0;
   Pt left;
   Pt right;
   cornersFor(deg(-10.0), 1.47, left, right);
-  double unavailable_x = 0.0;
-  double unavailable_y = 0.0;
-  assert(!horizontal.imageToBodyAt(
-    left.x, left.y, 0.0, unavailable_x, unavailable_y));
-  const double fallback = field_geometry::farEdgeYawErrorRad(horizontal, left, right);
-  const double pixel = field_geometry::farEdgeYawErrorRad(left, right, 1920.0, 1080.0);
-  assert(near(fallback, pixel, 1e-12));
-  assert(near(pixel, deg(2.017), deg(0.01)));
+  assert(!field_geometry::farEdgeYawErrorRad(horizontal, left, right));
+  assert(!field_geometry::farEdgeYawErrorRad(camera, left, left));
+  right.x = std::numeric_limits<double>::quiet_NaN();
+  assert(!field_geometry::farEdgeYawErrorRad(camera, left, right));
 }
 
 void testCalibratorMath()
@@ -304,31 +283,31 @@ void testCalibratorMath()
 void testRoiRules()
 {
   const auto green = verifyRoi(
-    {box("0", 0.50, 0.82)}, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
+    {box("0", 0.50, 0.82)}, TripPhase::First, true, 3U);
   assert(green.passed);
   assert(green.drop_side == DropSide::Left);
   assert(green.supply_count == 1U);
 
   const auto edge_blue = verifyRoi(
-    {box("1", 0.30, 0.80, 0.20, 0.20)}, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
+    {box("1", 0.30, 0.80, 0.20, 0.20)}, TripPhase::First, true, 3U);
   assert(!edge_blue.passed);
   assert(std::string(edge_blue.reason) == "blue in ROI");
 
   const auto edge_green = verifyRoi(
-    {box("0", 0.30, 0.80, 0.20, 0.20)}, TripPhase::First, true, 0U, 2U, 3U, 0U, 16U);
+    {box("0", 0.30, 0.80, 0.20, 0.20)}, TripPhase::First, true, 3U);
   assert(!edge_green.passed);
   assert(std::string(edge_green.reason) == "empty ROI");
 
   const auto mixed = verifyRoi(
     {box("0", 0.50, 0.80), box("3", 0.55, 0.84)},
-    TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
+    TripPhase::Subsequent, true, 3U);
   assert(!mixed.passed);
   assert(std::string(mixed.reason) == "orange must be exactly one and alone");
 }
 
 void testCameraProjectionAndRoiBoundaries()
 {
-  const CameraProjection camera;
+  const rescue::CameraProjection camera;
   double norm_x = 0.0;
   double norm_y = 0.0;
   assert(camera.bodyToImage(0.201194, 0.000532, norm_x, norm_y));
@@ -343,35 +322,53 @@ void testCameraProjectionAndRoiBoundaries()
   // 三块夹紧时仿真展示在 ±0.04，仍在投影后的夹爪匹配区内。
   const auto three = verifyRoi({
     bodyBox("0", 0.159, -0.04), bodyBox("0", 0.159, 0.0), bodyBox("0", 0.159, 0.04)
-  }, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  }, TripPhase::Subsequent, true, 3U);
   assert(three.passed);
   assert(three.supply_count == 3U);
+
+  // 闭爪后四块横排，外侧两块的中心已被挤出夹区，框仍压在夹口上。
+  std::vector<NormDetection> crowded{
+    bodyBox("2", 0.159, -0.06), bodyBox("0", 0.159, -0.02),
+    bodyBox("0", 0.159, 0.02), bodyBox("0", 0.159, 0.06)
+  };
+  for (auto & det : crowded) {
+    det.w = 0.05 * camera.fx_px / (camera.opticalDepth(0.159, camera.plane_z_m) * camera.image_width_px);
+  }
+  const auto overfilled = verifyRoi(crowded, TripPhase::Subsequent, true, 3U);
+  assert(!overfilled.passed && overfilled.supply_count == 0U);
+  assert(std::string(overfilled.reason) == "per-trip target limit exceeded");
+  crowded.pop_back();
+  const auto adjacent = verifyRoi(crowded, TripPhase::Subsequent, true, 3U);
+  assert(adjacent.passed && adjacent.supply_count == 2U);
+  crowded.push_back(bodyBox("0", 0.159, 0.09));
+  const auto clear = verifyRoi(crowded, TripPhase::Subsequent, true, 3U);
+  assert(clear.passed && clear.supply_count == 2U);
 
   // 只夹到 1 个黑块，另一颗在夹爪前 0.201194 m 的黑块不能被投影窗口多算。
   const auto one_black = verifyRoi({
     bodyBox("2", 0.159, 0.0), bodyBox("2", 0.201194, 0.000532)
-  }, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  }, TripPhase::Subsequent, true, 3U);
   assert(one_black.passed);
   assert(one_black.supply_count == 1U);
 
   const auto outside = verifyRoi({
     bodyBox("2", 0.0799, 0.0)
-  }, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+  }, TripPhase::Subsequent, true, 3U);
   assert(!outside.passed);
   assert(std::string(outside.reason) == "empty ROI");
 
   // 目标块即使物理上在夹区，像素窗口不包含也不能计件。
   const NormalizedRoi narrow{0.0, 0.0, 0.10, 0.10};
   const auto pixel_rejected = RoiVerifier::verifyGripperRoi(
-    {bodyBox("2", 0.159, 0.0)}, narrow, camera, GripperRegion{}, 0.25, CargoIds{},
-    TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 16U);
+    {bodyBox("2", 0.159, 0.0)}, narrow, camera, rescue::GripperRegion{}, 0.25, CargoIds{},
+    TripPhase::Subsequent, true, 3U);
   assert(!pixel_rejected.passed);
   assert(std::string(pixel_rejected.reason) == "empty ROI");
 }
 
 void testBlueDetourPlan()
 {
-  const CameraProjection camera;
+  const rescue::CameraProjection camera;
   const Pose2D robot{0.0, 0.0, 0.0, true};
   const auto detour = planBlueDetour(
     camera, {bodyBox("1", 0.5, 0.03)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, 1.2);
@@ -395,21 +392,10 @@ void testBlueDetourPlan()
 
 void testSafeArrivalPolicy()
 {
-  const auto forced = decideSafeArrival(true, 2U, false, false);
-  assert(forced.align);
-  assert(std::string(forced.detail) == "repeat_half_align");
-  const auto first = decideSafeArrival(false, 0U, false, false);
-  assert(first.align);
-  assert(std::string(first.detail) == "align_half");
-  const auto drifted = decideSafeArrival(false, 1U, true, true);
-  assert(drifted.align);
-  assert(std::string(drifted.detail) == "repeat_half_align");
-  const auto centered = decideSafeArrival(false, 1U, true, false);
-  assert(!centered.align);
-  assert(std::string(centered.detail) == "repeat_half_push");
-  const auto unseen = decideSafeArrival(false, 1U, false, false);
-  assert(!unseen.align);
-  assert(std::string(unseen.detail) == "repeat_half_push");
+  assert(parallelToZone(deg(1.9), 0.09, deg(2)));
+  assert(!parallelToZone(deg(-2.1), 0.0, deg(2)));
+  assert(!parallelToZone(0.0, -0.11, deg(2)));
+  assert(!parallelToZone(std::numeric_limits<double>::quiet_NaN(), 0.0, deg(2)));
 }
 
 MissionInput freshInput()
@@ -417,8 +403,8 @@ MissionInput freshInput()
   MissionInput in;
   in.link_online = true;
   in.raw_robot_pose = {0.0, 0.0, 0.0, true};
-  in.robot_pose = in.raw_robot_pose;
   in.active_vision_task = "seg";
+  in.raw_detections_fresh = true;
   return in;
 }
 
@@ -460,6 +446,30 @@ void testStartupRequiresTelemetry()
   }
 }
 
+void testTakeoverDuringFault()
+{
+  MissionConfig cfg;
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  closeAndReach(fsm, in, MissionState::TransitToPile);
+  in.motor_fault = true;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::FaultRecovery);
+  in.operator_override = true;
+  in.motor_fault = false;
+  fsm.step(in);
+  in.operator_override = false;
+  fsm.step(in);
+  in.now_s += cfg.fault_clear_hold_s + kDt;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::Idle);
+  const auto idle = fsm.step(in);
+  assert(!idle.request_gripper_close && !idle.request_gripper_open);
+  assert(near(idle.twist.vx, 0.0) && near(idle.twist.wz, 0.0));
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  assert(fsm.state() == MissionState::StartupPrep);
+}
+
 void testIdlePauseCancelsAutoStart()
 {
   OmniMissionStateMachine fsm;
@@ -492,7 +502,6 @@ void testDepartureSpin(const Pose2D & start)
   MissionInput in = freshInput();
   // 故意冻结原始里程计，确认开局直行、转圈只按时间推进。
   in.raw_robot_pose = {2.0, -1.2, 0.81, true};
-  in.robot_pose = in.raw_robot_pose;
   closeAndReach(fsm, in, MissionState::TransitToPile);
   assert(!fsm.homePose().valid);
 
@@ -688,7 +697,7 @@ void testConfirmSameTrack()
 
 void testDockOffset()
 {
-  CameraProjection camera;
+  rescue::CameraProjection camera;
   camera.y_m = 0.018;
   // 向左转时同一个地标会向右移。真值由车体系中的刚体变换给出。
   for (const double yaw : {deg(-33), 0.0, deg(28)}) {
@@ -816,38 +825,55 @@ void testSafeZoneBearing()
   }
 }
 
-void pushThenOpen(
-  OmniMissionStateMachine & fsm, MissionInput & in, double duration, double speed)
+void showReleaseHalf(
+  const OmniMissionStateMachine & fsm, MissionInput & in, const MissionConfig & cfg, double travel_m)
 {
-  const double t0 = in.now_s;
-  int pushed = 0;
-  MissionOutput out;
-  while (true) {
-    out = fsm.step(in);
-    if (out.request_gripper_open) {
-      break;
-    }
-    if (out.twist.vx > 0.2) {
-      assert(near(out.twist.vx, speed, 1e-9));
-      ++pushed;
-    }
-    in.now_s += kDt;
-    assert(in.now_s - t0 < duration + 1.0);
-  }
-  assert(pushed >= 1);
-  assert(in.now_s - t0 >= duration - 1e-9);
+  const bool right = fsm.dropSide() == DropSide::Right;
+  in.active_vision_task = "field";
+  in.left_valid = !right;
+  in.right_valid = right;
+  double x, y;
+  assert(cfg.camera.imageToBodyAt(
+    right ? cfg.right_half_target_x : cfg.left_half_target_x,
+    right ? cfg.right_half_target_y : cfg.left_half_target_y, 0.0, x, y));
+  assert(cfg.camera.bodyToImageAt(x - travel_m, y, 0.0,
+    right ? in.right_norm_x : in.left_norm_x, right ? in.right_norm_y : in.left_norm_y));
+  ++in.field_seq;
+}
+
+void confirmRelease(OmniMissionStateMachine & fsm, MissionInput & in, const MissionConfig & cfg)
+{
+  showReleaseHalf(fsm, in, cfg, 0.0);
+  const auto approach = fsm.step(in);
+  assert(approach.twist.vx > 0.0 && approach.twist.vx <= cfg.release_speed_mps);
+  assert(!approach.request_gripper_open);
+  showReleaseHalf(fsm, in, cfg, cfg.release_advance_m);
+  assert(!fsm.step(in).request_gripper_open);
+  assert(!fsm.step(in).request_gripper_open);  // 重复帧不能放行
+  ++in.field_seq;
+  const auto armed = fsm.step(in);
+  assert(armed.detail == std::string("opening_to_release"));
+  assert(near(armed.twist.vx, 0.0) && !armed.request_gripper_open);
+}
+
+void approachThenOpen(OmniMissionStateMachine & fsm, MissionInput & in, const MissionConfig & cfg)
+{
+  confirmRelease(fsm, in, cfg);
+  const auto out = fsm.step(in);
+  assert(out.request_gripper_open);
   fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   in.gripper_ack_seq = out.gripper_cmd_seq;
   in.gripper_state = GripperFeedback::Reached;
   fsm.step(in);
+  in.left_valid = in.right_valid = false;
 }
 
 void retreatToRealign(OmniMissionStateMachine & fsm, MissionInput & in, double duration)
 {
   const double t0 = in.now_s;
   bool saw_back = false;
-  while (fsm.state() == MissionState::BlindPushReleaseRetreat) {
+  while (fsm.state() == MissionState::VisualReleaseRetreat) {
     const auto out = fsm.step(in);
     if (out.twist.vx < -0.1) {
       saw_back = true;
@@ -879,7 +905,7 @@ void confirmHalf(OmniMissionStateMachine & fsm, MissionInput & in, const Mission
   assert(fsm.state() == MissionState::AlignSafeHalfZone);
   ++in.field_seq;
   fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   in.left_valid = false;
   in.right_valid = false;
 }
@@ -916,7 +942,7 @@ void realignAndLeave(
   assert(fsm.state() == MissionState::PostDropRealignOdom);
   ++in.field_seq;
   fsm.step(in);
-  assert(fsm.state() == MissionState::ReturnToCenter || fsm.state() == MissionState::MissionComplete);
+  assert(fsm.state() == MissionState::ReturnToCenter);
   in.left_valid = false;
   in.right_valid = false;
   in.whole_valid = false;
@@ -935,12 +961,10 @@ void testFullDeliveryFlow()
   cfg.scatter_enabled = false;
   cfg.grasp_advance_duration_s = 0.12;
   cfg.grasp_advance_speed_mps = 0.18;
-  cfg.blind_push_duration_s = 0.30;
-  cfg.blind_push_speed_mps = 0.25;
+  cfg.release_advance_m = 0.30;
+  cfg.release_speed_mps = 0.25;
   cfg.retreat_duration_s = 0.30;
   cfg.retreat_speed_mps = 0.25;
-  cfg.max_total_deliveries = 8U;
-  cfg.max_supply_count = 2U;
   OmniMissionStateMachine fsm(cfg);
   MissionInput in = freshInput();
   Sim sim;
@@ -1008,7 +1032,7 @@ void testFullDeliveryFlow()
   assert(near(wrap(fsm.arenaPose().yaw_rad - half_yaw), 0.0));
   anchorSim(sim, {half_x, half_y, half_yaw, true});
 
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  approachThenOpen(fsm, in, cfg);
   assert(fsm.deliveredSupplyCount() == 1U);
   assert(fsm.deliveredTotalCount() == 1U);
   assert(fsm.leftHalfVisits() == 1U);
@@ -1068,9 +1092,9 @@ void testFullDeliveryFlow()
   fsm.step(in);
   ++in.field_seq;
   fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   in.left_valid = false;
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  approachThenOpen(fsm, in, cfg);
   assert(fsm.leftHalfVisits() == 2U);
   assert(fsm.deliveredSupplyCount() == 2U);
   assert(fsm.rightHalfVisits() == 0U);
@@ -1100,7 +1124,7 @@ void testFullDeliveryFlow()
   fsm.step(in);
   assert(fsm.state() == MissionState::NavToSafeZone);
   confirmHalf(fsm, in, cfg);
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  approachThenOpen(fsm, in, cfg);
   assert(fsm.rightHalfVisits() == 1U);
   assert(fsm.deliveredSupplyCount() == 2U);
   retreatToRealign(fsm, in, cfg.retreat_duration_s);
@@ -1110,7 +1134,7 @@ void testFullDeliveryFlow()
   presetTask(fsm, in);
   fsm.step(in);
 
-  // 第 2 次进右半区直接盲推。
+  // 复访时即使里程计到位，缺帧、车身偏斜或仍在转动都不能盲推。
   alignCargo(fsm, in, "3");
   graspLoadedCargo(fsm, in, cfg);
   passRoi(fsm, in, {box("3", 0.51, 0.83)});
@@ -1128,9 +1152,63 @@ void testFullDeliveryFlow()
   in.right_valid = false;
   ++in.field_seq;
   fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::AlignSafeHalfZone);
+  in.whole_valid = true;
+  in.whole_norm_x = cfg.whole_target_x + 0.08;
+  in.whole_norm_y = cfg.whole_target_y;
+  ++in.field_seq;
+  const auto correction = fsm.step(in);
+  assert(correction.detail == "recenter_whole" && std::abs(correction.twist.vy) > 0.001);
+  in.whole_valid = false;
+  in.now_s += cfg.zone_align_timeout_s + kDt;
+  assert(fsm.step(in).detail == "half_align_timeout");
+  in.now_s += kDt;
+  const auto retreat = fsm.step(in);
+  assert(retreat.detail == "reacquire_half" && retreat.twist.vx < 0.0);
+  in.now_s += 0.75;
+  assert(fsm.state() == MissionState::NavToSafeZone && fsm.holdingCargo());
+  in.active_vision_task = "seg";
+  fsm.step(in);
+  in.active_vision_task = "field";
+  in.right_valid = true;
+  in.right_norm_x = cfg.right_half_target_x;
+  in.right_norm_y = cfg.right_half_target_y;
+  ++in.field_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::AlignSafeHalfZone);
+  in.field_yaw_error_rad = deg(-6);
+  ++in.field_seq;
+  assert(fsm.step(in).twist.wz < 0.0);
+  in.field_yaw_error_rad = 0;
+  in.yaw_rate_rad_s = 0.3;
+  ++in.field_seq;
+  fsm.step(in);
+  in.yaw_rate_rad_s = 0;
+  in.right_valid = false;  // 无地面投影的半区不能贡献确认帧。
+  ++in.field_seq;
+  fsm.step(in);
+  in.right_valid = true;
+  ++in.field_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::AlignSafeHalfZone);
+  ++in.field_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
+  in.right_valid = false;
   assert(fsm.rightHalfVisits() == 1U);
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  // 半区消失立即停车。轮子空转、原地等待超过旧定时时间，都不能触发开爪。
+  const auto lost = fsm.step(in);
+  assert(near(lost.twist.vx, 0.0) && !lost.request_gripper_open);
+  in.now_s += 1.2;
+  showReleaseHalf(fsm, in, cfg, 0.0);
+  const auto ramp = fsm.step(in);
+  assert(ramp.twist.vx > 0.0 && !ramp.request_gripper_open);
+  in.field_yaw_error_rad = 0.12;
+  showReleaseHalf(fsm, in, cfg, cfg.release_advance_m);
+  const auto skew = fsm.step(in);
+  assert(near(skew.twist.vx, 0.0) && skew.twist.wz > 0.0 && !skew.request_gripper_open);
+  in.field_yaw_error_rad = 0.0;
+  approachThenOpen(fsm, in, cfg);
   retreatToRealign(fsm, in, cfg.retreat_duration_s);
   // 已锚定后丢失整框，超时应保留现有校准并返程。
   const auto previous = fsm.homePose();
@@ -1323,7 +1401,6 @@ void testPauseAndResetStayIdle()
 
   MissionConfig cfg;
   cfg.scatter_enabled = false;
-  cfg.roi_enabled = false;
   cfg.grasp_advance_duration_s = 0.0;
   cfg.start_pose = {0.0, 0.0, 0.0, true};
   OmniMissionStateMachine holding(cfg);
@@ -1338,7 +1415,7 @@ void testPauseAndResetStayIdle()
   cargo.gripper_state = GripperFeedback::Reached;
   holding.step(cargo);
   assert(holding.state() == MissionState::ConfirmCargoRoi);
-  holding.step(cargo);
+  passRoi(holding, cargo, {bodyBox("0", 0.159, 0.0)});
   assert(holding.state() == MissionState::NavToSafeZone);
   assert(holding.holdingCargo());
 
@@ -1398,29 +1475,6 @@ void testPauseKeepsGripperAck()
   assert(!resumed.request_gripper_close && !resumed.request_gripper_open);
 }
 
-void testPauseKeepsMatchClock()
-{
-  MissionConfig cfg;
-  cfg.scatter_enabled = false;
-  cfg.match_duration_s = 10.0;
-  OmniMissionStateMachine fsm(cfg);
-  MissionInput in = freshInput();
-  in.now_s = 0.0;
-  fsm.step(in);
-  assert(fsm.state() == MissionState::StartupPrep);
-  assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
-  assert(fsm.state() == MissionState::Idle);
-
-  in.now_s = 9.9;
-  fsm.step(in);
-  assert(fsm.state() == MissionState::Idle);
-  in.now_s = 10.0;
-  const auto done = fsm.step(in);
-  assert(fsm.state() == MissionState::MissionComplete);
-  assert(done.detail == "match_time_up");
-  assert(!fsm.handleControl(MissionControlCmd::Start, in.now_s));
-}
-
 void testScanStaysInSector(
   OmniMissionStateMachine & fsm, MissionInput & in, Sim & sim, const MissionConfig & cfg)
 {
@@ -1452,7 +1506,6 @@ void testMotionGuards()
 {
   MissionConfig cfg;
   cfg.scatter_enabled = false;
-  cfg.roi_enabled = false;
   cfg.grasp_advance_duration_s = 0.0;
   cfg.start_pose = {0.0, 0.0, 0.0, true};
   cfg.pile_x_m = 0.0;
@@ -1486,7 +1539,7 @@ void testMotionGuards()
   half_in.gripper_state = GripperFeedback::Reached;
   half.step(half_in);
   assert(half.state() == MissionState::ConfirmCargoRoi);
-  half.step(half_in);
+  passRoi(half, half_in, {bodyBox("0", 0.159, 0.0)});
   assert(half.state() == MissionState::NavToSafeZone);
   const double psi = cfg.safe_zone_pose.yaw_rad;
   const double half_x = cfg.safe_zone_pose.x_m - cfg.left_half_lateral_offset_m * std::sin(psi);
@@ -1528,7 +1581,6 @@ void testMotionGuards()
   assert(!waiting.request_gripper_open);
 
   MissionConfig release_cfg = cfg;
-  release_cfg.blind_push_duration_s = 0.0;
   release_cfg.retreat_duration_s = 0.40;
   OmniMissionStateMachine release(release_cfg);
   MissionInput release_in = freshInput();
@@ -1541,12 +1593,12 @@ void testMotionGuards()
   release_in.gripper_ack_seq = release_close.gripper_cmd_seq;
   release_in.gripper_state = GripperFeedback::Reached;
   release.step(release_in);
-  release.step(release_in);
+  passRoi(release, release_in, {bodyBox("0", 0.159, 0.0)});
   assert(release.state() == MissionState::NavToSafeZone);
   place(release_sim, half_x, half_y, psi);
   writeRaw(release_in, release_sim);
   confirmHalf(release, release_in, release_cfg);
-  release.step(release_in);
+  confirmRelease(release, release_in, release_cfg);
   const auto opening = release.step(release_in);
   assert(opening.request_gripper_open);
   release.step(release_in);
@@ -1554,12 +1606,11 @@ void testMotionGuards()
   release_in.gripper_state = GripperFeedback::Reached;
   release.step(release_in);
   const auto backing = release.step(release_in);
-  assert(release.state() == MissionState::BlindPushReleaseRetreat);
+  assert(release.state() == MissionState::VisualReleaseRetreat);
   assert(backing.twist.vx < 0.0);
   assert(near(backing.twist.vy, 0.0));
 
   MissionConfig roi_cfg = cfg;
-  roi_cfg.roi_enabled = true;
   roi_cfg.roi_fail_turn_away_rad = 0.0;
   roi_cfg.roi_fail_retreat_duration_s = 0.30;
   roi_cfg.roi_fail_strafe_speed_mps = 0.18;
@@ -1622,11 +1673,13 @@ void testStartupLatchNeedsClear()
   fsm.step(in);
   assert(fsm.state() == MissionState::FaultRecovery);
   // 软件故障锁存期间不能靠暂停/继续绕过清除。
-  assert(!fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+  assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
   assert(!fsm.handleControl(MissionControlCmd::Start, in.now_s));
   assert(fsm.state() == MissionState::FaultRecovery);
   assert(fsm.handleControl(MissionControlCmd::ClearFault, in.now_s));
   fsm.step(in);
+  assert(fsm.state() == MissionState::Idle);
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
   assert(fsm.state() == MissionState::StartupPrep);
 }
 
@@ -1650,20 +1703,18 @@ MissionConfig originPileConfig()
   cfg.pile_y_m = 0.0;
   cfg.grasp_advance_duration_s = 0.12;
   cfg.grasp_advance_speed_mps = 0.18;
-  cfg.blind_push_duration_s = 0.30;
-  cfg.blind_push_speed_mps = 0.25;
+  cfg.release_advance_m = 0.30;
+  cfg.release_speed_mps = 0.25;
   cfg.retreat_duration_s = 0.30;
   cfg.retreat_speed_mps = 0.25;
   cfg.first_trip_single_green = true;
-  cfg.max_supply_count = 16U;
-  cfg.max_total_deliveries = 16U;
   cfg.max_targets_per_trip = 3U;
   cfg.roi_confirm_frames = 3U;
   cfg.roi_min_pass_frames = 2U;
   return cfg;
 }
 
-void loadUntilBlindPush(
+void loadUntilVisualApproach(
   OmniMissionStateMachine & fsm,
   MissionInput & in,
   Sim & sim,
@@ -1682,8 +1733,6 @@ void loadUntilBlindPush(
   place(sim, half_x, half_y, psi);
   writeRaw(in, sim);
   presetTask(fsm, in);
-  const bool right = fsm.dropSide() == DropSide::Right;
-  const std::uint32_t visits = right ? fsm.rightHalfVisits() : fsm.leftHalfVisits();
   if (fsm.homePose().valid) {
     in.active_vision_task = "seg";
     in.raw_detections_fresh = true;
@@ -1691,17 +1740,41 @@ void loadUntilBlindPush(
     fsm.step(in);
     assert(fsm.state() == MissionState::NavToSafeZone);
   }
-  if (visits == 0U) {
-    confirmHalf(fsm, in, cfg);
-  } else {
-    in.active_vision_task = "field";
-    in.whole_valid = false;
-    in.left_valid = false;
-    in.right_valid = false;
-    ++in.field_seq;
-    fsm.step(in);
-  }
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  confirmHalf(fsm, in, cfg);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
+}
+
+void testReleaseNeedsVisualProgress()
+{
+  const MissionConfig cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
+
+  // 轮子走完名义距离，视觉仍停留在停靠点。即使超时也要带货重新定位。
+  in.raw_robot_pose.x_m += cfg.release_advance_m * std::cos(in.raw_robot_pose.yaw_rad);
+  in.raw_robot_pose.y_m += cfg.release_advance_m * std::sin(in.raw_robot_pose.yaw_rad);
+  showReleaseHalf(fsm, in, cfg, 0.0);
+  in.now_s += cfg.zone_align_timeout_s + kDt;
+  const auto timeout = fsm.step(in);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  assert(near(timeout.twist.vx, 0.0) && !timeout.request_gripper_open);
+  assert(fsm.holdingCargo() && fsm.deliveredTotalCount() == 0U);
+  const auto retreat = fsm.step(in);
+  assert(retreat.twist.vx < 0.0 && !retreat.request_gripper_open);
+  confirmHalf(fsm, in, cfg);
+  confirmRelease(fsm, in, cfg);
+  assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+  in.now_s += 30.0;
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  in.left_valid = false;
+  const auto resumed = fsm.step(in);
+  assert(near(resumed.twist.vx, 0.0) && !resumed.request_gripper_open);
+  assert(fsm.holdingCargo());
+  approachThenOpen(fsm, in, cfg);
+  assert(!fsm.holdingCargo() && fsm.deliveredTotalCount() == 1U);
 }
 
 void deliverBlocksAndReturn(
@@ -1712,8 +1785,8 @@ void deliverBlocksAndReturn(
   const std::vector<NormDetection> & dets,
   std::uint32_t expect_total)
 {
-  loadUntilBlindPush(fsm, in, sim, cfg, dets);
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  loadUntilVisualApproach(fsm, in, sim, cfg, dets);
+  approachThenOpen(fsm, in, cfg);
   assert(fsm.deliveredTotalCount() == expect_total);
   retreatToRealign(fsm, in, cfg.retreat_duration_s);
   realignAndLeave(fsm, in, sim, cfg);
@@ -1736,8 +1809,8 @@ void deliverBlocksAndReturn(
 void deliverFirstToPostDrop(
   OmniMissionStateMachine & fsm, MissionInput & in, Sim & sim, const MissionConfig & cfg)
 {
-  loadUntilBlindPush(fsm, in, sim, cfg, greenBlocks(1));
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
+  loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
+  approachThenOpen(fsm, in, cfg);
   retreatToRealign(fsm, in, cfg.retreat_duration_s);
   assert(fsm.state() == MissionState::PostDropRealignOdom);
 }
@@ -2079,6 +2152,26 @@ void testPostDropHalfRealignYaw()
   }
 }
 
+void testPostDropWithoutReapproach()
+{
+  MissionConfig cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  deliverFirstToPostDrop(fsm, in, sim, cfg);
+  setWholeField(in, cfg, 0.0);
+  in.whole_norm_x += 0.08;
+  const auto first = fsm.step(in);
+  assert(first.publish_twist && near(first.twist.vx, 0.0) && near(first.twist.vy, 0.0));
+  assert(fsm.state() == MissionState::PostDropRealignOdom);
+  ++in.field_seq;
+  assert(fsm.step(in).detail == "odom_realigned");
+  assert(fsm.state() == MissionState::ReturnToCenter);
+  assert(std::hypot(fsm.arenaPose().x_m - cfg.safe_zone_pose.x_m,
+    fsm.arenaPose().y_m - cfg.safe_zone_pose.y_m) > 0.02);
+}
+
 void testPostDropHalfHoldAndTimeout()
 {
   const MissionConfig cfg = originPileConfig();
@@ -2099,20 +2192,24 @@ void testPostDropHalfHoldAndTimeout()
   in.right_valid = false;
   in.whole_valid = false;
   ++in.field_seq;
+  // 退坡时轮子空转产生里程偏差，丢框后不能按里程再开回坡前。
+  sim.raw_x += 0.18;
+  writeRaw(in, sim);
   const auto holding = fsm.step(in);
   assert(fsm.state() == MissionState::PostDropRealignOdom);
   assert(holding.detail == "realign_seek_frame");
   assert(near(holding.twist.vx, 0.0) && near(holding.twist.vy, 0.0));
 
   const auto previous = fsm.homePose();
-  in.now_s += cfg.zone_align_timeout_s;
+  const auto drifted = fsm.arenaPose();
+  in.now_s += cfg.safe_wait_field_timeout_s + kDt;
   const auto timeout = fsm.step(in);
   assert(fsm.state() == MissionState::ReturnToCenter);
   assert(timeout.detail == "realign_timeout");
   assert(near(fsm.homePose().x_m, previous.x_m));
   assert(near(fsm.homePose().y_m, previous.y_m));
-  assert(near(fsm.arenaPose().x_m, half_x));
-  assert(near(fsm.arenaPose().y_m, half_y));
+  assert(near(fsm.arenaPose().x_m, drifted.x_m));
+  assert(near(fsm.arenaPose().y_m, drifted.y_m));
 }
 
 void testBlueAvoidanceOnCalibratedApproach()
@@ -2134,6 +2231,14 @@ void testBlueAvoidanceOnCalibratedApproach()
   place(sim, -0.30, -0.02, kPi);
   writeRaw(in, sim);
   in.active_vision_task = "seg";
+  in.raw_detections_fresh = false;
+  for (int i = 0; i < 2; ++i) {
+    const auto waiting = fsm.step(in);
+    assert(waiting.detail == "waiting_for_seg");
+    assert(waiting.desired_vision_task == "seg");
+    assert(near(waiting.twist.vx, 0.0) && near(waiting.twist.vy, 0.0));
+    in.now_s += 1.0;
+  }
   in.raw_detections_fresh = true;
   in.raw_detections = {bodyBox("1", 0.45, 0.06)};
   const auto first = fsm.step(in);
@@ -2164,8 +2269,15 @@ void testBlueAvoidanceOnCalibratedApproach()
   assert(reached_field);
   assert(fsm.state() == MissionState::NavToSafeZone);
 
-  // 绕行后必须用 field 再对准；即使这次复访画面看不到半区，也不能直接盲推。
+  // 切任务后没有收到新帧，等待时间再长也不能拿之前的半区做确认。
   in.active_vision_task = "field";
+  in.now_s += 1.0;
+  const auto stale = fsm.step(in);
+  assert(stale.detail == "waiting_for_field_safe");
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  assert(near(stale.twist.vx, 0.0) && near(stale.twist.vy, 0.0));
+
+  // 绕行后必须用 field 再对准；即使这次复访画面看不到半区，也不能直接盲推。
   in.whole_valid = false;
   in.left_valid = false;
   in.right_valid = false;
@@ -2182,9 +2294,9 @@ void testPauseResumesReleaseAndRealign()
   MissionInput in = freshInput();
   Sim sim;
   bootToSearch(fsm, in);
-  loadUntilBlindPush(fsm, in, sim, cfg, greenBlocks(1));
-  pushThenOpen(fsm, in, cfg.blind_push_duration_s, cfg.blind_push_speed_mps);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
+  approachThenOpen(fsm, in, cfg);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   assert(fsm.deliveredTotalCount() == 1U);
   assert(fsm.leftHalfVisits() == 1U);
 
@@ -2200,9 +2312,9 @@ void testPauseResumesReleaseAndRealign()
   assert(fsm.deliveredTotalCount() == 1U);
   assert(fsm.leftHalfVisits() == 1U);
   assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   const auto retreating = fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   assert(retreating.twist.vx < 0.0);
   assert(near(retreating.twist.vy, 0.0));
   assert(fsm.deliveredTotalCount() == 1U);
@@ -2226,31 +2338,112 @@ void testPauseResumesReleaseAndRealign()
   assert(fsm.deliveredTotalCount() == 1U);
 }
 
-void testTotalDeliveryGate()
+void testContinuousTransport()
 {
   MissionConfig cfg = originPileConfig();
-  cfg.max_total_deliveries = 2U;
-  cfg.max_supply_count = 12U;
+  OmniMissionStateMachine fsm(cfg);
+  MissionInput in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  // 逐轮运行抓取、验收、半区对准、释放、复位和返程，越过旧件数和时间上限。
+  for (std::uint32_t count = 1U; count <= 18U; ++count) {
+    in.now_s += 10.0;
+    deliverBlocksAndReturn(fsm, in, sim, cfg, greenBlocks(1), count);
+    assert(fsm.deliveredSupplyCount() == count);
+    assert(fsm.leftHalfVisits() == count);
+  }
+  assert(in.now_s > 180.0);
+  // 没有物块时继续搜索，新物块出现后不需要再次启动。
+  in.target_valid = false;
+  assert(fsm.step(in).detail == "scanning");
+  in.now_s += cfg.search_patrol_period_s + kDt;
+  assert(fsm.step(in).detail == "search_patrol");
+  in.raw_detections_fresh = false;
+  in.now_s += 0.4;
+  const auto offline = fsm.step(in);
+  assert(offline.publish_twist && offline.detail == "waiting_for_seg");
+  assert(near(offline.twist.vx, 0.0) && near(offline.twist.vy, 0.0) && near(offline.twist.wz, 0.0));
+  in.raw_detections_fresh = true;
+  assert(fsm.step(in).detail == "scanning");
+  assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+  in.now_s += 300.0;
+  const auto paused = fsm.step(in);
+  assert(fsm.state() == MissionState::Idle);
+  assert(!paused.request_gripper_open && !paused.request_gripper_close);
+  assert(near(paused.twist.vx, 0.0) && near(paused.twist.vy, 0.0) && near(paused.twist.wz, 0.0));
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  assert(fsm.state() == MissionState::SearchAndServoCargo);
+  deliverBlocksAndReturn(fsm, in, sim, cfg, greenBlocks(2), 20U);
+
+  in.motor_fault = true;
+  assert(fsm.step(in).desired_drive_mode == 0U);
+  assert(fsm.state() == MissionState::FaultRecovery);
+  in.motor_fault = false;
+  in.now_s += kDt;
+  fsm.step(in);
+  in.now_s += cfg.fault_clear_hold_s + kDt;
+  assert(fsm.step(in).detail == "recovered");
+  assert(fsm.state() == MissionState::ReturnToCenter);
+  fsm.step(in);
+  assert(fsm.state() == MissionState::SearchAndServoCargo);
+  deliverBlocksAndReturn(fsm, in, sim, cfg, greenBlocks(1), 21U);
+
+  assert(fsm.handleControl(MissionControlCmd::Reset, in.now_s));
+  fsm.step(in);
+  assert(fsm.state() == MissionState::Idle);
+  assert(fsm.tripPhase() == TripPhase::First);
+  assert(fsm.deliveredSupplyCount() == 0U && fsm.deliveredTotalCount() == 0U);
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  assert(fsm.step(in).request_gripper_close);
+}
+
+void testCalibratedServoTimeout()
+{
+  const auto cfg = originPileConfig();
   OmniMissionStateMachine fsm(cfg);
   MissionInput in = freshInput();
   Sim sim;
   bootToSearch(fsm, in);
   deliverBlocksAndReturn(fsm, in, sim, cfg, greenBlocks(1), 1U);
-
-  // 已投放 1 件，本爪 2 件会超过总上限，必须在 ROI 验收时拒绝。
-  alignCargo(fsm, in, "0");
-  graspLoadedCargo(fsm, in, cfg);
-  in.raw_detections = greenBlocks(2);
-  MissionOutput out;
-  for (int i = 0; i < 3; ++i) {
-    nextDetectionFrame(in);
-    out = fsm.step(in);
+  in.active_vision_task = "seg";
+  in.target_valid = true;
+  in.target_class_id = cfg.cargo_ids.green;
+  in.target_norm_x = cfg.cargo_target_x + 0.2;
+  in.target_norm_y = cfg.cargo_target_y;
+  ++in.target_seq;
+  fsm.step(in);
+  const double start = in.now_s;
+  for (int i = 1; i <= 5; ++i) {
+    in.now_s = start + i;
+    in.target_valid = false;
+    assert(fsm.step(in).detail == "cargo_lost_grace");
+    in.now_s += 0.20;
+    assert(fsm.step(in).detail == "scanning");
+    in.target_valid = true;
+    ++in.target_seq;
+    in.now_s += kDt;
+    fsm.step(in);
   }
-  assert(fsm.state() == MissionState::RoiFailRecovery);
-  assert(out.detail == "total delivery quota exceeded");
-  assert(fsm.deliveredTotalCount() == 1U);
-  assert(fsm.deliveredSupplyCount() == 1U);
-  assert(!fsm.holdingCargo());
+  in.now_s = start + cfg.cargo_servo_timeout_s + kDt;
+  ++in.target_seq;
+  assert(fsm.step(in).detail == "cargo_servo_timeout");
+  in.now_s += kDt;
+  const auto move = fsm.step(in);
+  assert(move.detail == "cargo_reposition");
+  assert(!move.request_gripper_open && !move.request_gripper_close);
+  assert(std::hypot(move.twist.vx, move.twist.vy) > 0.05);
+  auto arrived = fsm;
+  auto at_goal = in;
+  double forward, left;
+  assert(cfg.camera.imageToBody(cfg.cargo_target_x, cfg.cargo_target_y, forward, left));
+  const double yaw = std::atan2(-cfg.safe_zone_pose.y_m, -cfg.safe_zone_pose.x_m) + 0.9;
+  const double radius = std::max(cfg.center_search_standoff_m, 0.25) + forward;
+  place(sim, -radius * std::cos(yaw), -radius * std::sin(yaw), yaw);
+  writeRaw(at_goal, sim);
+  assert(arrived.step(at_goal).detail == "patrol_arrived");
+  assert(arrived.state() == MissionState::SearchAndServoCargo);
+  in.now_s += cfg.cargo_servo_timeout_s;
+  assert(fsm.step(in).detail == "roi_fail_turn");
 }
 
 void testCalibratedSearch()
@@ -2268,101 +2461,62 @@ void testCalibratedSearch()
   const auto patrol = fsm.step(in);
   assert(patrol.publish_twist);
   assert(std::hypot(patrol.twist.vx, patrol.twist.vy) > 0.05);
+  assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+  in.odom_reset = true;
+  fsm.step(in);
+  in.odom_reset = false;
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s + kDt));
+  in.now_s += kDt;
+  assert(std::abs(fsm.step(in).twist.wz) > 0.0);
 }
 
 void testPerTripTargetLimit()
 {
+  const auto first_black = verifyRoi({box("2", 0.50, 0.80)}, TripPhase::First, false, 3U);
+  assert(!first_black.passed);
+  const auto first_single = verifyRoi(greenBlocks(2), TripPhase::First, true, 3U);
+  assert(!first_single.passed);
   const auto first_two = verifyRoi(
-    greenBlocks(2), TripPhase::First, false, 0U, 12U, 3U, 0U, 16U);
+    greenBlocks(2), TripPhase::First, false, 3U);
   assert(first_two.passed);
   const auto first_over = verifyRoi(
-    greenBlocks(4), TripPhase::First, false, 0U, 12U, 3U, 0U, 16U);
+    greenBlocks(4), TripPhase::First, false, 3U);
   assert(!first_over.passed);
-  const auto first_quota = verifyRoi(
-    greenBlocks(2), TripPhase::First, false, 0U, 1U, 3U, 0U, 16U);
-  assert(!first_quota.passed);
   const auto two = verifyRoi(
-    greenBlocks(2), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+    greenBlocks(2), TripPhase::Subsequent, true, 3U);
   assert(two.passed);
   assert(two.reason == nullptr);
   assert(two.drop_side == DropSide::Left);
   assert(two.supply_count == 2U);
 
   const auto three = verifyRoi(
-    greenBlocks(3), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+    greenBlocks(3), TripPhase::Subsequent, true, 3U);
   assert(three.passed);
   assert(three.reason == nullptr);
   assert(three.drop_side == DropSide::Left);
   assert(three.supply_count == 3U);
 
   const auto four = verifyRoi(
-    greenBlocks(4), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+    greenBlocks(4), TripPhase::Subsequent, true, 3U);
   assert(!four.passed);
   assert(four.supply_count == 0U);
   assert(four.drop_side == DropSide::None);
   assert(four.reason != nullptr);
   assert(std::string(four.reason) == "per-trip target limit exceeded");
 
-  const auto four_default = verifyRoi(
-    greenBlocks(4), TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
-  assert(!four_default.passed);
-  assert(four_default.reason != nullptr);
-  assert(std::string(four_default.reason) == "per-trip target limit exceeded");
-
-  // 单趟上限先于全场补给配额。4 个绿块即使配额也放不下，原因仍是单趟上限。
-  const auto four_before_quota = verifyRoi(
-    greenBlocks(4), TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
-  assert(!four_before_quota.passed);
-  assert(four_before_quota.reason != nullptr);
-  assert(std::string(four_before_quota.reason) == "per-trip target limit exceeded");
-
-  // 3 个仍在单趟上限内，配额不够时保持原来的配额拒绝。
-  const auto three_quota = verifyRoi(
-    greenBlocks(3), TripPhase::Subsequent, true, 0U, 2U, 3U, 0U, 16U);
-  assert(!three_quota.passed);
-  assert(three_quota.reason != nullptr);
-  assert(std::string(three_quota.reason) == "supply quota exceeded");
+  // 容量由每次夹取的实际能力决定，调整该项不影响橙块独占规则。
+  const auto two_over = verifyRoi(greenBlocks(2), TripPhase::Subsequent, true, 1U);
+  assert(!two_over.passed);
+  const auto orange = verifyRoi({box("3", 0.50, 0.80)}, TripPhase::Subsequent, true, 1U);
+  assert(orange.passed && orange.drop_side == DropSide::Right && orange.supply_count == 0U);
 
   std::vector<NormDetection> blue_with_green = greenBlocks(4);
   blue_with_green.push_back(box("1", 0.50, 0.80));
   const auto blue_first = verifyRoi(
-    blue_with_green, TripPhase::Subsequent, true, 0U, 8U, 3U, 0U, 16U);
+    blue_with_green, TripPhase::Subsequent, true, 3U);
   assert(!blue_first.passed);
   assert(blue_first.reason != nullptr);
   assert(std::string(blue_first.reason) == "blue in ROI");
-}
-
-void testTotalDeliveryLimit()
-{
-  const auto supply_fits = verifyRoi(
-    greenBlocks(2), TripPhase::Subsequent, true, 0U, 12U, 3U, 14U, 16U);
-  assert(supply_fits.passed);
-  assert(supply_fits.supply_count == 2U);
-  const auto supply_over = verifyRoi(
-    greenBlocks(2), TripPhase::Subsequent, true, 0U, 12U, 3U, 15U, 16U);
-  assert(!supply_over.passed);
-  assert(supply_over.reason != nullptr);
-  assert(std::string(supply_over.reason) == "total delivery quota exceeded");
-
-  const auto orange_fits = verifyRoi(
-    {box("3", 0.50, 0.80)}, TripPhase::Subsequent, true, 0U, 12U, 3U, 15U, 16U);
-  assert(orange_fits.passed);
-  assert(orange_fits.drop_side == DropSide::Right);
-  assert(orange_fits.supply_count == 0U);
-  const auto orange_over = verifyRoi(
-    {box("3", 0.50, 0.80)}, TripPhase::Subsequent, true, 0U, 12U, 3U, 16U, 16U);
-  assert(!orange_over.passed);
-  assert(orange_over.reason != nullptr);
-  assert(std::string(orange_over.reason) == "total delivery quota exceeded");
-
-  const auto first_trip = verifyRoi(
-    {box("0", 0.50, 0.82)}, TripPhase::First, true, 0U, 12U, 3U, 15U, 16U);
-  assert(first_trip.passed);
-  const auto zero_cap = verifyRoi(
-    {box("0", 0.50, 0.82)}, TripPhase::Subsequent, true, 0U, 12U, 3U, 0U, 0U);
-  assert(!zero_cap.passed);
-  assert(zero_cap.reason != nullptr);
-  assert(std::string(zero_cap.reason) == "total delivery quota exceeded");
 }
 
 void testRoiFrameOrder()
@@ -2491,20 +2645,18 @@ void testMultiBlockDeliveryCounts()
 void testOpenGripperStallDoesNotDeliver()
 {
   MissionConfig cfg = originPileConfig();
-  cfg.blind_push_duration_s = 0.0;
   OmniMissionStateMachine fsm(cfg);
   MissionInput in = freshInput();
   Sim sim;
   bootToSearch(fsm, in);
-  loadUntilBlindPush(fsm, in, sim, cfg, greenBlocks(1));
+  loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
   assert(fsm.holdingCargo());
   assert(fsm.dropSide() == DropSide::Left);
   assert(fsm.deliveredTotalCount() == 0U);
   assert(fsm.deliveredSupplyCount() == 0U);
 
-  const auto armed = fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
-  assert(!armed.request_gripper_open);
+  confirmRelease(fsm, in, cfg);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
 
   const auto first = fsm.step(in);
   assert(first.request_gripper_open);
@@ -2512,7 +2664,7 @@ void testOpenGripperStallDoesNotDeliver()
   in.gripper_ack_seq = first.gripper_cmd_seq;
   in.gripper_state = GripperFeedback::Stalled;
   const auto retry = fsm.step(in);
-  assert(fsm.state() == MissionState::BlindPushReleaseRetreat);
+  assert(fsm.state() == MissionState::VisualReleaseRetreat);
   assert(retry.request_gripper_open);
   assert(retry.gripper_cmd_seq != 0U);
   assert(retry.gripper_cmd_seq != first.gripper_cmd_seq);
@@ -2530,7 +2682,7 @@ void testOpenGripperStallDoesNotDeliver()
   assert(fsm.deliveredSupplyCount() == 0U);
 }
 
-void testStartupGripperDegraded()
+void testStartupGripperFaultRecovery()
 {
   MissionConfig cfg;
   cfg.operator_clear_required = false;
@@ -2553,150 +2705,27 @@ void testStartupGripperDegraded()
   assert(retry.detail == "closing_gripper");
 
   in.now_s = 1.0;
-  const auto degraded = fsm.step(in);
-  assert(in.now_s < 15.0);
-  assert(fsm.state() == MissionState::TransitToPile);
-  assert(degraded.detail == "startup_gripper_degraded");
-  assert(degraded.gripper_cmd_seq == 0U);
-  assert(!degraded.request_gripper_open);
-  assert(!degraded.request_gripper_close);
-  assert(fsm.state() != MissionState::FaultRecovery);
+  const auto failed = fsm.step(in);
+  assert(fsm.state() == MissionState::FaultRecovery);
+  assert(failed.detail == "startup_gripper_failed");
+  assert(failed.desired_drive_mode == 0U);
+  assert(!failed.request_gripper_open && !failed.request_gripper_close);
 
-  in.now_s = 1.05;
-  fsm.step(in);
-  assert(fsm.state() == MissionState::TransitToPile);
-  assert(fsm.state() != MissionState::FaultRecovery);
-  assert(fsm.state() != MissionState::StartupPrep);
-}
-
-void testDegradedStartupOpensBeforeGrasp()
-{
-  MissionConfig cfg = originPileConfig();
-  cfg.operator_clear_required = false;
-  cfg.gripper_wait_timeout_s = 0.5;
-  cfg.initial_duration_s = 0.0;
-  cfg.grasp_advance_duration_s = 0.0;
-  cfg.scatter_enabled = false;
-  cfg.roi_enabled = false;
-  OmniMissionStateMachine fsm(cfg);
-  MissionInput in = freshInput();
-  in.now_s = 0.0;
-  const auto first = fsm.step(in);
-  assert(first.request_gripper_close);
-  in.now_s = 0.5;
-  in.gripper_ack_seq = first.gripper_cmd_seq;
-  in.gripper_state = GripperFeedback::Timeout;
-  const auto retry = fsm.step(in);
-  assert(retry.request_gripper_close);
-  in.now_s = 1.0;
+  // 自动清障只允许重新准备。旧回执不能授权开车。
+  in.now_s += kDt;
+  assert(fsm.step(in).desired_drive_mode == 0U);
+  in.now_s += cfg.fault_clear_hold_s + kDt;
+  assert(fsm.step(in).detail == "recovered");
+  assert(fsm.state() == MissionState::StartupPrep);
   in.gripper_ack_seq = retry.gripper_cmd_seq;
-  in.gripper_state = GripperFeedback::Timeout;
-  const auto degraded = fsm.step(in);
-  assert(fsm.state() == MissionState::TransitToPile);
-  assert(degraded.detail == "startup_gripper_degraded");
-
-  in.now_s = 1.05;
-  fsm.step(in);
-  assert(fsm.state() == MissionState::SearchAndServoCargo);
-  alignCargo(fsm, in, "0");
-  assert(fsm.state() == MissionState::GraspCargo);
-  const auto opening = fsm.step(in);
-  assert(opening.request_gripper_open);
-  assert(!opening.request_gripper_close);
-  assert(fsm.state() == MissionState::GraspCargo);
-  const auto stale = fsm.step(in);
-  assert(stale.gripper_cmd_seq == opening.gripper_cmd_seq);
-  assert(fsm.state() == MissionState::GraspCargo);
-
-  in.gripper_ack_seq = opening.gripper_cmd_seq;
   in.gripper_state = GripperFeedback::Reached;
-  const auto after_open = fsm.step(in);
-  assert(fsm.state() == MissionState::GraspCargo);
-  assert(after_open.detail == "grasp_advance");
-  assert(!after_open.request_gripper_close);
-}
-
-void testMatchDurationCompletesMission()
-{
-  MissionConfig cfg;
-  cfg.match_duration_s = 180.0;
-  OmniMissionStateMachine fsm(cfg);
-  MissionInput in = freshInput();
-  in.now_s = 0.0;
-  fsm.step(in);
+  const auto fresh = fsm.step(in);
   assert(fsm.state() == MissionState::StartupPrep);
-
-  in.now_s = 179.0;
-  const auto before = fsm.step(in);
-  assert(fsm.state() == MissionState::StartupPrep);
-  assert(fsm.state() != MissionState::MissionComplete);
-  assert(before.detail != "match_time_up");
-
-  in.now_s = 180.0;
-  const auto done = fsm.step(in);
-  assert(fsm.state() == MissionState::MissionComplete);
-  assert(done.detail == "match_time_up");
-  assert(done.publish_twist);
-  assert(done.twist.vx == 0.0);
-  assert(done.twist.vy == 0.0);
-  assert(done.twist.wz == 0.0);
-  assert(!done.request_gripper_open);
-  assert(!done.request_gripper_close);
-  assert(done.gripper_cmd_seq == 0U);
-
-  in.motor_fault = true;
-  for (int i = 0; i < 4; ++i) {
-    in.now_s += kDt;
-    const auto finished = fsm.step(in);
-    assert(fsm.state() == MissionState::MissionComplete);
-    assert(finished.desired_drive_mode == 0U);
-    assert(finished.gripper_cmd_seq == 0U);
-  }
-  in.motor_fault = false;
-  in.now_s += 1.0;
+  assert(fresh.request_gripper_close && fresh.gripper_cmd_seq != retry.gripper_cmd_seq);
+  assert(near(fresh.twist.vx, 0.0));
+  in.gripper_ack_seq = fresh.gripper_cmd_seq;
   fsm.step(in);
-  assert(fsm.state() == MissionState::MissionComplete);
-
-  MissionConfig disabled;
-  disabled.match_duration_s = 0.0;
-  OmniMissionStateMachine legacy(disabled);
-  MissionInput quiet = freshInput();
-  quiet.now_s = 0.0;
-  legacy.step(quiet);
-  quiet.now_s = 10000.0;
-  const auto still = legacy.step(quiet);
-  assert(legacy.state() == MissionState::StartupPrep);
-  assert(legacy.state() != MissionState::MissionComplete);
-  assert(still.detail != "match_time_up");
-
-  MissionConfig restarted_cfg;
-  restarted_cfg.match_duration_s = 180.0;
-  OmniMissionStateMachine restarted(restarted_cfg);
-  MissionInput again = freshInput();
-  again.now_s = 0.0;
-  restarted.step(again);
-  again.now_s = 100.0;
-  restarted.step(again);
-  assert(restarted.state() != MissionState::MissionComplete);
-  assert(restarted.handleControl(MissionControlCmd::Reset, again.now_s));
-  assert(restarted.state() == MissionState::Idle);
-  again.now_s = 1000.0;
-  assert(restarted.handleControl(MissionControlCmd::Start, again.now_s));
-  const auto resumed = restarted.step(again);
-  assert(restarted.state() == MissionState::StartupPrep);
-  assert(resumed.detail != "match_time_up");
-  again.now_s = 1179.0;
-  const auto not_yet = restarted.step(again);
-  assert(restarted.state() == MissionState::StartupPrep);
-  assert(not_yet.detail != "match_time_up");
-  again.now_s = 1180.0;
-  const auto ended = restarted.step(again);
-  assert(restarted.state() == MissionState::MissionComplete);
-  assert(ended.detail == "match_time_up");
-  assert(ended.publish_twist);
-  assert(ended.twist.vx == 0.0);
-  assert(ended.twist.vy == 0.0);
-  assert(ended.twist.wz == 0.0);
+  assert(fsm.state() == MissionState::TransitToPile);
 }
 
 void testClampArenaGoal()
@@ -2806,7 +2835,6 @@ void testRegressionFixes()
   assert(cal.toArenaPose({0.0, 0.0, 0.0, true}).valid == false);
   MissionConfig cfg;
   cfg.scatter_enabled = false;
-  cfg.max_total_deliveries = 1U;
   OmniMissionStateMachine fsm(cfg);
   MissionInput in = freshInput();
   in.raw_robot_pose.yaw_rad = INFINITY;
@@ -2855,14 +2883,14 @@ void testRegressionFixes()
 
   // 5. NaN detection coordinates must never trigger false blue/unknown ROI overlap veto
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  const NormalizedRoi roi{cfg.roi_x, cfg.roi_y, cfg.roi_w, cfg.roi_h};
+  const auto & roi = cfg.roi;
   const auto nan_verdict = RoiVerifier::verifyGripperRoi(
     {
       NormDetection{nan, nan, 0.5, 0.5, cfg.cargo_ids.blue, 0.99},
       NormDetection{0.50, 0.80, 0.10, 0.10, cfg.cargo_ids.green, 0.95},
     },
     roi, cfg.camera, cfg.gripper_region, 0.25, cfg.cargo_ids,
-    TripPhase::First, true, 0U, 12U, 3U, 0U, 16U);
+    TripPhase::First, true, 3U);
   assert(!nan_verdict.blue_present);
   assert(nan_verdict.passed);
 
@@ -2893,34 +2921,40 @@ void testRegressionFixes()
     }
   }
 
-  // 8. Failed cruise-close in GraspCargo::OpenBeforeGrasp must force jaw open before advancing
-  {
-    MissionConfig gcfg = cfg;
+  // 返程结束时闭爪仍在途。下一次抓取必须先处理拒绝或链路中断，不能直接推进。
+  for (const bool disconnect : {false, true}) {
+    auto gcfg = originPileConfig();
     gcfg.keep_closed_while_moving = true;
-    gcfg.scatter_enabled = false;
+    gcfg.fault_clear_hold_s = 0.0;
     OmniMissionStateMachine gfsm(gcfg);
-    MissionInput gin = freshInput();
+    auto gin = freshInput();
+    Sim sim;
     bootToSearch(gfsm, gin);
-    gin.active_vision_task = "seg";
-    gin.target_valid = true;
-    gin.target_track_id = "1";
-    gin.target_class_id = gcfg.cargo_ids.green;
-    gin.target_norm_x = gcfg.cargo_target_x;
-    gin.target_norm_y = gcfg.cargo_target_y;
-    for (int i = 0; i < 3; ++i) {
-      gin.now_s += 0.05;
-      ++gin.target_seq;
+    deliverBlocksAndReturn(gfsm, gin, sim, gcfg, greenBlocks(1), 1U);
+    alignCargo(gfsm, gin, "0");
+    const auto cruise = gfsm.step(gin);
+    assert(cruise.request_gripper_close && cruise.gripper_cmd_seq != 0U);
+    assert(cruise.detail == "closing_for_cruise");
+    if (disconnect) {
+      gin.link_online = false;
       gfsm.step(gin);
+      assert(gfsm.state() == MissionState::FaultRecovery);
+      gin.link_online = true;
+      gfsm.step(gin);
+      assert(gfsm.state() == MissionState::ReturnToCenter);
+      gin.now_s += kDt;
+      gfsm.step(gin);
+      alignCargo(gfsm, gin, "0");
     }
-    assert(gfsm.state() == MissionState::GraspCargo);
     auto gout = gfsm.step(gin);
-    if (gout.gripper_cmd_seq != 0U && !gout.request_gripper_open) {
+    for (int i = 0; i < 2 && gout.request_gripper_close; ++i) {
       gin.gripper_ack_seq = gout.gripper_cmd_seq;
       gin.gripper_state = GripperFeedback::Rejected;
       gin.now_s += 0.05;
       gout = gfsm.step(gin);
-      assert(gout.gripper_cmd_seq != 0U && gout.request_gripper_open);
     }
+    assert(gout.gripper_cmd_seq != 0U && gout.request_gripper_open);
+    assert(gout.twist.vx == 0.0);
   }
 }
 
@@ -2930,7 +2964,6 @@ void testOdomResetAndSmoothCargoServo()
   {
     MissionConfig cfg;
     cfg.scatter_enabled = false;
-    cfg.roi_enabled = false;
     OmniMissionStateMachine fsm(cfg);
     MissionInput in = freshInput();
     bootToSearch(fsm, in);
@@ -2960,9 +2993,20 @@ void testOdomResetAndSmoothCargoServo()
     ++in.target_seq;
     const auto tapered = fsm.step(in);
     assert(tapered.twist.vx > 0.0);
-    assert(tapered.twist.vx < cfg.servo_kp_cargo_y * 0.10);
+    double goal_x, goal_y, seen_x, seen_y;
+    assert(cfg.camera.imageToBody(cfg.cargo_target_x, cfg.cargo_target_y, goal_x, goal_y));
+    assert(cfg.camera.imageToBody(in.target_norm_x, in.target_norm_y, seen_x, seen_y));
+    assert(tapered.twist.vx < cfg.servo_kp_cargo * (seen_x - goal_x));
     assert(std::hypot(tapered.twist.vx, tapered.twist.vy) <= cfg.servo_max_cargo_mps + 1e-6);
 
+    // 远近物块横向偏差均为 2 cm，等速侧移。物块太近时沿车体纵轴退回。
+    for (double dx : {0.10, -0.03}) {
+      assert(cfg.camera.bodyToImage(goal_x + dx, goal_y + 0.02, in.target_norm_x, in.target_norm_y));
+      ++in.target_seq;
+      const auto cmd = fsm.step(in);
+      assert(near(cmd.twist.vy, cfg.servo_kp_cargo * 0.02));
+      assert(near(cmd.twist.vx, cfg.servo_kp_cargo * dx));
+    }
     // 3. Single-frame target flicker holds zero twist for < 0.15 s instead of spinning
     in.target_valid = false;
     in.now_s += 0.02;
@@ -2976,8 +3020,834 @@ void testOdomResetAndSmoothCargoServo()
   }
 }
 
+void testObservationWindow()
+{
+  ObservationWindow window;
+  assert(!window.fresh(0.0));
+  assert(window.accept(1000000000, 1250000000, 0.01));
+  assert(window.fresh(0.05));
+  assert(!window.accept(1000000000, 1260000000, 0.02));
+  assert(!window.fresh(0.07));
+  assert(!window.accept(1010000000, 1320000000, 0.08));
+  assert(!window.accept(1500000000, 1400000000, 0.10));
+  window.clear(1400000000);
+  assert(!window.accept(1399000000, 1410000000, 0.11));
+  assert(window.accept(1401000000, 1410000000, 0.11));
+  assert(!window.accept(1400000000, 1420000000, 0.12));
+}
+
+void testAlignedTargetFlicker()
+{
+  MissionConfig cfg;
+  cfg.scatter_enabled = false;
+  cfg.cargo_align_confirm_frames = 2U;
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  bootToSearch(fsm, in);
+  in.target_valid = true;
+  in.target_track_id = "11";
+  in.target_class_id = cfg.cargo_ids.green;
+  in.target_norm_x = cfg.cargo_target_x;
+  in.target_norm_y = cfg.cargo_target_y;
+  ++in.target_seq;
+  fsm.step(in);
+  in.target_valid = false;
+  in.now_s += 0.02;
+  const auto lost = fsm.step(in);
+  assert(lost.detail == "cargo_lost_grace" && lost.publish_twist && lost.twist.wz == 0);
+  in.target_valid = true;
+  ++in.target_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::SearchAndServoCargo);
+  ++in.target_seq;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::GraspCargo);
+}
+
+void testInterruptedGraspReopens()
+{
+  for (bool reboot : {false, true}) {
+    auto cfg = originPileConfig();
+    cfg.grasp_advance_duration_s = 0.0;
+    cfg.fault_clear_hold_s = 0.0;
+    OmniMissionStateMachine fsm(cfg);
+    auto in = freshInput();
+    bootToSearch(fsm, in);
+    alignCargo(fsm, in, "0");
+    const auto open = fsm.step(in);
+    assert(open.request_gripper_open);
+    ackOutput(fsm, in, open);
+    assert(fsm.step(in).request_gripper_close);
+    in.odom_reset = reboot;
+    in.link_online = reboot;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::FaultRecovery);
+    in.odom_reset = false;
+    in.link_online = true;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::SearchAndServoCargo);
+    alignCargo(fsm, in, "0");
+    const auto retry = fsm.step(in);
+    assert(retry.request_gripper_open && retry.twist.vx == 0.0);
+  }
+}
+
+void testPausedReturnReset()
+{
+  auto cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  deliverFirstToPostDrop(fsm, in, sim, cfg);
+  realignAndLeave(fsm, in, sim, cfg);
+  assert(fsm.state() == MissionState::ReturnToCenter);
+  assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+  in.odom_reset = true;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::Idle);
+  in.odom_reset = false;
+  in.target_valid = false;
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  assert(fsm.state() == MissionState::SearchAndServoCargo);
+  assert(fsm.step(in).detail == "waiting_for_seg");
+  in.active_vision_task = "seg";
+  in.raw_detections_fresh = true;
+  assert(std::abs(fsm.step(in).twist.wz) > 0.0);
+}
+
+void testFeedbackDriftRecovery()
+{
+  MissionConfig cfg;
+  cfg.scatter_enabled = false;
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  bootToSearch(fsm, in);
+  TransportFeedback feedback;
+  for (unsigned i = 1; i <= 6000; ++i) {
+    in.now_s += 0.01015;
+    feedback.observe(i * 10, in.now_s, {}, 0, true, true);
+    in.link_online = !feedback.expired(in.now_s);
+    assert(in.link_online);
+    fsm.step(in);
+    assert(fsm.state() != MissionState::FaultRecovery);
+  }
+  in.now_s += 0.22;
+  assert(feedback.expired(in.now_s));
+  for (unsigned i = 1; i <= 200; ++i) {
+    feedback.observe(60000 + i * 10, in.now_s, {}, 0, true, true);
+    assert(!feedback.expired(in.now_s));
+    in.now_s += 0.01;
+  }
+  const auto cmd = feedback.apply({0.4, 0, 0}, MissionState::ReturnToCenter, false, in.now_s, cfg);
+  assert(near(cmd.vx, 0.4));
+}
+
+void testServoSwitchDeadline()
+{
+  MissionConfig cfg;
+  cfg.scatter_enabled = false;
+  cfg.cargo_servo_timeout_s = 6.0;
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  bootToSearch(fsm, in);
+  in.target_class_id = cfg.cargo_ids.green;
+  in.target_norm_y = cfg.cargo_target_y;
+  // 压力回放中两个候选交替抢锁，中间反复丢帧约 100 ms。
+  for (int i = 0; i <= 125; ++i) {
+    in.now_s += 0.05;
+    ++in.target_seq;
+    in.target_valid = i % 25 < 23;
+    in.target_track_id = (i / 12) % 2 == 0 ? "867" : "871";
+    in.target_norm_x = cfg.cargo_target_x + ((i / 12) % 2 == 0 ? -0.30 : 0.30);
+    const auto out = fsm.step(in);
+    if (fsm.state() == MissionState::RoiFailRecovery) {
+      assert(i >= 119 && out.detail == "cargo_servo_timeout");
+      assert(out.twist.vx == 0 && out.twist.vy == 0);
+      in.now_s += kDt;
+      const auto turn = fsm.step(in);
+      assert(!turn.request_gripper_open && !turn.request_gripper_close);
+      assert(turn.twist.vx == 0 && turn.twist.vy == 0);
+      assert(turn.twist.wz * cfg.roi_fail_turn_away_rad > 0);
+      return;
+    }
+  }
+  assert(false && "track switches must not renew servo deadline");
+}
+
+void testTransportFeedback()
+{
+  MissionConfig cfg;
+  TransportFeedback feedback;
+  const auto nav = MissionState::NavToSafeZone;
+  cfg.nav_max_speed_mps = 0.36;
+  const auto push = MissionState::VisualReleaseRetreat;
+  // 闭环回放：两拍延迟、50 ms 一阶响应和 10% 负载损失。比较稳态跟踪误差。
+  auto replay = [&](double boost) {
+      feedback.reset();
+      cfg.load_boost_limit = boost;
+      double delayed[2]{};
+      double actual = 0.0;
+      for (int i = 0; i < 100; ++i) {
+        actual += (0.90 * delayed[i % 2] - actual) * (1.0 - std::exp(-0.02 / 0.05));
+        const double t = i * 0.02;
+        feedback.observe(1000 + i * 20, t, {actual, 0, 0}, 0, true, true);
+        const auto cmd = feedback.apply({0.25, 0, 0}, nav, true, t, cfg);
+        assert(cmd.vx >= 0.25 && cmd.vx <= 0.275 && cmd.vy == 0.0);
+        if (i < 10) {assert(cmd.vx == 0.25);}
+        delayed[i % 2] = cmd.vx;
+      }
+      return std::abs(0.25 - actual);
+    };
+  const double baseline = replay(0.0);
+  const double corrected = replay(0.10);
+  assert(corrected < 0.7 * baseline);
+  assert(feedback.apply({0.25, 0, 0}, push, true, 2.0, cfg).vx == 0.25);
+  assert(feedback.apply({}, push, true, 2.0, cfg).vx == 0.0);
+  // 堵转、反向、空载和缺 IMU 均不得积累补偿。
+  for (int i = 0; i < 120; ++i) {
+    const double t = 2.0 + 0.02 * i;
+    const double measured = i < 30 ? 0.0 : (i < 60 ? -0.22 : 0.22);
+    feedback.observe(3000 + i * 20, t, {measured, 0, 0}, 0, i < 90, true);
+    assert(feedback.apply({0.25, 0, 0}, nav, i < 60 || i >= 90, t, cfg).vx == 0.25);
+  }
+  feedback.reset();
+  const auto turn = feedback.apply({0.3, 0.4, 2.0}, nav, true, 0.0, cfg);
+  assert(near(std::hypot(turn.vx, turn.vy) * turn.wz, 0.65));
+  assert(near(turn.vx / turn.vy, 0.75));
+  // 轮速和陀螺仪不一致时降速，持续一致后平滑恢复。
+  for (int i = 0; i < 20; ++i) {
+    feedback.observe(100 + 10 * i, 0.01 * i, {0.3, 0, 1.0}, 0.1, true, true);
+  }
+  const auto slip = feedback.apply({0.4, 0, 1.0}, nav, true, 0.19, cfg);
+  assert(slip.vx < 0.26 && slip.wz < 0.6);
+  for (int i = 20; i < 170; ++i) {
+    feedback.observe(100 + 10 * i, 0.01 * i, {0.3, 0, 1.0}, 1.0, true, true);
+  }
+  assert(feedback.apply({0.4, 0, 1.0}, nav, true, 1.69, cfg).vx > 0.39);
+  feedback.reset();
+  feedback.observe(0xfffffff6U, 0.0, {0.2, 0, 0.4}, 0.4, true, true);
+  feedback.observe(10, 0.02, {0.2, 0, 0.4}, 0.4, true, true);
+  const auto braking = feedback.apply({0.2, 0, 0.4}, nav, true, 0.02, cfg);
+  assert(braking.vx > 0.15 && braking.vx < 0.2 && braking.wz < 0.4);
+  assert(feedback.apply({-0.2, 0, -0.4}, nav, true, 0.03, cfg).vx == -0.2);
+  for (const auto state : {MissionState::SearchAndServoCargo, MissionState::AlignSafeHalfZone}) {
+    const auto approach = feedback.apply({0.2, 0, 0}, state, false, 0.04, cfg);
+    assert(approach.vx > 0.0 && approach.vx < 0.2);
+    assert(feedback.apply({-0.2, 0, 0}, state, false, 0.04, cfg).vx == -0.2);
+  }
+  // 设备仅前进 20 ms，主机过了 160 ms。重复快照不能刷新反馈寿命。
+  feedback.observe(30, 0.18, {0.2, 0, 0}, 0, true, true);
+  assert(feedback.apply({0.4, 0, 0}, nav, true, 0.18, cfg).vx < 0.22);
+  feedback.observe(30, 0.26, {}, 0, true, true);
+  assert(!feedback.expired(0.26));  // 积压导致降速，未达到真实断流阈值
+  assert(feedback.apply({0.4, 0, 0}, nav, true, 0.26, cfg).vx == 0.0);
+  feedback.observe(250, 0.27, {}, 0, true, true);
+  assert(near(feedback.apply({0.4, 0, 0}, nav, true, 0.27, cfg).vx, 0.4));
+}
+
+void testMilestone2ReviewFixes()
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  // F1: Prolonged loss (>= 1.0 s while total lock >= cargo_servo_timeout_s) expires stale lock,
+  // and Reset / re-entry clears servo_track_id_.
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.cargo_servo_timeout_s = 6.0;
+    cfg.search_patrol_period_s = 30.0;
+    cfg.cargo_align_confirm_frames = 2U;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+
+    in.active_vision_task = "seg";
+    in.raw_detections_fresh = true;
+    in.target_valid = true;
+    in.target_class_id = cfg.cargo_ids.green;
+    in.target_track_id = "track_A";
+    in.target_norm_x = cfg.cargo_target_x + 0.25;
+    in.target_norm_y = cfg.cargo_target_y;
+    ++in.target_seq;
+    fsm.step(in);  // sets servo_lock_start_s_ = t0
+
+    // Brief loss (< 1.0 s) still keeps lock; then prolonged loss (>= 1.0 s) past 6.0 s total
+    // clears stale lock so a brand-new block arriving at t0 + 6.5 s is NOT instantly timed out.
+    in.target_valid = false;
+    in.now_s += 5.0;  // cargo_lost_since_s_ = t0 + 5.0
+    assert(fsm.step(in).detail == "cargo_lost_grace");
+    in.now_s += 1.5;  // lost for 1.5 s (>= 1.0), total elapsed 6.5 s (>= 6.0)
+    assert(fsm.step(in).detail == "scanning");
+
+    in.target_valid = true;
+    in.target_track_id = "track_B";
+    ++in.target_seq;
+    const auto new_lock = fsm.step(in);
+    assert(fsm.state() == MissionState::SearchAndServoCargo);
+    assert(new_lock.detail != "cargo_servo_timeout");
+
+    // Same track_id after Reset must not reuse prior align_streak_ or servo_track_id_.
+    in.target_norm_x = cfg.cargo_target_x;
+    in.target_norm_y = cfg.cargo_target_y;
+    ++in.target_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::SearchAndServoCargo);
+    assert(fsm.handleControl(MissionControlCmd::Reset, in.now_s));
+    assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+    bootToSearch(fsm, in);
+    ++in.target_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::SearchAndServoCargo);  // requires full 2 frames again
+    ++in.target_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::GraspCargo);
+  }
+
+  // Also test F1 arrival-tick expiry (when lost branch wasn't ticked between >= 1.0 s gap and arrival).
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.cargo_servo_timeout_s = 6.0;
+    cfg.search_patrol_period_s = 30.0;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+
+    in.target_valid = true;
+    in.target_class_id = cfg.cargo_ids.green;
+    in.target_track_id = "old_blk";
+    in.target_norm_x = cfg.cargo_target_x + 0.25;
+    in.target_norm_y = cfg.cargo_target_y;
+    ++in.target_seq;
+    fsm.step(in);  // t = t0
+
+    in.target_valid = false;
+    in.now_s += 5.0;  // cargo_lost_since_s_ = t0 + 5.0
+    fsm.step(in);
+
+    // Next tick jumps directly to t0 + 6.5 with a newly appearing target.
+    in.now_s += 1.5;
+    in.target_valid = true;
+    in.target_track_id = "fresh_blk";
+    ++in.target_seq;
+    const auto out = fsm.step(in);
+    assert(fsm.state() == MissionState::SearchAndServoCargo);
+    assert(out.detail != "cargo_servo_timeout");
+  }
+
+  // Also test F1 arrival-tick expiry when cargo_servo_timeout_s < 1.0 (e.g. 0.5 s).
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.cargo_servo_timeout_s = 0.5;
+    cfg.search_patrol_period_s = 30.0;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+
+    in.target_valid = true;
+    in.target_class_id = cfg.cargo_ids.green;
+    in.target_track_id = "blk_1";
+    in.target_norm_x = cfg.cargo_target_x + 0.25;
+    in.target_norm_y = cfg.cargo_target_y;
+    ++in.target_seq;
+    fsm.step(in);  // lock at t0
+
+    in.target_valid = false;
+    in.now_s += 0.1;  // lose at t0 + 0.1
+    fsm.step(in);
+
+    in.now_s += 0.6;  // jump directly to t0 + 0.7 with new target (lost_for = 0.6 >= 0.5)
+    in.target_valid = true;
+    in.target_track_id = "blk_2";
+    ++in.target_seq;
+    const auto out = fsm.step(in);
+    assert(fsm.state() == MissionState::SearchAndServoCargo);
+    assert(out.detail != "cargo_servo_timeout");
+  }
+
+  // F2: StartupPrep offline + fault enters FaultRecovery instead of waiting_for_telemetry.
+  {
+    MissionConfig cfg;
+    cfg.auto_start = true;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    fsm.step(in);
+    assert(fsm.state() == MissionState::StartupPrep);
+
+    in.link_online = false;
+    in.watchdog_latched = true;
+    const auto wd_out = fsm.step(in);
+    assert(fsm.state() == MissionState::FaultRecovery);
+    assert(wd_out.desired_drive_mode == 0U);
+    assert(wd_out.request_clear_watchdog);
+
+    OmniMissionStateMachine fsm2(cfg);
+    MissionInput in2 = freshInput();
+    fsm2.step(in2);
+    assert(fsm2.state() == MissionState::StartupPrep);
+    in2.link_online = false;
+    in2.motor_fault = true;
+    const auto mf_out = fsm2.step(in2);
+    assert(fsm2.state() == MissionState::FaultRecovery);
+    assert(mf_out.desired_drive_mode == 0U);
+    assert(!mf_out.request_clear_watchdog);
+  }
+
+  // F3: planBlueDetour multi-obstacle side selection & non-finite/invalid parameter guards.
+  {
+    const rescue::CameraProjection camera;
+    const Pose2D robot{0.0, 0.0, 0.0, true};
+
+    // Primary side (nearest_lateral > 0 -> side = -1 -> via_lat = -0.22) is blocked by a
+    // second blue obstacle at (0.7, -0.22); opposite side (+0.28) is clear & inside arena.
+    const auto multi = planBlueDetour(
+      camera,
+      {bodyBox("1", 0.50, 0.03), bodyBox("1", 0.70, -0.22)},
+      "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, 1.2, 1.35);
+    assert(multi.active);
+    assert(multi.side_step.y_m > 0.20);
+    assert(multi.pass.y_m > 0.20);
+
+    // Non-finite inputs and non-positive clearance/lookahead must return inactive.
+    const auto bad_pose = planBlueDetour(
+      camera, {bodyBox("1", 0.50, 0.0)}, "1", 0.25, {nan, 0.0, 0.0, true}, 1.0, 0.0, 0.0, 0.25, 1.2);
+    assert(!bad_pose.active);
+    const auto bad_goal = planBlueDetour(
+      camera, {bodyBox("1", 0.50, 0.0)}, "1", 0.25, robot, nan, 0.0, 0.0, 0.25, 1.2);
+    assert(!bad_goal.active);
+    const auto bad_conf = planBlueDetour(
+      camera, {bodyBox("1", 0.50, 0.0)}, "1", nan, robot, 1.0, 0.0, 0.0, 0.25, 1.2);
+    assert(!bad_conf.active);
+    const auto bad_clear = planBlueDetour(
+      camera, {bodyBox("1", 0.50, 0.0)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.0, 1.2);
+    assert(!bad_clear.active);
+    const auto bad_look = planBlueDetour(
+      camera, {bodyBox("1", 0.50, 0.0)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, -0.5);
+    assert(!bad_look.active);
+  }
+
+  // F4: CameraProjection invalid focal/image dimensions and NaN yaw/coords.
+  {
+    rescue::CameraProjection cam;
+    double ox = 0.0;
+    double oy = 0.0;
+    assert(!cam.dockOffset(0.5, 0.5, 0.5, 0.5, nan, ox, oy));
+    assert(!cam.imageToBodyAt(nan, 0.5, 0.0, ox, oy));
+    assert(!cam.bodyToImageAt(0.5, nan, 0.0, ox, oy));
+
+    rescue::CameraProjection bad_fx = cam;
+    bad_fx.fx_px = 0.0;
+    assert(!bad_fx.imageToBodyAt(0.5, 0.5, 0.0, ox, oy));
+    assert(!bad_fx.bodyToImageAt(0.5, 0.0, 0.0, ox, oy));
+
+    rescue::CameraProjection bad_w = cam;
+    bad_w.image_width_px = 0.0;
+    assert(!bad_w.imageToBodyAt(0.5, 0.5, 0.0, ox, oy));
+    assert(!bad_w.bodyToImageAt(0.5, 0.0, 0.0, ox, oy));
+
+    rescue::CameraProjection bad_h = cam;
+    bad_h.image_height_px = -10.0;
+    assert(!bad_h.imageToBodyAt(0.5, 0.5, 0.0, ox, oy));
+    assert(!bad_h.bodyToImageAt(0.5, 0.0, 0.0, ox, oy));
+  }
+
+  // F5: TransportFeedback NaN guards and has_last_control_ dt behavior at negative timestamps.
+  {
+    MissionConfig cfg;
+    TransportFeedback fb;
+    assert(fb.expired(nan));
+    assert(fb.expired(inf));
+
+    fb.observe(100, -1.0, {0.25, 0.0, 0.0}, 0.0, true, true);
+    assert(fb.expired(nan));
+    const auto nan_t = fb.apply({0.25, 0.0, 0.0}, MissionState::NavToSafeZone, true, nan, cfg);
+    assert(nan_t.vx == 0.0 && nan_t.vy == 0.0 && nan_t.wz == 0.0);
+    const auto nan_req = fb.apply({nan, 0.0, 0.0}, MissionState::NavToSafeZone, true, -0.98, cfg);
+    assert(nan_req.vx == 0.0 && nan_req.vy == 0.0 && nan_req.wz == 0.0);
+    const auto nan_rel = fb.apply({0.25, nan, 0.0}, MissionState::VisualReleaseRetreat, true, -0.96, cfg);
+    assert(nan_rel.vx == 0.0 && nan_rel.vy == 0.0 && nan_rel.wz == 0.0);
+
+    // At now_s = -0.98 after reset(), old sentinel last_control_ = -1.0 gave dt = 0.02;
+    // with has_last_control_, first call has dt = 0.0 so it cleanly clears load without poisoning.
+    fb.reset();
+    fb.observe(100, -1.0, {0.20, 0.0, 0.0}, 0.0, true, true);
+    const auto first_neg = fb.apply({0.25, 0.0, 0.0}, MissionState::NavToSafeZone, true, -0.98, cfg);
+    assert(std::isfinite(first_neg.vx) && first_neg.vx > 0.0 && first_neg.vx <= 0.25);
+  }
+
+  // F6: RoiVerifier negative box dimensions and invalid depth/focal-length guards.
+  {
+    const auto neg_blue = RoiVerifier::verifyGripperRoi(
+      {box("1", 0.50, 0.80, -0.20, -0.20), box("0", 0.50, 0.80, 0.08, 0.08)},
+      kTestRoi, rescue::CameraProjection{}, rescue::GripperRegion{}, 0.25, CargoIds{},
+      TripPhase::First, true, 3U);
+    assert(!neg_blue.blue_present);
+    assert(neg_blue.passed);
+
+    // Negative width edge supply must not trip overfill, and zero/invalid fx_px must not produce NaN.
+    std::vector<NormDetection> dets = {
+      bodyBox("0", 0.159, 0.0),
+      box("0", 0.50, 0.80, -0.10, 0.08),
+    };
+    dets[1] = bodyBox("0", 0.159, -0.06);
+    dets[1].w = -0.20;
+    const auto neg_edge = RoiVerifier::verifyGripperRoi(
+      dets, kTestRoi, rescue::CameraProjection{}, rescue::GripperRegion{}, 0.25, CargoIds{},
+      TripPhase::First, true, 1U);
+    assert(neg_edge.passed && neg_edge.supply_count == 1U);
+  }
+
+  // F7: cargo_lateral_gate_norm <= 0, driveTo/holonomic NaN guards, and immediate patrol command.
+  {
+    for (const double bad_gate : {0.0, -0.10}) {
+      MissionConfig cfg = originPileConfig();
+      cfg.cargo_lateral_gate_norm = bad_gate;
+      OmniMissionStateMachine fsm(cfg);
+      MissionInput in = freshInput();
+      bootToSearch(fsm, in);
+      in.target_valid = true;
+      in.target_class_id = cfg.cargo_ids.green;
+      in.target_track_id = "1";
+      in.target_norm_x = cfg.cargo_target_x + 0.08;
+      in.target_norm_y = cfg.cargo_target_y - 0.10;
+      ++in.target_seq;
+      const auto out = fsm.step(in);
+      assert(std::isfinite(out.twist.vx) && std::isfinite(out.twist.vy) && std::isfinite(out.twist.wz));
+      assert(out.twist.vx > 0.0);
+      assert(std::hypot(out.twist.vx, out.twist.vy) <= cfg.servo_max_cargo_mps + 1e-6);
+    }
+
+    // Immediate patrol twist on the exact tick search_patrol_period_s elapses (no 1-tick drop).
+    MissionConfig pcfg = originPileConfig();
+    pcfg.search_patrol_period_s = 0.50;
+    OmniMissionStateMachine pfsm(pcfg);
+    MissionInput pin = freshInput();
+    Sim psim;
+    bootToSearch(pfsm, pin);
+    deliverBlocksAndReturn(pfsm, pin, psim, pcfg, greenBlocks(1), 1U);
+    pin.target_valid = false;
+    pin.active_vision_task = "seg";
+    pin.raw_detections_fresh = true;
+    assert(pfsm.step(pin).detail == "scanning");
+    pin.now_s += pcfg.search_patrol_period_s;
+    const auto immediate = pfsm.step(pin);
+    assert(immediate.detail == "search_patrol");
+    assert(immediate.publish_twist);
+    assert(std::hypot(immediate.twist.vx, immediate.twist.vy) > 0.05);
+
+    // Non-finite goal in driveTo (via NaN safe_zone_pose) produces finite zero twist, no NaN.
+    MissionConfig ncfg = originPileConfig();
+    OmniMissionStateMachine nfsm(ncfg);
+    MissionInput nin = freshInput();
+    Sim nsim;
+    bootToSearch(nfsm, nin);
+    deliverBlocksAndReturn(nfsm, nin, nsim, ncfg, greenBlocks(1), 1U);
+    // Test NaN raw_robot_pose during calibrated ReturnToCenter/Search patrol:
+    // raw_robot_pose with NaN x_m must not yield NaN twist in driveTo/holonomic.
+    nin.target_valid = false;
+    nin.raw_robot_pose.x_m = nan;
+    const auto nan_patrol = nfsm.step(nin);
+    assert(std::isfinite(nan_patrol.twist.vx) && std::isfinite(nan_patrol.twist.vy) &&
+      std::isfinite(nan_patrol.twist.wz));
+  }
+
+  // F8: VisualReleaseRetreat applyZoneApproach accuracy & deadband_yaw gating.
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.release_advance_m = 0.25;
+    cfg.release_speed_mps = 0.20;
+    cfg.servo_kp_zone = 2.20;
+    cfg.zone_parallel_tol_rad = deg(2.0);
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
+    assert(fsm.state() == MissionState::VisualReleaseRetreat);
+
+    // Exact approach accuracy when parallel (yaw_err == 0): 0.05 m left, 0.06 m behind release point.
+    {
+      double rx = 0.0;
+      double ry = 0.0;
+      assert(cfg.camera.imageToBodyAt(
+        cfg.left_half_target_x, cfg.left_half_target_y, 0.0, rx, ry));
+      const double ref_x = rx - cfg.release_advance_m;
+      const double ref_y = ry;
+      in.active_vision_task = "field";
+      in.left_valid = true;
+      in.right_valid = false;
+      assert(cfg.camera.bodyToImageAt(
+        ref_x + 0.06, ref_y + 0.05, 0.0, in.left_norm_x, in.left_norm_y));
+      in.field_yaw_error_rad = 0.0;
+      in.yaw_rate_rad_s = 0.0;
+      ++in.field_seq;
+      const auto exact = fsm.step(in);
+      assert(exact.detail == "release_approach");
+      assert(near(exact.twist.vx, 2.20 * 0.06, 1e-5));
+      assert(near(exact.twist.vy, 2.20 * 0.05, 1e-5));
+      assert(near(exact.twist.wz, 0.0));
+    }
+
+    // Behind release target by 0.15 m, yaw_err within deadband (1.0 deg <= 2.0 deg),
+    // yaw_rate small -> deadband_yaw suppresses wz to 0 while vx > 0 clamped to release_speed_mps.
+    showReleaseHalf(fsm, in, cfg, cfg.release_advance_m - 0.15);
+    in.field_yaw_error_rad = deg(1.0);
+    in.yaw_rate_rad_s = 0.0;
+    const auto deadbanded = fsm.step(in);
+    assert(deadbanded.detail == "release_approach");
+    assert(near(deadbanded.twist.wz, 0.0));
+    assert(near(deadbanded.twist.vx, cfg.release_speed_mps));
+
+    // Yaw error outside deadband (5.0 deg > 2.0 deg) -> wz > 0, vx == 0 (not parallel).
+    in.field_yaw_error_rad = deg(5.0);
+    ++in.field_seq;
+    const auto turning = fsm.step(in);
+    assert(turning.detail == "release_approach");
+    assert(turning.twist.wz > 0.0);
+    assert(near(turning.twist.vx, 0.0));
+
+    // Non-finite field_yaw_error_rad in VisualReleaseRetreat does not propagate NaN to twist.
+    in.field_yaw_error_rad = nan;
+    ++in.field_seq;
+    const auto nan_yaw = fsm.step(in);
+    assert(std::isfinite(nan_yaw.twist.vx) && std::isfinite(nan_yaw.twist.vy) &&
+      std::isfinite(nan_yaw.twist.wz));
+    assert(near(nan_yaw.twist.vx, 0.0) && near(nan_yaw.twist.vy, 0.0) && near(nan_yaw.twist.wz, 0.0));
+  }
+}
+
+void testDepartureAndTransportLogicFixes()
+{
+  // 1. Jaw-edge pinched cargo rule enforcement (Trip 1 single-green & Trip 2+ orange-alone).
+  {
+    const rescue::CameraProjection camera;
+    const double block_w =
+      0.05 * camera.fx_px / (camera.opticalDepth(0.159, camera.plane_z_m) * camera.image_width_px);
+    const auto edgeBox = [&](const char * cls, double body_x, double body_y) {
+        NormDetection det = bodyBox(cls, body_x, body_y);
+        det.w = block_w;
+        return det;
+      };
+
+    // Trip 1 (single_green = true): 1 green inside + 1 extra green/black/orange pinched on jaw edge -> rejected.
+    for (const char * extra : {"0", "2", "3"}) {
+      const auto verdict = verifyRoi(
+        {edgeBox("0", 0.159, 0.0), edgeBox(extra, 0.159, 0.06)},
+        TripPhase::First, true, 3U);
+      assert(!verdict.passed);
+    }
+
+    // Trip 2+: 1 orange inside + 1 green pinched on jaw edge -> orange-alone violation.
+    const auto orange_plus_edge = verifyRoi(
+      {edgeBox("3", 0.159, 0.0), edgeBox("0", 0.159, -0.06)},
+      TripPhase::Subsequent, true, 3U);
+    assert(!orange_plus_edge.passed);
+    assert(std::string(orange_plus_edge.reason) == "orange must be exactly one and alone");
+
+    // Trip 2+: 1 green inside + 1 orange pinched on jaw edge -> orange-alone violation.
+    const auto green_plus_edge_orange = verifyRoi(
+      {edgeBox("0", 0.159, 0.0), edgeBox("3", 0.159, 0.06)},
+      TripPhase::Subsequent, true, 3U);
+    assert(!green_plus_edge_orange.passed);
+    assert(std::string(green_plus_edge_orange.reason) == "orange must be exactly one and alone");
+
+    // Trip 2+: 2 green inside + 1 black pinched on jaw edge with capacity 3 -> still passes with supply_count == 2.
+    const auto two_plus_edge_black = verifyRoi(
+      {edgeBox("0", 0.159, -0.02), edgeBox("0", 0.159, 0.02), edgeBox("2", 0.159, 0.06)},
+      TripPhase::Subsequent, true, 3U);
+    assert(two_plus_edge_black.passed && two_plus_edge_black.supply_count == 2U);
+  }
+
+  // 2. Offline odom_reset re-latches departure_raw_yaw_ on next online tick, clears paused_,
+  //    and marks in-flight gripper transaction as requiring open.
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.scatter_enabled = false;
+    cfg.initial_duration_s = 3.0;
+    cfg.fault_clear_hold_s = 0.0;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    in.raw_robot_pose = {0.0, 0.0, 1.1, true};
+    fsm.step(in);
+    assert(fsm.state() == MissionState::StartupPrep);
+    // Enter TransitToPile with initial departure_raw_yaw_ = 1.1.
+    const auto close_cmd = fsm.step(in);
+    ackOutput(fsm, in, close_cmd);
+    assert(fsm.state() == MissionState::TransitToPile);
+
+    // Offline STM32 reset arrives with link_online = false, raw.valid = false.
+    in.odom_reset = true;
+    in.link_online = false;
+    in.raw_robot_pose = {0.0, 0.0, 0.0, false};
+    const auto reset_out = fsm.step(in);
+    assert(fsm.state() == MissionState::FaultRecovery);
+    assert(reset_out.detail == "stm32_odom_reset");
+
+    // Telemetry returns online with rebooted raw yaw = 0.0.
+    in.odom_reset = false;
+    in.link_online = true;
+    in.raw_robot_pose = {0.0, 0.0, 0.0, true};
+    in.imu_ready = true;
+    in.now_s += kDt;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::StartupPrep);
+    const auto re_close = fsm.step(in);
+    ackOutput(fsm, in, re_close);
+    assert(fsm.state() == MissionState::TransitToPile);
+    const auto transit = fsm.step(in);
+    // Re-latched departure_raw_yaw_ == 0.0 -> yaw_change == 0.0 -> wz == 0.0 (not steering back to 1.1).
+    assert(near(transit.twist.wz, 0.0));
+  }
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.scatter_enabled = false;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    bootToSearch(fsm, in);
+    // Pause in GraspCargo with an in-flight gripper open command, then odom_reset while Idle.
+    alignCargo(fsm, in, "0");
+    const auto open_cmd = fsm.step(in);
+    assert(fsm.state() == MissionState::GraspCargo && open_cmd.request_gripper_open);
+    assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+    assert(fsm.state() == MissionState::Idle);
+    in.odom_reset = true;
+    in.link_online = false;
+    in.raw_robot_pose = {0.0, 0.0, 0.0, false};
+    fsm.step(in);
+    in.odom_reset = false;
+    in.link_online = true;
+    in.raw_robot_pose = {0.0, 0.0, 0.0, true};
+    assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+    // Paused GraspCargo substate was discarded; resumed cleanly in SearchAndServoCargo.
+    assert(fsm.state() == MissionState::SearchAndServoCargo);
+    alignCargo(fsm, in, "0");
+    // In-flight gripper wait during odom_reset forced gripper_requires_open_ = true.
+    const auto retry_open = fsm.step(in);
+    assert(retry_open.request_gripper_open && retry_open.twist.vx == 0.0);
+  }
+
+  // 3. Pause + manual yaw rotation during ScatterPile and RoiFailRecovery::TurnAway
+  //    re-syncs last_turn_yaw_ on resume instead of counting manual rotation.
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.scatter_enabled = true;
+    cfg.scatter_spin_angle_rad = 2.0 * kPi;
+    cfg.scatter_spin_wz_rad_s = 2.0;
+    cfg.scatter_timeout_s = 10.0;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    in.imu_ready = true;
+    in.raw_robot_pose = {0.0, 0.0, 0.0, true};
+    closeAndReach(fsm, in, MissionState::TransitToPile);
+    fsm.step(in);
+    in.now_s += cfg.initial_duration_s + kDt;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::ScatterPile);
+    const auto spinning = fsm.step(in);
+    assert(spinning.twist.wz > 0.0);
+    // Pause and manually rotate by +1.5 rad (nearly 90 deg) twice -> would finish spin if not re-synced.
+    assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+    in.raw_robot_pose.yaw_rad = 3.0;
+    in.now_s += 0.1;
+    assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+    const auto resumed = fsm.step(in);
+    assert(fsm.state() == MissionState::ScatterPile);
+    assert(resumed.twist.wz > 0.0);
+  }
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.scatter_enabled = false;
+    cfg.cargo_servo_timeout_s = 0.2;
+    cfg.roi_fail_turn_away_rad = deg(90.0);
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    in.imu_ready = true;
+    in.raw_robot_pose = {0.0, 0.0, 0.0, true};
+    bootToSearch(fsm, in);
+    // Force RoiFailRecovery::TurnAway via servo timeout without anchor.
+    in.target_valid = true;
+    in.target_class_id = cfg.cargo_ids.green;
+    in.target_track_id = "t1";
+    in.target_norm_x = cfg.cargo_target_x + 0.30;
+    in.target_norm_y = cfg.cargo_target_y;
+    ++in.target_seq;
+    fsm.step(in);
+    in.now_s += 0.25;
+    ++in.target_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::RoiFailRecovery);
+    const auto turning = fsm.step(in);
+    assert(turning.detail == "roi_fail_turn" && turning.twist.wz > 0.0);
+    // Pause and manually turn to +90 deg; resuming must re-sync yaw and keep turning instead of completing.
+    assert(fsm.handleControl(MissionControlCmd::Pause, in.now_s));
+    in.raw_robot_pose.yaw_rad = deg(90.0);
+    in.now_s += 0.05;
+    assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+    const auto resumed = fsm.step(in);
+    assert(fsm.state() == MissionState::RoiFailRecovery);
+    assert(resumed.detail == "roi_fail_turn" && resumed.twist.wz > 0.0);
+  }
+
+  // 4. Unanchored PostDropRealignOdom with realign_update_yaw = false uses field_yaw_error_rad
+  //    and anchorFullPose instead of locking dpsi_ = 0.0.
+  {
+    MissionConfig cfg = originPileConfig();
+    cfg.realign_update_yaw = false;
+    OmniMissionStateMachine fsm(cfg);
+    MissionInput in = freshInput();
+    Sim sim;
+    bootToSearch(fsm, in);
+    loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
+    approachThenOpen(fsm, in, cfg);
+    // Retreat until PostDropRealignOdom.
+    in.now_s += cfg.retreat_duration_s + kDt;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::PostDropRealignOdom);
+    // Verify anchored realign with realign_update_yaw = false preserves dpsi unchanged.
+    in.active_vision_task = "field";
+    in.left_valid = true;
+    in.left_norm_x = cfg.left_half_target_x;
+    in.left_norm_y = cfg.left_half_target_y;
+    in.field_yaw_error_rad = deg(0.0);
+    const double yaw_before = fsm.arenaPose().yaw_rad;
+    ++in.field_seq;
+    fsm.step(in);
+    ++in.field_seq;
+    fsm.step(in);
+    assert(fsm.state() == MissionState::ReturnToCenter);
+    assert(near(fsm.arenaPose().yaw_rad, yaw_before, 1e-6));
+  }
+
+  // 5. planBlueDetour detects a secondary blue obstacle on the lateral side_step waypoint (along = -0.05).
+  {
+    const rescue::CameraProjection camera;
+    const Pose2D robot{0.0, 0.0, 0.0, true};
+    // Robot at (0,0) facing +X (yaw = 0) toward goal (1.0, 1.0):
+    //   ux = uy = 1/sqrt(2), vx = -1/sqrt(2), vy = 1/sqrt(2)
+    //   body (0.30, 0.32) -> along = 0.438, lateral = +0.014 -> side = -1 -> via_lat = -0.236
+    //   body (0.14, -0.20) -> along = -0.042 (in (-0.25, 0]), lateral = -0.240 (blocks primary side_step).
+    const auto detour = planBlueDetour(
+      camera,
+      {bodyBox("1", 0.30, 0.32), bodyBox("1", 0.14, -0.20)},
+      "1", 0.25, robot, 1.0, 1.0, 0.0, 0.25, 1.2, 1.35);
+    assert(detour.active);
+    // Primary side (-0.236) conflicts with the obstacle at along = -0.042; must pick opposite side (+0.264).
+    const double vx = -1.0 / std::sqrt(2.0);
+    const double vy = 1.0 / std::sqrt(2.0);
+    const double chosen_lat = detour.side_step.x_m * vx + detour.side_step.y_m * vy;
+    assert(chosen_lat > 0.20);
+  }
+}
+
 int main()
 {
+  testInterruptedGraspReopens();
+  testPausedReturnReset();
+  testFeedbackDriftRecovery();
+  testServoSwitchDeadline();
+  testTransportFeedback();
+  testObservationWindow();
+  testAlignedTargetFlicker();
   testFieldGeometry();
   testFieldYawProjection();
   testCalibratorMath();
@@ -2986,6 +3856,7 @@ int main()
   testBlueDetourPlan();
   testSafeArrivalPolicy();
   testStartupRequiresTelemetry();
+  testTakeoverDuringFault();
   testIdlePauseCancelsAutoStart();
   testDepartureSpin({-1.20, 0.85, deg(-35.0), true});
   testDepartureSpin({1.20, 0.85, deg(-145.0), true});
@@ -2995,6 +3866,7 @@ int main()
   testDirectHalfApproach();
   testSafeZoneBearing();
   testFullDeliveryFlow();
+  testReleaseNeedsVisualProgress();
   testRoiFailRecovery();
   testPauseDuringDeparture();
   testFaultDoesNotStartMission();
@@ -3003,27 +3875,27 @@ int main()
   testPostDropHalfRealign();
   testPostDropHalfRealignYaw();
   testPostDropHalfHoldAndTimeout();
+  testPostDropWithoutReapproach();
   testBlueAvoidanceOnCalibratedApproach();
   testPauseKeepsGripperAck();
-  testPauseKeepsMatchClock();
+  testCalibratedServoTimeout();
   testCalibratedSearch();
   testPauseResumesReleaseAndRealign();
-  testTotalDeliveryGate();
+  testContinuousTransport();
   testStartupLatchNeedsClear();
   testMotionGuards();
   testPerTripTargetLimit();
-  testTotalDeliveryLimit();
   testRoiFrameOrder();
   testRoiFrameWindow();
   testRoiAgreement();
   testMultiBlockDeliveryCounts();
   testOpenGripperStallDoesNotDeliver();
-  testStartupGripperDegraded();
-  testDegradedStartupOpensBeforeGrasp();
-  testMatchDurationCompletesMission();
+  testStartupGripperFaultRecovery();
   testClampArenaGoal();
   testRegressionFixes();
   testOdomResetAndSmoothCargoServo();
+  testMilestone2ReviewFixes();
+  testDepartureAndTransportLogicFixes();
   std::printf("test_control_mission PASSED\n");
   return 0;
 }

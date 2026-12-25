@@ -31,24 +31,63 @@ ZoneCenter wholeZone(const MissionInput & in, const MissionConfig & cfg)
   return {in.whole_valid, in.whole_norm_x, in.whole_norm_y, cfg.whole_target_x, cfg.whole_target_y};
 }
 
-void approachZone(
-  MissionOutput & out, const MissionConfig & cfg, const ZoneCenter & zone, double yaw_error)
+double clampAbs(double v, double limit)
+{
+  if (!std::isfinite(v) || !(limit > 0.0)) {
+    return 0.0;
+  }
+  return std::max(-limit, std::min(limit, v));
+}
+
+void applyZoneApproach(
+  MissionOutput & out, const MissionConfig & cfg,
+  double seen_norm_x, double seen_norm_y,
+  double ref_x, double ref_y,
+  double yaw_error, bool deadband_yaw)
 {
   out.publish_twist = true;
-  double forward, left;
-  if (!cfg.camera.dockOffset(zone.x, zone.y, zone.target_x, zone.target_y, yaw_error, forward, left)) {
-    // 远处射线未落到地面时仍可按原图像误差靠近。
-    forward = zone.target_y - zone.y;
-    left = zone.target_x - zone.x;
+  double seen_x = 0.0;
+  double seen_y = 0.0;
+  if (!std::isfinite(yaw_error) || !std::isfinite(ref_x) || !std::isfinite(ref_y) ||
+    !cfg.camera.imageToBodyAt(seen_norm_x, seen_norm_y, 0.0, seen_x, seen_y))
+  {
+    out.twist = {};
+    out.detail = "waiting_for_ground_projection";
+    return;
   }
-  double gain = cfg.servo_kp_zone;
+  const double c = std::cos(yaw_error);
+  const double s = std::sin(yaw_error);
+  const double forward = seen_x - (c * ref_x - s * ref_y);
+  const double left = seen_y - (s * ref_x + c * ref_y);
+  if (!std::isfinite(forward) || !std::isfinite(left)) {
+    out.twist = {};
+    out.detail = "waiting_for_ground_projection";
+    return;
+  }
+  double gain = std::isfinite(cfg.servo_kp_zone) ? cfg.servo_kp_zone : 0.0;
   const double distance = std::hypot(forward, left);
-  if (gain * distance > cfg.servo_max_zone_mps) {
-    gain = cfg.servo_max_zone_mps / distance;
+  if (distance > 0.0 && gain * distance > cfg.servo_max_zone_mps) {
+    gain = std::max(0.0, cfg.servo_max_zone_mps) / distance;
   }
   out.twist.vx = gain * forward;
   out.twist.vy = gain * left;
-  out.twist.wz = std::clamp(cfg.nav_kp_yaw * yaw_error, -cfg.nav_max_wz_rad_s, cfg.nav_max_wz_rad_s);
+  out.twist.wz = (deadband_yaw && std::abs(yaw_error) <= cfg.zone_parallel_tol_rad) ?
+    0.0 : clampAbs(cfg.nav_kp_yaw * yaw_error, cfg.nav_max_wz_rad_s);
+}
+
+void approachZone(
+  MissionOutput & out, const MissionConfig & cfg, const ZoneCenter & zone,
+  double yaw_error, bool deadband_yaw)
+{
+  out.publish_twist = true;
+  double ref_x = 0.0;
+  double ref_y = 0.0;
+  if (!cfg.camera.imageToBodyAt(zone.target_x, zone.target_y, 0.0, ref_x, ref_y)) {
+    out.twist = {};
+    out.detail = "waiting_for_ground_projection";
+    return;
+  }
+  applyZoneApproach(out, cfg, zone.x, zone.y, ref_x, ref_y, yaw_error, deadband_yaw);
 }
 }  // namespace
 
@@ -78,7 +117,7 @@ void OmniMissionStateMachine::seekFirstSafeZone(const MissionInput & in, Mission
     enterState(MissionState::AlignSafeHalfZone, in.now_s);
     out.detail = "align_half";
   } else if (in.whole_valid) {
-    approachZone(out, cfg_, wholeZone(in, cfg_), in.field_yaw_error_rad);
+    approachZone(out, cfg_, wholeZone(in, cfg_), in.field_yaw_error_rad, false);
     out.detail = "approach_whole";
   } else {
     // 左半区在面向己方时的左侧，右半区相反。未见色框时在两侧往复扫描。
@@ -109,21 +148,30 @@ void OmniMissionStateMachine::navigateToSafeZone(const MissionInput & in, Missio
   double goal_yaw = 0.0;
   halfGoal(goal_x, goal_y, goal_yaw);
   out.publish_twist = true;
+  if (safe_step_ == SafeStep::Reacquire) {
+    out.desired_vision_task = "field";
+    const auto half = selectedHalf(in, cfg_, drop_side_);
+    if (in.active_vision_task == "field" && half.visible && in.field_seq != safe_field_seq_) {
+      enterState(MissionState::AlignSafeHalfZone, in.now_s);
+      out.detail = "align_half";
+      return;
+    }
+    // 拉开视距再重新导航，避免在同一里程计停靠点来回切状态。
+    if (in.now_s - phase_start_s_ < 0.70) {
+      out.twist.vx = -std::min(0.16, cfg_.retreat_speed_mps);
+      out.detail = "reacquire_half";
+      return;
+    }
+    safe_step_ = SafeStep::Approach;
+  }
   if (safe_step_ != SafeStep::WaitField) {
-    out.desired_vision_task = (cfg_.blue_avoid_enabled && !safe_seg_skipped_) ? "seg" : "field";
-    if (cfg_.blue_avoid_enabled && !safe_seg_skipped_ && !detour_.active) {
+    out.desired_vision_task = cfg_.blue_avoid_enabled ? "seg" : "field";
+    if (cfg_.blue_avoid_enabled) {
       if (in.active_vision_task != "seg" || !in.raw_detections_fresh) {
-        if (safe_wait_since_s_ < 0.0) {
-          safe_wait_since_s_ = in.now_s;
-        }
-        if ((in.now_s - safe_wait_since_s_) < cfg_.safe_wait_seg_timeout_s) {
-          out.detail = "waiting_for_seg";
-          return;
-        }
-        safe_seg_skipped_ = true;
-        safe_wait_since_s_ = -1.0;
-      } else {
-        safe_wait_since_s_ = -1.0;
+        out.detail = "waiting_for_seg";
+        return;
+      }
+      if (!detour_.active) {
         detour_ = planBlueDetour(cfg_.camera, in.raw_detections, cfg_.cargo_ids.blue,
           cfg_.blue_avoid_min_confidence, arena_pose_, goal_x, goal_y, goal_yaw,
           cfg_.blue_avoid_clearance_m, cfg_.blue_avoid_lookahead_m, cfg_.arena_half_extent_m);
@@ -151,7 +199,6 @@ void OmniMissionStateMachine::navigateToSafeZone(const MissionInput & in, Missio
     }
     safe_step_ = SafeStep::WaitField;
     safe_field_seq_ = in.field_seq;
-    safe_wait_since_s_ = in.now_s;
     out.desired_vision_task = "field";
     out.detail = "safe_wait_field";
     return;
@@ -159,30 +206,13 @@ void OmniMissionStateMachine::navigateToSafeZone(const MissionInput & in, Missio
 
   out.desired_vision_task = "field";
   if (in.active_vision_task != "field" || in.field_seq == safe_field_seq_) {
-    if (safe_wait_since_s_ < 0.0) {
-      safe_wait_since_s_ = in.now_s;
-    }
-    if ((in.now_s - safe_wait_since_s_) >= cfg_.safe_wait_field_timeout_s) {
-      enterState(MissionState::AlignSafeHalfZone, in.now_s);
-      out.detail = "align_half";
-      return;
-    }
     out.detail = "waiting_for_field_safe";
     return;
   }
-  safe_wait_since_s_ = -1.0;
   const bool right = drop_side_ == DropSide::Right;
   const auto visits = right ? right_half_visits_ : left_half_visits_;
-  const auto half = selectedHalf(in, cfg_, drop_side_);
-  const bool offset = !alignedNorm(half.x - half.target_x, half.y - half.target_y);
-  const SafeArrivalDecision arrival = decideSafeArrival(
-    detour_.active, visits, half.visible, offset);
-  if (arrival.align) {
-    enterState(MissionState::AlignSafeHalfZone, in.now_s);
-  } else {
-    enterState(MissionState::BlindPushReleaseRetreat, in.now_s);
-  }
-  out.detail = arrival.detail;
+  enterState(MissionState::AlignSafeHalfZone, in.now_s);
+  out.detail = visits == 0U ? "align_half" : "repeat_half_align";
 }
 
 void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutput & out, const Pose2D & raw)
@@ -191,7 +221,8 @@ void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutp
   const bool first_fix = !calibrator_.anchored();
   const bool right = drop_side_ == DropSide::Right;
   const auto half = selectedHalf(in, cfg_, drop_side_);
-  const double yaw_err = first_fix ? in.field_yaw_error_rad : holdYaw(arena_pose_);
+  // 每趟都用安全区实际横边纠偏，避免里程计漂移被误认为已经平行。
+  const double yaw_err = in.field_yaw_error_rad;
   out.publish_twist = true;
   if (in.active_vision_task != "field" || !half.visible) {
     align_streak_ = 0U;
@@ -204,23 +235,27 @@ void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutp
         out.twist = {};
         out.detail = "seek_safe_zone";
       } else if (in.active_vision_task == "field" && in.whole_valid) {
-        approachZone(out, cfg_, wholeZone(in, cfg_), in.field_yaw_error_rad);
+        approachZone(out, cfg_, wholeZone(in, cfg_), in.field_yaw_error_rad, false);
         out.detail = "align_half_grace";
       } else {
         out.twist = {};
         out.detail = "align_half_grace";
       }
+    } else if (in.active_vision_task == "field" && in.whole_valid) {
+      approachZone(out, cfg_, wholeZone(in, cfg_), in.field_yaw_error_rad, false);
+      out.detail = "recenter_whole";
     } else {
-      out.twist.wz = clampAbs(cfg_.nav_kp_yaw * yaw_err, cfg_.nav_max_wz_rad_s);
+      out.twist = {};
+      out.detail = "waiting_for_half";
     }
   } else {
     align_lost_since_s_ = -1.0;
     out.detail = "align_half";
     if (!alignedNorm(half.x - half.target_x, half.y - half.target_y) ||
-      std::fabs(yaw_err) > cfg_.nav_yaw_tol_rad)
+      !parallelToZone(yaw_err, in.yaw_rate_rad_s, cfg_.zone_parallel_tol_rad))
     {
       align_streak_ = 0U;
-      approachZone(out, cfg_, half, yaw_err);
+      approachZone(out, cfg_, half, yaw_err, true);
     } else if (confirmAlignment(in.field_seq, cfg_.zone_align_confirm_frames)) {
       if (first_fix) {
         // 初次定位使用本侧停靠点，左右偏移随安全区航向旋转。
@@ -229,16 +264,19 @@ void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutp
         calibrator_.anchorFullPose(raw, anchored_pose_);
         arena_pose_ = anchored_pose_;
       }
-      enterState(MissionState::BlindPushReleaseRetreat, in.now_s);
+      enterState(MissionState::VisualReleaseRetreat, in.now_s);
+      last_align_seq_ = in.field_seq;
       const auto visits = right ? right_half_visits_ : left_half_visits_;
       out.detail = visits == 0U ? "half_aligned" : "repeat_half_aligned";
       return;
     }
   }
-  // 首次接近包含从场地中心行驶的时间，不能在未定位时超时盲推。
+  // 超时回到停靠点重新获取画面，不能跳过视觉平行检查。
   if (!first_fix && in.now_s - phase_start_s_ >= cfg_.zone_align_timeout_s) {
     out.twist = {};
-    enterState(MissionState::BlindPushReleaseRetreat, in.now_s);
+    enterState(MissionState::NavToSafeZone, in.now_s);
+    safe_step_ = SafeStep::Reacquire;
+    safe_field_seq_ = in.field_seq;
     out.detail = "half_align_timeout";
   }
 }
@@ -246,18 +284,48 @@ void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutp
 void OmniMissionStateMachine::releaseAndRetreat(const MissionInput & in, MissionOutput & out)
 {
   out.desired_vision_task = "field";
-  if (release_step_ == ReleaseStep::BlindPush) {
+  if (release_step_ == ReleaseStep::VisualApproach) {
     out.publish_twist = true;
-    if ((in.now_s - phase_start_s_) >= cfg_.blind_push_duration_s) {
-      out.twist = {};
+    if (in.now_s - phase_start_s_ >= cfg_.zone_align_timeout_s) {
+      // 打滑时轮速和时间都不代表到位。带货拉开视距，重新获取投放半区。
+      enterState(MissionState::NavToSafeZone, in.now_s);
+      safe_step_ = SafeStep::Reacquire;
+      safe_field_seq_ = in.field_seq;
+      out.detail = "release_reacquire";
+      return;
+    }
+    const auto half = selectedHalf(in, cfg_, drop_side_);
+    double forward = 0.0;
+    double left = 0.0;
+    double release_target_x = 0.0;
+    double release_target_y = 0.0;
+    const bool have_half = in.active_vision_task == "field" && half.visible &&
+      cfg_.camera.imageToBodyAt(half.target_x, half.target_y, 0.0, forward, left);
+    const double ref_x = forward - cfg_.release_advance_m;
+    const double ref_y = left;
+    if (!have_half ||
+      !cfg_.camera.bodyToImageAt(ref_x, ref_y, 0.0, release_target_x, release_target_y))
+    {
+      align_streak_ = 0U;
+      out.detail = "waiting_for_release_half";
+      return;
+    }
+    const double yaw_err = in.field_yaw_error_rad;
+    const bool parallel = parallelToZone(yaw_err, in.yaw_rate_rad_s, cfg_.zone_parallel_tol_rad);
+    if (!parallel || !alignedNorm(half.x - release_target_x, half.y - release_target_y)) {
+      align_streak_ = 0U;
+      out.detail = "release_approach";
+      applyZoneApproach(out, cfg_, half.x, half.y, ref_x, ref_y, yaw_err, true);
+      out.twist.vx = parallel ? clampAbs(out.twist.vx, cfg_.release_speed_mps) : 0.0;
+      return;
+    }
+    out.detail = "confirm_release";
+    if (confirmAlignment(in.field_seq, cfg_.zone_align_confirm_frames)) {
+      retreat_heading_rad_ = in.raw_robot_pose.yaw_rad;
       release_step_ = ReleaseStep::OpenGripper;
       gripper_attempts_ = 0U;
       gripper_waiting_ = false;
       out.detail = "opening_to_release";
-    } else {
-      out.twist.vx = cfg_.blind_push_speed_mps;
-      out.twist.wz = clampAbs(cfg_.nav_kp_yaw * holdYaw(arena_pose_), cfg_.nav_max_wz_rad_s);
-      out.detail = "blind_push";
     }
     return;
   }
@@ -295,7 +363,8 @@ void OmniMissionStateMachine::releaseAndRetreat(const MissionInput & in, Mission
     out.detail = "post_drop_realign";
   } else {
     out.twist.vx = -cfg_.retreat_speed_mps;
-    out.twist.wz = clampAbs(cfg_.nav_kp_yaw * holdYaw(arena_pose_), cfg_.nav_max_wz_rad_s);
+    out.twist.wz = clampAbs(cfg_.nav_kp_yaw *
+        wrapAngle(retreat_heading_rad_ - in.raw_robot_pose.yaw_rad), cfg_.nav_max_wz_rad_s);
     out.detail = "drop_retreat";
   }
 }
@@ -303,6 +372,8 @@ void OmniMissionStateMachine::releaseAndRetreat(const MissionInput & in, Mission
 void OmniMissionStateMachine::realignOdometry(const MissionInput & in, MissionOutput & out, const Pose2D & raw)
 {
   out.desired_vision_task = "field";
+  out.publish_twist = true;
+  out.twist = {};
   const auto half = selectedHalf(in, cfg_, drop_side_);
   const bool field = in.active_vision_task == "field";
   const bool use_half = field && half.visible;
@@ -311,21 +382,25 @@ void OmniMissionStateMachine::realignOdometry(const MissionInput & in, MissionOu
     align_streak_ = 0U;
   }
 
-  const double yaw_err = cfg_.realign_update_yaw ? in.field_yaw_error_rad : holdYaw(arena_pose_);
-  const bool yaw_ok = std::fabs(yaw_err) <= cfg_.nav_yaw_tol_rad;
-  bool confirmed = false;
-  Pose2D known{};
-  halfGoal(known.x_m, known.y_m, known.yaw_rad);
+  // 退坡后轮速里程可能偏大。只在当前位置取景，不再按里程或整框中心驶回坡前。
+  const auto zone = use_half ? half : wholeZone(in, cfg_);
+  Pose2D known = cfg_.safe_zone_pose;
   if (use_half) {
-    // 直退后不必挪回停靠点，直接用同侧地标反算当前车心。
-    out.publish_twist = true;
-    out.detail = "realign_half";
+    halfGoal(known.x_m, known.y_m, known.yaw_rad);
+  }
+  bool confirmed = false;
+  const bool update_yaw = cfg_.realign_update_yaw || !calibrator_.anchored();
+  if (field && zone.visible) {
+    out.detail = use_half ? "realign_half" : "realign_whole";
+    const double yaw_err = update_yaw ? in.field_yaw_error_rad : holdYaw(arena_pose_);
     double forward, left;
-    if (!yaw_ok || !cfg_.camera.dockOffset(
-        half.x, half.y, half.target_x, half.target_y, yaw_err, forward, left))
-    {
+    if (std::fabs(yaw_err) > cfg_.nav_yaw_tol_rad) {
       align_streak_ = 0U;
       out.twist.wz = clampAbs(cfg_.nav_kp_yaw * yaw_err, cfg_.nav_max_wz_rad_s);
+    } else if (!cfg_.camera.dockOffset(
+        zone.x, zone.y, zone.target_x, zone.target_y, yaw_err, forward, left))
+    {
+      align_streak_ = 0U;
     } else if (confirmAlignment(in.field_seq, cfg_.zone_align_confirm_frames)) {
       const double yaw = wrapAngle(known.yaw_rad - yaw_err);
       const double c = std::cos(yaw);
@@ -336,31 +411,17 @@ void OmniMissionStateMachine::realignOdometry(const MissionInput & in, MissionOu
       known.valid = true;
       confirmed = true;
     }
-  } else if (field && in.whole_valid) {
-    const auto whole = wholeZone(in, cfg_);
-    out.publish_twist = true;
-    out.detail = "realign_whole";
-    if (alignedNorm(whole.x - whole.target_x, whole.y - whole.target_y) && yaw_ok) {
-      confirmed = confirmAlignment(in.field_seq, cfg_.zone_align_confirm_frames);
-      known = cfg_.safe_zone_pose;
-      known.valid = true;
-    } else {
-      align_streak_ = 0U;
-      approachZone(out, cfg_, whole, yaw_err);
-    }
   } else {
     align_streak_ = 0U;
-    if (field && arena_pose_.valid) {
-      driveTo(out, arena_pose_, known.x_m, known.y_m, known.yaw_rad, true);
-      out.detail = "realign_seek_frame";
-    }
+    out.detail = "realign_seek_frame";
   }
-  const bool timed = (in.now_s - phase_start_s_) >= cfg_.zone_align_timeout_s;
+  const double wait_s = std::min(cfg_.zone_align_timeout_s, cfg_.safe_wait_field_timeout_s);
+  const bool timed = (in.now_s - phase_start_s_) >= wait_s;
   if (!confirmed && !timed) {
     return;
   }
   if (confirmed && raw.valid) {
-    if (cfg_.realign_update_yaw) {
+    if (update_yaw) {
       calibrator_.anchorFullPose(raw, known);
     } else {
       calibrator_.recalibratePosition(raw, known.x_m, known.y_m);
@@ -368,25 +429,19 @@ void OmniMissionStateMachine::realignOdometry(const MissionInput & in, MissionOu
     anchored_pose_ = known;
     arena_pose_ = calibrator_.toArenaPose(raw);
   }
-  out.publish_twist = true;
   out.twist = {};
-  if (delivered_total_count_ >= cfg_.max_total_deliveries) {
-    enterState(MissionState::MissionComplete, in.now_s);
-    out.detail = "mission_complete";
-  } else {
-    enterState(MissionState::ReturnToCenter, in.now_s);
-    out.detail = confirmed ? "odom_realigned" : "realign_timeout";
-  }
+  enterState(MissionState::ReturnToCenter, in.now_s);
+  out.detail = confirmed ? "odom_realigned" : "realign_timeout";
 }
 
 void OmniMissionStateMachine::returnToCenter(const MissionInput & in, MissionOutput & out)
 {
-  if (!holding_cargo_ && delivered_total_count_ >= cfg_.max_total_deliveries) {
-    enterState(MissionState::MissionComplete, in.now_s);
-    out.detail = "mission_complete";
+  out.desired_vision_task = "seg";
+  if (!arena_pose_.valid) {
+    enterState(MissionState::SearchAndServoCargo, in.now_s);
+    out.detail = "search_without_anchor";
     return;
   }
-  out.desired_vision_task = "seg";
   if (!return_close_finished_) {
     const auto result = runGripper(out, in, false);
     if (result == GripperWait::Success) {

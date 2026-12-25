@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -34,12 +33,11 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_configure(
     tracker_ = std::make_unique<SegTracker>(settings_.tracker);
     selector_ = std::make_unique<TargetSelector>(
       settings_.image_width, settings_.image_height,
-      settings_.blue_distance_ratio, settings_.candidate_classes, settings_.blue_class,
-      SelectionPolicy{}, settings_.candidate_class_points);
+      settings_.candidate_classes, settings_.blue_class,
+      settings_.selection, settings_.candidate_class_points);
     selector_->setFirstClass(std::to_string(settings_.first_class));
-    selector_->setSupplyClasses(settings_.supply_classes);
     selector_->setLaterTransports(false);
-    selector_->setSupplyQuotaReached(settings_.max_supply_count == 0);
+    blue_id_ = std::to_string(settings_.blue_class);
     createRosInterfaces();
     RCLCPP_INFO(
       get_logger(), "target_tracker_node configured: %s -> ~/seg/tracks & ~/target",
@@ -108,6 +106,7 @@ void TargetTrackerNode::releaseResources()
   enabled_ = false;
   mission_stamp_ns_ = 0;
   mission_state_.reset();
+  frame_gate_ = FrameGate{};
   last_header_ = std_msgs::msg::Header();
 }
 
@@ -137,31 +136,31 @@ void TargetTrackerNode::declareAndLoadParameters()
   const auto image_width = rescue::declareRequired<std::int64_t>(*this, "image_width", descriptor);
   const auto image_height = rescue::declareRequired<std::int64_t>(
     *this, "image_height", descriptor);
-  const auto ratio = rescue::declareRequired<double>(
-    *this, "blue_min_distance_ratio", descriptor);
   const auto classes = rescue::declareRequired<std::vector<std::int64_t>>(
     *this, "candidate_class_ids", descriptor);
-  std::vector<double> points;
-  if (has_parameter("candidate_class_points")) {
-    get_parameter("candidate_class_points", points);
-  } else if (!parameters_declared_) {
-    points = declare_parameter<std::vector<double>>(
-      "candidate_class_points", std::vector<double>{}, descriptor);
-  }
-  parameters_declared_ = true;
+  const auto points = rescue::declareRequired<std::vector<double>>(
+    *this, "candidate_class_points", descriptor);
   const auto blue = rescue::declareRequired<std::int64_t>(*this, "blue_class_id", descriptor);
   const auto first_class = rescue::declareRequired<std::int64_t>(
     *this, "first_class_id", descriptor);
-  const auto supply_classes = rescue::declareRequired<std::vector<std::int64_t>>(
-    *this, "supply_class_ids", descriptor);
-  const auto max_supply_count = rescue::declareRequired<std::int64_t>(
-    *this, "max_supply_count", descriptor);
-
-  if (max_supply_count < 0 ||
-    max_supply_count > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()))
-  {
-    throw rescue::ConfigurationError("max_supply_count must be in [0, UINT32_MAX]");
-  }
+  SelectionPolicy selection;
+  rescue::declarePickupGeometry(*this, selection.camera, selection.gripper, selection.roi, descriptor);
+  selection.camera.image_width_px = image_width;
+  selection.camera.image_height_px = image_height;
+  selection.target_x = rescue::declareRequired<double>(*this, "cargo_target_x", descriptor);
+  selection.target_y = rescue::declareRequired<double>(*this, "cargo_target_y", descriptor);
+  selection.align_tol_y = rescue::declareRequired<double>(*this, "cargo_align_tol_y", descriptor);
+  selection.lateral_gate_norm = rescue::declareRequired<double>(
+    *this, "cargo_lateral_gate_norm", descriptor);
+  const double speed = rescue::declareRequired<double>(*this, "grasp_advance_speed_mps", descriptor);
+  const double duration = rescue::declareRequired<double>(*this, "grasp_advance_duration_s", descriptor);
+  selection.advance_m = speed * duration;
+  selection.orange_class = rescue::declareRequired<std::int64_t>(*this, "orange_class_id", descriptor);
+  selection.first_single_green = rescue::declareRequired<bool>(
+    *this, "first_trip_single_green", descriptor);
+  const auto capacity = rescue::declareRequired<int>(*this, "max_targets_per_trip", descriptor);
+  if (capacity < 0) {throw rescue::ConfigurationError("max_targets_per_trip must be nonnegative");}
+  selection.capacity = static_cast<std::uint32_t>(capacity);
   if (first_class < 0 || first_class == blue ||
     std::find(classes.begin(), classes.end(), first_class) == classes.end() ||
     mission_topic.empty() || mission_topic.find_first_of(" \t\n\r\f\v") != std::string::npos)
@@ -178,13 +177,11 @@ void TargetTrackerNode::declareAndLoadParameters()
       TrackerParameters::validated(threshold, max_age, min_hits, iou, delta_t, inertia, use_byte),
       image_width,
       image_height,
-      ratio,
       classes,
       points,
       blue,
       first_class,
-      supply_classes,
-      max_supply_count
+      selection
     };
   } catch (const std::invalid_argument & error) {
     throw rescue::ConfigurationError(error.what());
@@ -248,10 +245,7 @@ void TargetTrackerNode::missionCallback(
   mission_state_ = msg->state;
   const bool later = msg->trip_phase == MissionStatus::TRIP_SUBSEQUENT;
   const bool later_changed = selector_->setLaterTransports(later);
-  const bool quota_reached =
-    msg->delivered_supply_count >= static_cast<std::uint32_t>(settings_.max_supply_count);
-  const bool quota_changed = selector_->setSupplyQuotaReached(quota_reached);
-  if (!state_changed && !later_changed && !quota_changed) {return;}
+  if (!state_changed && !later_changed) {return;}
   frame_gate_.clear(stamp);
   clearOutputs(msg->header.stamp);
 }
@@ -270,10 +264,18 @@ void TargetTrackerNode::detectionsCallback(
     selector_->reset();
   }
 
-  auto tracks = tracker_->update(msg->detections.size(), [&msg](std::size_t i) {
-      return RecognitionRosConversion::detection(msg->detections[i], i);
+  fresh_blues_.clear();
+  auto tracks = tracker_->update(msg->detections.size(), [this, &msg](std::size_t i) {
+      auto detection = RecognitionRosConversion::detection(msg->detections[i], i);
+      // 蓝块首次出现就参与本帧夹口检查，不能等轨迹累计到 min_hits。
+      if (detection.hypothesis &&
+        RecognitionValueValidation::classId(*detection.hypothesis) == blue_id_)
+      {
+        fresh_blues_.push_back(detection.box);
+      }
+      return detection;
     });
-  const auto selected = selector_->select(tracks);
+  const auto selected = selector_->select(tracks, fresh_blues_);
   auto target_msg = TrackRosConversion::selected(tracks, selected, msg->header);
 
   if (tracks_pub_ && tracks_pub_->is_activated() && tracks_pub_->get_subscription_count() > 0) {

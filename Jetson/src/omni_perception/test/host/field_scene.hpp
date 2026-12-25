@@ -29,6 +29,7 @@ struct Scene
   cv::Scalar interior_bgr{70, 72, 160};
   // 相机：高度、到托盘近边距离、横向偏移、偏航（度）
   double cam_h = 0.22, cam_d = 0.75, cam_x = 0.0, yaw_deg = 0.0;
+  bool fixed_camera = false;  // 实车视角固定，不随托盘位置自动瞄准
   Floor floor = Floor::WHITE;
   double exposure = 1.0;          // 整体增益
   cv::Vec3d tint{1, 1, 1};        // BGR 色温增益
@@ -66,9 +67,13 @@ public:
   Camera(const Scene & s, cv::Size size)
   : size_(size)
   {
-    f_ = 0.62 * size.width;           // 约 78° 水平视场的广角相机
+    f_ = (s.fixed_camera ? 780.0 / 1920.0 : 0.62) * size.width;           // 约 78° 水平视场的广角相机
     eye_ = cv::Vec3d(s.cam_x, -s.cam_d, s.cam_h);
-    const cv::Vec3d target(0.0, kH * 0.5, 0.0);
+    cv::Vec3d target(0.0, kH * 0.5, 0.0);
+    if (s.fixed_camera) {
+      target = {s.cam_x, -s.cam_d + s.cam_h / std::tan(41.06654546 * CV_PI / 180), 0.0};
+      center_x_ = 967.392 / 1920;
+    }
     const double yaw = s.yaw_deg * CV_PI / 180.0;
     cv::Vec3d forward = target - eye_;
     forward /= cv::norm(forward);
@@ -83,7 +88,7 @@ public:
   {
     const cv::Vec3d d = p - eye_;
     const double z = std::max(1e-4, d.dot(forward_));
-    return cv::Point2f(float(size_.width * 0.5 + f_ * d.dot(right_) / z),
+    return cv::Point2f(float(size_.width * center_x_ + f_ * d.dot(right_) / z),
       float(size_.height * 0.5 + f_ * d.dot(down_) / z));
   }
   std::vector<cv::Point> poly(const std::vector<cv::Vec3d> & pts) const
@@ -96,7 +101,7 @@ public:
 
 private:
   cv::Size size_;
-  double f_;
+  double f_, center_x_ = 0.5;
   cv::Vec3d eye_, right_, down_, forward_;
 };
 

@@ -332,6 +332,61 @@ static uint8_t count_gripper_calls(void *user, const ChassisGripperCmd *cmd, int
     return CHASSIS_GRIPPER_MOVING;
 }
 
+static void test_estop_watchdog_gripper_interlock(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd cmd = {0};
+    ChassisGripperCmd grip = {42U, CHASSIS_GRIPPER_CLOSE, -500, 1000U};
+    SerialFrameParserC parser;
+    SerialFrame frames[4];
+    ChassisGripperAckFrame ack;
+    int calls = 0;
+
+    ChassisCore_Init(&st, 160.0f);
+    st.gripper_hook = count_gripper_calls;
+    st.gripper_user = &calls;
+    ChassisCore_ApplyGripper(&st, &grip, 0U);
+    cmd.mode = CHASSIS_MODE_ESTOP_BRAKE;
+    ChassisCore_ApplyVelocity(&st, &cmd, 1U);
+    ++grip.req_id;
+    ChassisCore_ApplyGripper(&st, &grip, 2U);
+    ChassisCore_Tick1kHz(&st, 252U, NULL, false, 0);
+    assert(st.mode == CHASSIS_MODE_ESTOP_BRAKE);
+    assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U);
+    assert(st.gripper_busy && st.gripper_req_id == 42U && calls == 1);
+    ChassisCore_CompleteGripper(&st, CHASSIS_GRIPPER_REACHED, -500);
+    SerialFrame_ParserInit(&parser);
+    assert(feed_all(&parser, st.tx_frame, st.tx_len, frames, 4) == 3);
+    assert(ChassisProtocol_DecodeGripperAck(&frames[1], &ack));
+    assert(ack.req_id == 43U && ack.status == CHASSIS_GRIPPER_REJECTED);
+    assert(ChassisProtocol_DecodeGripperAck(&frames[2], &ack));
+    assert(ack.req_id == 42U && ack.status == CHASSIS_GRIPPER_REACHED);
+
+    /* 先超时锁存再急停，只有连续三帧禁用才允许恢复。 */
+    ChassisCore_Init(&st, 160.0f);
+    st.gripper_hook = count_gripper_calls;
+    st.gripper_user = &calls;
+    cmd.mode = CHASSIS_MODE_ENABLE;
+    ChassisCore_ApplyVelocity(&st, &cmd, 0U);
+    ChassisCore_Tick1kHz(&st, 251U, NULL, false, 0);
+    ChassisCore_ApplyGripper(&st, &grip, 252U);
+    assert(!st.gripper_busy && calls == 1);
+    assert(feed_all(&parser, st.tx_frame, st.tx_len, frames, 4) == 1);
+    assert(ChassisProtocol_DecodeGripperAck(&frames[0], &ack));
+    assert(ack.req_id == 43U && ack.status == CHASSIS_GRIPPER_REJECTED);
+    cmd.mode = CHASSIS_MODE_ESTOP_BRAKE;
+    ChassisCore_ApplyVelocity(&st, &cmd, 253U);
+    assert(st.mode == CHASSIS_MODE_ESTOP_BRAKE);
+    cmd.mode = CHASSIS_MODE_DISABLE;
+    ChassisCore_ApplyVelocity(&st, &cmd, 254U);
+    ChassisCore_ApplyVelocity(&st, &cmd, 255U);
+    assert(st.mode == CHASSIS_MODE_ESTOP_BRAKE);
+    ChassisCore_ApplyVelocity(&st, &cmd, 256U);
+    assert(st.mode == CHASSIS_MODE_DISABLE && !(st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED));
+    ChassisCore_ApplyGripper(&st, &grip, 257U);
+    assert(st.gripper_busy && calls == 2);
+}
+
 static void test_gripper_retry(void)
 {
     ChassisCoreState st;
@@ -567,6 +622,16 @@ static void test_precision_and_safety_hardening(void)
     ChassisCore_SetMotorFault(&st, false);
     ChassisCore_ApplyVelocity(&st, &vcmd, 20U);
     assert(st.cmd_vx_mmps == 500.0f && (st.flags & CHASSIS_FLAG_ENABLED) != 0U);
+    /* 运行中发生故障，BSP 在下一条速度命令之前读到的模式就必须失能。 */
+    ChassisCore_SetMotorFault(&st, true);
+    assert(st.mode == CHASSIS_MODE_DISABLE && st.cmd_wheel_mmps[1] == 0.0f);
+    ChassisCore_SetMotorFault(&st, false);
+    assert(st.mode == CHASSIS_MODE_DISABLE && (st.flags & CHASSIS_FLAG_ENABLED) == 0U);
+    vcmd.mode = CHASSIS_MODE_ESTOP_BRAKE;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 21U);
+    ChassisCore_SetMotorFault(&st, true);
+    ChassisCore_Tick1kHz(&st, 22U, wheels, false, 0);
+    assert(st.mode == CHASSIS_MODE_ESTOP_BRAKE);
 
     /* 6. Partial DMA send drain via ConsumeTx */
     st.tx_len = 0U;
@@ -609,6 +674,7 @@ int main(void)
     test_kinematics_odometry_and_watchdog();
     test_yaw_wrap_and_gripper_lifecycle();
     test_gripper_retry();
+    test_estop_watchdog_gripper_interlock();
     test_saturation_rejected_busy_and_battery_u16();
     test_hardening_guards();
     test_precision_and_safety_hardening();

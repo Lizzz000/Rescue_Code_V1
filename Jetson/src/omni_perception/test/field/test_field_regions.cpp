@@ -83,6 +83,42 @@ void checkApproach(FieldConfig config, bool blue, double yaw)
   CHECK(!FieldLocator(config).update(frame).committed);
 }
 
+// 实车俯角固定，接近时近墙会出画。测得的中心应仍指向地面半区中心。
+void checkRelease(FieldConfig config, bool blue, bool left, double yaw)
+{
+  config.use_blue_interior = blue;
+  auto & camera = config.camera.emplace();
+  camera.x_m = camera.y_m = 0;
+  FieldLocator field(config);
+  const cv::Size size(960, 540);
+  Scene scene;
+  scene.fixed_camera = true;
+  scene.cam_h = camera.z_m;
+  scene.cam_x = left ? -0.15 : 0.15;
+  scene.yaw_deg = yaw;
+  if (blue) {scene.interior_bgr = cv::Scalar(170, 110, 30);}
+  Truth truth;
+  for (const double distance : {0.29, 0.20, 0.12, 0.09, 0.08, 0.06, 0.04, 0.025}) {
+    scene.cam_d = distance;
+    const auto result = field.update(render(scene, size, truth));
+    const auto & region = left ? result.left_region : result.right_region;
+    double x = 0, y = 0;
+    const bool valid = result.committed && result.split_valid &&
+      FieldGeometry::projectiveCenter(region, x, y);
+    const auto target = field_scene::Camera(scene, size).project({scene.cam_x, field_scene::kH / 2, 0});
+    const double dx = x / config.proc_width - target.x / size.width;
+    const double dy = y / config.proc_height - target.y / size.height;
+    if (!valid || std::abs(dx) >= 0.02 || std::abs(dy) >= 0.012) {
+      std::fprintf(stderr, "release blue=%d left=%d d=%.3f yaw=%.1f err=%.4f %.4f %s\n",
+        blue, left, distance, yaw, dx, dy, result.reason.c_str());
+    }
+    CHECK(valid);
+    CHECK(std::abs(dx) < 0.02 && std::abs(dy) < 0.012);
+  }
+  scene.divider = false;
+  CHECK(!field.update(render(scene, size, truth)).split_valid);
+}
+
 }  // namespace
 
 int main()
@@ -91,6 +127,9 @@ int main()
   const auto config = field_test::productionConfig();
   for (bool blue : {false, true}) {
     for (double yaw : {-12.0, 12.0}) {checkApproach(config, blue, yaw);}
+    for (bool left : {false, true}) {
+      for (double yaw : {-2.0, 0.0, 2.0}) {checkRelease(config, blue, left, yaw);}
+    }
   }
   Scene scene;
   scene.floor = field_scene::Floor::GRAY;

@@ -71,7 +71,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_test REQUIRED)
   add_executable(test_driver test/host/test_driver.cpp)
   target_compile_options(test_driver PRIVATE -UNDEBUG)
-  target_link_libraries(test_driver PRIVATE omni_chassis_core)
+  target_link_libraries(test_driver omni_chassis_core omni_control_mission_core)
+  ament_target_dependencies(test_driver omni_interfaces)
   ament_add_test(test_driver COMMAND $<TARGET_FILE:test_driver>
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 60)
 

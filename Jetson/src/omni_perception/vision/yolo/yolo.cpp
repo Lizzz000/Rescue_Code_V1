@@ -43,22 +43,13 @@ void FastSegmentor::configureOutputLayout(
 }
 
 std::vector<SegDetection> FastSegmentor::segmentFast(
-  const cv::Mat & image,
-  const SegOptions & options,
-  cv::Mat & label_mask,
-  SegTiming * timing,
-  const void * nvmm)
+  const void * nvmm, const SegOptions & options, cv::Mat & label_mask, SegTiming * timing)
 {
   if (timing != nullptr) {
     timing->gpu_ms = 0.0;
     timing->post_ms = 0.0;
   }
   label_mask.release();
-  if (image.empty()) {return {};}
-  if (image.dims != 2 || image.rows <= 0 || image.cols <= 0 || image.type() != CV_8UC3) {
-    throw std::invalid_argument(
-      "segmentation expects a two-dimensional 8-bit three-channel BGR image");
-  }
   if (!std::isfinite(options.conf_threshold) || options.conf_threshold < 0 ||
     options.conf_threshold > 1 || !std::isfinite(options.iou_threshold) ||
     options.iou_threshold < 0 || options.iou_threshold > 1)
@@ -67,30 +58,26 @@ std::vector<SegDetection> FastSegmentor::segmentFast(
   const std::size_t host_outputs = options.needsMasks() ? getNumOutputNodes() : std::size_t{1};
   using Clock = std::chrono::steady_clock;
   const auto gpu_start = timing ? Clock::now() : Clock::time_point{};
-  inferNvmm(nvmm, host_outputs);
+  const auto image_size = inferNvmm(nvmm, host_outputs);
   const auto post_start = timing ? Clock::now() : Clock::time_point{};
   if (timing) {
     timing->gpu_ms = ms_d(post_start - gpu_start).count();
   }
-  auto detections = postprocessOutputs(image.size(), options, label_mask);
+  auto detections = postprocessOutputs(image_size, options, label_mask);
   if (timing) {
     timing->post_ms = ms_d(Clock::now() - post_start).count();
   }
   return detections;
 }
 
-void FastSegmentor::inferNvmm(const void * nvmm, std::size_t host_output_count)
+cv::Size FastSegmentor::inferNvmm(const void * nvmm, std::size_t host_output_count)
 {
   const ::vision::NvmmView view(nvmm);
   const auto geometry = ::vision::nvmmLetterbox(view, static_cast<float *>(inputTensors_[0].deviceBuf.data()),
     inputShape_.width, inputShape_.height, stream_.get());
   try {
     CUDA_CHECK(cudaGetLastError());
-    if (graphCaptured_ && graphExec_) {
-      CUDA_CHECK(cudaGraphLaunch(graphExec_, stream_.get()));
-    } else {
-      ::vision::requireBackendSubmission(context_->enqueueV3(stream_.get()), "inferNvmm");
-    }
+    CUDA_CHECK(cudaGraphLaunch(graphExec_, stream_.get()));
     for (std::size_t i = 0; i < std::min(host_output_count, outputTensors_.size()); ++i) {
       auto & out = outputTensors_[i];
       CUDA_CHECK(cudaMemcpyAsync(out.hostBuf.data(), out.deviceBuf.data(), out.bytes,
@@ -107,6 +94,7 @@ void FastSegmentor::inferNvmm(const void * nvmm, std::size_t host_output_count)
   cachedScale_ = geometry.scale;
   cachedPadX_ = static_cast<float>(geometry.pad_left);
   cachedPadY_ = static_cast<float>(geometry.pad_top);
+  return {view.width, view.height};
 }
 
 std::vector<SegDetection> FastSegmentor::postprocessOutputs(

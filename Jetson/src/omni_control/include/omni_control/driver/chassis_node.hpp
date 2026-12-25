@@ -44,6 +44,7 @@ private:
   void releaseResources();  // 释放串口与发布/订阅资源
 
   std::unique_ptr<omni_control_driver::ChassisSession> session_;
+  omni_control_driver::DriveMode operator_mode_{omni_control_driver::DriveMode::Auto};
   bool publish_odom_tf_{true};
   double chassis_radius_{0.160};
   double wheel_radius_{0.038};
@@ -66,6 +67,8 @@ private:
 
   rclcpp::Service<omni_interfaces::srv::SetDriveMode>::SharedPtr mode_srv_;
   rclcpp::Service<omni_interfaces::srv::GripperCommand>::SharedPtr gripper_srv_;
+  rclcpp::Service<omni_interfaces::srv::SetDriveMode>::SharedPtr mission_mode_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clear_estop_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clear_wd_srv_;
   rclcpp::TimerBase::SharedPtr loop_timer_;
 };

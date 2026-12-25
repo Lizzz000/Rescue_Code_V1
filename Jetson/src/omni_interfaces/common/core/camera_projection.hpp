@@ -2,8 +2,21 @@
 
 #include <cmath>
 
-namespace omni_control_mission
+namespace rescue
 {
+
+// 夹取前的选块预测与闭爪后的验收使用同一物理范围，单位为米。
+struct GripperRegion
+{
+  double x_min_m{0.08};
+  double x_max_m{0.20};
+  double half_width_m{0.045};
+
+  bool contains(double forward, double left) const
+  {
+    return forward >= x_min_m && forward <= x_max_m && std::abs(left) <= half_width_m;
+  }
+};
 
 // 车体系到图像的投影。x 向前、y 向左、z 向上；pitch 向下为正。
 struct CameraProjection
@@ -21,10 +34,23 @@ struct CameraProjection
   // 检测框中心所在水平面，物块中心约高出地面 3 cm。
   double plane_z_m{0.03};
 
+  bool validProjection() const
+  {
+    return std::isfinite(fx_px) && fx_px > 0.0 &&
+           std::isfinite(fy_px) && fy_px > 0.0 &&
+           std::isfinite(cx_px) && std::isfinite(cy_px) &&
+           std::isfinite(x_m) && std::isfinite(y_m) && std::isfinite(z_m) &&
+           std::isfinite(pitch_rad) &&
+           std::isfinite(image_width_px) && image_width_px > 0.0 &&
+           std::isfinite(image_height_px) && image_height_px > 0.0;
+  }
+
   bool imageToBodyAt(
     double norm_x, double norm_y, double plane_z, double & body_x, double & body_y) const
   {
-    if (!std::isfinite(norm_x) || !std::isfinite(norm_y)) {
+    if (!validProjection() || !std::isfinite(norm_x) || !std::isfinite(norm_y) ||
+      !std::isfinite(plane_z))
+    {
       return false;
     }
     const double u = norm_x * image_width_px;
@@ -45,7 +71,7 @@ struct CameraProjection
     }
     body_x = x_m + travel * dir_x;
     body_y = y_m + travel * dir_y;
-    return true;
+    return std::isfinite(body_x) && std::isfinite(body_y);
   }
 
   bool imageToBody(double norm_x, double norm_y, double & body_x, double & body_y) const
@@ -60,7 +86,8 @@ struct CameraProjection
     double & forward_m, double & left_m) const
   {
     double seen_x, seen_y, ref_x, ref_y;
-    if (!imageToBodyAt(image_x, image_y, 0.0, seen_x, seen_y) ||
+    if (!std::isfinite(yaw_error) ||
+      !imageToBodyAt(image_x, image_y, 0.0, seen_x, seen_y) ||
       !imageToBodyAt(target_x, target_y, 0.0, ref_x, ref_y))
     {
       return false;
@@ -69,12 +96,22 @@ struct CameraProjection
     const double s = std::sin(yaw_error);
     forward_m = seen_x - (c * ref_x - s * ref_y);
     left_m = seen_y - (s * ref_x + c * ref_y);
-    return true;
+    return std::isfinite(forward_m) && std::isfinite(left_m);
+  }
+
+  double opticalDepth(double forward, double height) const
+  {
+    return std::cos(pitch_rad) * (forward - x_m) - std::sin(pitch_rad) * (height - z_m);
   }
 
   bool bodyToImageAt(
     double body_x, double body_y, double plane_z, double & norm_x, double & norm_y) const
   {
+    if (!validProjection() || !std::isfinite(body_x) || !std::isfinite(body_y) ||
+      !std::isfinite(plane_z))
+    {
+      return false;
+    }
     const double px = body_x - x_m;
     const double py = body_y - y_m;
     const double pz = plane_z - z_m;
@@ -82,13 +119,13 @@ struct CameraProjection
     const double c = std::cos(pitch_rad);
     const double opt_x = -py;
     const double opt_y = -s * px - c * pz;
-    const double opt_z = c * px - s * pz;
+    const double opt_z = opticalDepth(body_x, plane_z);
     if (opt_z <= 1e-4) {
       return false;
     }
     norm_x = (fx_px * opt_x / opt_z + cx_px) / image_width_px;
     norm_y = (fy_px * opt_y / opt_z + cy_px) / image_height_px;
-    return true;
+    return std::isfinite(norm_x) && std::isfinite(norm_y);
   }
 
   bool bodyToImage(double body_x, double body_y, double & norm_x, double & norm_y) const
@@ -97,4 +134,4 @@ struct CameraProjection
   }
 };
 
-}  // namespace omni_control_mission
+}  // namespace rescue

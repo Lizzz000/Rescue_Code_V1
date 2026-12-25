@@ -6,7 +6,7 @@ from collections import deque
 from pathlib import Path
 import time
 
-from omni_system.teleop_state import TeleopState
+from omni_system.teleop_state import DriveMode, TeleopState
 from omni_system.web_server import ConsoleWebServer
 
 
@@ -61,11 +61,13 @@ class OmniConsoleNode(Node):
         max_linear = float(self.declare_parameter('max_linear_mps', 0.80).value)
         max_wz = float(self.declare_parameter('max_wz_rad_s', 3.50).value)
 
-        self.teleop = TeleopState(max_linear=max_linear, max_wz=max_wz)
+        timeout_ms = int(self.declare_parameter('teleop_timeout_ms', 250).value)
+        self.teleop = TeleopState(max_linear=max_linear, max_wz=max_wz, lease_s=timeout_ms / 1000.0)
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel/teleop', 10)
         self.mode_client = self.create_client(SetDriveMode, '/chassis/set_drive_mode')
         self.gripper_client = self.create_client(GripperCommand, '/chassis/gripper_command')
         self.clear_wd_client = self.create_client(Trigger, '/chassis/clear_watchdog')
+        self.clear_estop_client = self.create_client(Trigger, '/chassis/clear_estop')
         self.mission_client = self.create_client(MissionControl, '/mission/control')
         self.lifecycle_client = (
             self.create_client(LifecycleControl, '/system/lifecycle_command')
@@ -79,12 +81,14 @@ class OmniConsoleNode(Node):
             port=port,
             gripper_open_deg=open_deg,
             gripper_close_deg=close_deg,
+            teleop_profile=self.declare_parameter('teleop_profile', False).value,
         )
 
         self.web.update_telemetry({
             'departure_zone': str(self.declare_parameter('departure_zone', '').value),
             'safe_zone': str(self.declare_parameter('safe_zone', '').value),
         })
+        self._last_drive_mode = None
         self.recent_steps = deque(maxlen=6)
         self.create_subscription(ChassisTelemetry, '/chassis/telemetry', self._on_telemetry, 10)
         transient_qos = QoSProfile(
@@ -96,16 +100,16 @@ class OmniConsoleNode(Node):
         if LifecycleSummary is not None:
             self.create_subscription(
                 LifecycleSummary, '/system/lifecycle_status', self._on_lifecycle, transient_qos)
+        self._preview_sub = None
+        self._preview_qos = None
         if CompressedImage is not None and QoSProfile is not None:
-            preview_qos = QoSProfile(
+            self._preview_qos = QoSProfile(
                 depth=1,
                 reliability=ReliabilityPolicy.BEST_EFFORT,
                 durability=DurabilityPolicy.VOLATILE,
             )
             self.create_subscription(
-                CompressedImage, '/detect_node/preview', self._on_preview, preview_qos)
-            self.create_subscription(
-                FieldObservation, '/detect_node/field/results', self._on_field, preview_qos)
+                FieldObservation, '/detect_node/field/results', self._on_field, self._preview_qos)
         if VisionTaskState is not None and QoSProfile is not None:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -118,7 +122,7 @@ class OmniConsoleNode(Node):
         self.get_logger().warn(message)
         self.web.update_telemetry({'last_action_error': message})
 
-    def _attach_result_logger(self, future, label: str) -> None:
+    def _attach_result_logger(self, future, label: str, *, release_teleop: bool = False) -> None:
         def _done(fut) -> None:
             try:
                 res = fut.result()
@@ -133,10 +137,18 @@ class OmniConsoleNode(Node):
                 detail = getattr(res, 'message', 'rejected')
                 self._report_action_error(f'{label} rejected: {detail}')
             else:
+                if release_teleop:
+                    self.teleop.release(time.monotonic())
                 self.web.update_telemetry({'last_action_error': ''})
         future.add_done_callback(_done)
 
     def _on_telemetry(self, msg) -> None:
+        if msg.drive_mode == DriveMode.ESTOP or (
+            self._last_drive_mode is not None and self._last_drive_mode != msg.drive_mode
+            and msg.drive_mode in (DriveMode.AUTO, DriveMode.DISABLED)
+        ):
+            self.teleop.release(time.monotonic())
+        self._last_drive_mode = msg.drive_mode
         self.web.update_telemetry({
             'link_online': bool(msg.link_online),
             'imu_ready': bool(msg.imu_ready),
@@ -207,13 +219,29 @@ class OmniConsoleNode(Node):
     def _on_preview(self, msg) -> None:
         self.web.update_preview_jpeg(bytes(msg.data))
 
+    def _update_preview_subscription(self) -> None:
+        # HTTP 线程只续租，ROS 执行线程负责增删订阅。
+        if self._preview_qos is None:
+            return
+        if self.web.preview_requested():
+            if self._preview_sub is None:
+                self._preview_sub = self.create_subscription(
+                    CompressedImage, '/detect_node/preview', self._on_preview, self._preview_qos)
+        elif self._preview_sub is not None:
+            self.destroy_subscription(self._preview_sub)
+            self._preview_sub = None
+
     def _call_drive_mode(self, mode: int) -> None:
+        if mode == DriveMode.ESTOP:
+            self.teleop.release(time.monotonic())
         if SetDriveMode is None or not self.mode_client.service_is_ready():
             self._report_action_error('drive_mode service unavailable')
             return
         req = SetDriveMode.Request()
         req.mode = int(mode)
-        self._attach_result_logger(self.mode_client.call_async(req), 'drive_mode')
+        self._attach_result_logger(
+            self.mode_client.call_async(req), 'drive_mode',
+            release_teleop=mode in (DriveMode.AUTO, DriveMode.DISABLED, DriveMode.ESTOP))
 
     def _call_gripper(self, action: int, target_deg: float) -> None:
         if GripperCommand is None or not self.gripper_client.service_is_ready():
@@ -231,6 +259,14 @@ class OmniConsoleNode(Node):
             return
         self._attach_result_logger(
             self.clear_wd_client.call_async(Trigger.Request()), 'clear_watchdog')
+
+    def _call_clear_estop(self) -> None:
+        self.teleop.release(time.monotonic())
+        if Trigger is None or not self.clear_estop_client.service_is_ready():
+            self._report_action_error('clear_estop service unavailable')
+            return
+        self._attach_result_logger(
+            self.clear_estop_client.call_async(Trigger.Request()), 'clear_estop')
 
     def _call_mission(self, command: int) -> None:
         if MissionControl is None or not self.mission_client.service_is_ready():
@@ -259,6 +295,8 @@ class OmniConsoleNode(Node):
                     self._call_gripper(action, target_deg)
                 elif kind == 'clear_watchdog':
                     self._call_clear_wd()
+                elif kind == 'clear_estop':
+                    self._call_clear_estop()
                 elif kind == 'mission':
                     self._call_mission(payload)
                 elif kind == 'lifecycle':
@@ -266,6 +304,9 @@ class OmniConsoleNode(Node):
                     self._call_lifecycle(cmd, target)
             except Exception as exc:
                 self._report_action_error(f'action {kind} error: {exc}')
+        self._update_preview_subscription()
+        if not self.web.manual_enabled():
+            return
         cmd = self.teleop.sample_to_publish(time.monotonic())
         if cmd is None:
             return

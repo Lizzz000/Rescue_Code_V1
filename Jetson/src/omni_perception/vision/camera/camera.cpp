@@ -61,7 +61,7 @@ bool UsbCamera::open()
         last_error_ = gstreamer_.lastError();
         return false;
       }
-      // GStreamer 已经取到并转换首帧，校验采样结果后留给第一次 read() 使用。
+      // GStreamer 已经取到首帧，校验采样结果后留给第一次 read() 使用。
       if (cancelRequested()) {last_error_ = "camera capture cancelled"; close(); return false;}
       if (!acceptDelivered(gstreamer_.size())) {close(); return false;}
       return true;
@@ -123,7 +123,7 @@ std::string vision_camera::gstreamerPipeline(const CameraConfig & config)
            << " ! nvvidconv compute-hw=2";
   if (mjpeg) {
 #if VISION_ENABLE_NVMM
-    // 推理前处理直接使用 NVMM，CPU 在 appsink 从各平面读取全范围 I420 并转换为 BGR。
+    // 推理前处理直接使用 NVMM，CPU 按需从各平面读取全范围 I420 并转换为 BGR。
     pipeline << " ! video/x-raw(memory:NVMM),format=I420";
 #else
     pipeline << " ! video/x-raw,format=I420";
@@ -238,7 +238,7 @@ bool UsbCamera::readFile(CameraFrame & out)
   return true;
 }
 
-bool UsbCamera::read(CameraFrame & out)
+bool UsbCamera::read(CameraFrame & out, bool need_bgr)
 {
   out = {};
   try {
@@ -247,7 +247,7 @@ bool UsbCamera::read(CameraFrame & out)
 
     CameraFrame frame;
     if (config_.backend == "gstreamer") {
-      if (!gstreamer_.read(frame.image, frame.at, cancel_requested_, frame.nvmm)) {
+      if (!gstreamer_.read(frame.image, frame.at, cancel_requested_, frame.nvmm, need_bgr)) {
         last_error_ = gstreamer_.lastError();
         reconnect_required_ = !cancelRequested();
         return false;
@@ -262,7 +262,8 @@ bool UsbCamera::read(CameraFrame & out)
     }
 
     if (cancelRequested()) {last_error_ = "camera capture cancelled"; return false;}
-    if (!acceptDelivered(frame.image.size())) {return false;}
+    const auto delivered = config_.backend == "gstreamer" ? gstreamer_.size() : frame.image.size();
+    if (!acceptDelivered(delivered)) {return false;}
     out = std::move(frame);
     last_error_.clear();
     return true;

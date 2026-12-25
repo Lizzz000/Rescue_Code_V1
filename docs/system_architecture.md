@@ -4,7 +4,7 @@
 
 - **Jetson 端（`Jetson/`，ROS 2 Jazzy + `rclcpp_lifecycle`）**：
   - `omni_perception`：GStreamer NVMM 零拷贝采集、TensorRT YOLO Seg、CUDA/OpenCV Lab 场地几何识别（`DetectNode`），以及融合 OC-SORT 跟踪与安全选块的 `TargetTrackerNode`（零 ROS 跳转）。
-  - `omni_control`：15 状态全向自主搬运状态机（`MissionNode`，单通道 `/cmd_vel/autonomy` + 单调时钟）、串口 v2 通信与 3-DOF 矢量限幅速度仲裁（`ChassisNode`，`Estop > Teleop > Autonomy`）。
+  - `omni_control`：14 状态全向自主搬运状态机（`MissionNode`，单通道 `/cmd_vel/autonomy` + 单调时钟）、串口 v2 通信与 3-DOF 矢量限幅速度仲裁（`ChassisNode`，`Estop > Teleop > Autonomy`）。
   - `omni_system`：唯一启动入口 `bringup.launch.py`（支持 `use_composable:=true` 将全部 4 个 C++ `LifecycleNode` 放入单进程容器）、`lifecycle_manager` 有序启停编排、参数化 URDF 及 Web 控制台。
 - **STM32 端（`STM32/`）**：纯底盘执行器 + 传感器网关——解析 `0x01`/`0x02` 指令、三轮 120° 全向运动学闭环、夹爪执行、250 ms 看门狗保护，以及 100 Hz 上报 `0x10` 遥测与 `0x11` 夹爪回执。
 
@@ -13,6 +13,12 @@
 - `ChassisNode` 仅在控制循环运行时接收速度和夹爪指令。停用节点时调用 `ChassisSession::shutdownSafe()`，清除速度、待发夹爪命令及重试状态。已经发给下位机的动作无法通过清空队列撤回。
 - `VelocityArbiter` 在急停或禁用时清空遥控和自主速度，忽略期间收到的速度，恢复后等待新指令。平移速度采用 **2D 矢量加加速度限幅 S 曲线**（`max_jerk_linear_mps3`），角速度采用 1D S 曲线（`max_jerk_wz_rad_s3`），并通过**防静摩擦最小启动速度补偿**（`min_linear_mps`、`min_wz_rad_s`，零速指令保持严格为零）消除低速死区。
 - `ChassisSession` 按请求 ID 匹配夹爪回执，停用后保留 ID 计数器。未受理时每隔 50 ms 重发，含首次最多发送 3 次。Idle 不算受理，Moving 停止重发并等待终态，命令超时后另留 500 ms 接收反馈；活跃夹爪事务期间忽略 `0x10` 中的滞后 `gripper_state`。同时支持 **STM32 重启检测（`stamp_ms` 回退）与时间戳冻结检测（>250 ms 无递增）**，离线时自动切回 `Disable` 并重置斜坡；POSIX 串口层禁用 `HUPCL`、开启 `ASYNC_LOW_LATENCY`，并配合 udev 规则将 FTDI `latency_timer` 设为 `1`。
+
+- 控制台通过 `/chassis/set_drive_mode` 接管底盘。任务节点只通过 `/chassis/request_mission_mode` 请求 AUTO 或 DISABLE。底盘在接管期间拒绝任务请求，任务节点根据 `ChassisTelemetry.operator_override` 暂停。急停锁存保留到显式解除，同一节点重新配置时仍生效，进程重启后不保证保留。
+- 跟踪输出的 `input_index` 指向过滤后的发布候选列表。任务节点对场地、目标和分割结果分别检查源时间，重复、倒序和超过 300 ms 的帧不参与更新。进入抓取确认时丢弃此前采集的检测结果。
+- 每个在途 NVMM 帧只计数一次，最后一个持有者释放底层缓冲后才减计数。排队替换、推理异常和退出共用同一释放路径。
+
+任务状态机给出自主目标速度后，`TransportFeedback` 根据 STM32 时间戳增量、主机接收间隔和反馈速度修正指令。遥测积压与末帧年龄合计超过 80 ms 时逐渐降速，积压估计按 0.5 s 时间常数衰减。只有实际遥测时间戳未推进达 200 ms 或本机时间倒退时才由反馈模块报告失联。接收端使用最新一条自主速度，手动调试保留独立入口。底盘仲裁器继续执行原有限速、S 曲线和急停。
 
 ## 2. ROS 2 节点与数据流
 
@@ -35,36 +41,42 @@ flowchart LR
 
 ### 2.1 模块定位
 
-- `omni_control`：`src/mission/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 **20 ms（50 Hz）** 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变），支持 STM32 重启/里程计跳变触发 `odom_reset`、物块闪烁宽限与 smoothstep 横向门控；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、盲推投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
+- `omni_control`：`src/mission/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 **20 ms（50 Hz）** 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变），支持 STM32 重启/里程计跳变触发 `odom_reset`、物块闪烁宽限与 smoothstep 横向门控；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、视觉投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
 - `omni_perception`：`vision/` 负责 GStreamer NVMM 采集、TensorRT 分割与 CUDA/OpenCV 场地识别；`tracking/` 负责 OC-SORT 跟踪与 `TargetSelector` 单目标选择，并在 `TargetTrackerNode` 中同步完成，不经过额外 ROS 序列化跳转。
-- `omni_system`：`config_loader.py` 把 yaml 编译成各节点参数及 URDF xacro 参数（归一化出发区与安全区名称、按 `schema.json` 与波特率白名单/底盘 `min <= max` 校验参数、同步内场颜色，并向 `system_console_node` 同步 `departure_zone` 与 `safe_zone`）；`lifecycle_manager.py` 按 `chassis_node -> detect_node -> target_tracker_node -> mission_node` 顺序激活并在退出时逆序停用清理；`console_node.py` 提供 Web 控制台（含 4 Hz JPEG 快照预览、遥测与 Lifecycle 控制）。
+- `omni_system`：`config_loader.py` 把 yaml 编译成各节点参数及 URDF xacro 参数（归一化出发区与安全区名称、按 `schema.json` 与波特率白名单/底盘 `min <= max` 校验参数、同步内场颜色，并向 `system_console_node` 同步 `departure_zone` 与 `safe_zone`）；`lifecycle_manager.py` 按 `chassis_node -> detect_node -> target_tracker_node -> mission_node` 顺序激活并在退出时逆序停用清理；`console_node.py` 提供 Web 控制台（含按需 JPEG 预览、遥测与 Lifecycle 控制）。
 - `tools/sim/ros2_sim_harness.py` 提供路线预览、自检和 WSL2 闭环，输出 trajectory、events 与 summary。
 
-## 3. 15 状态全向任务状态机（`OmniMissionStateMachine`）
+## 3. 14 状态全向任务状态机（`OmniMissionStateMachine`）
 
 场地坐标以中心物块堆为原点。2027 场地尺寸、出发区和地理围栏见第 4 节。任务从本次串口连接的第一帧有效遥测开始。开局不建立场地坐标。车头朝向物块堆，车体以固定前进速度行驶指定时长。STM32 积分陀螺仪读数，任务层以出发时的航向为基准保持直行，撞散时累加相邻航向差。IMU 未就绪时按指令角速度与时间估算转角。首次抓取前在原地旋转搜索，原始轮速里程计和 IMU 继续上报。
 
-相机采集由 `vision/camera/gstreamer/gstreamer.cpp` 管理管线、首帧、取消和 EOS。`sample_pixels.cpp` 负责校验格式、映射像素和转换 BGR，NVMM 帧保留底层映射供 CUDA 消费。AArch64 上，I420 色转合并定点移位与饱和窄化，回放上传每次处理 16 个 BGR 像素，行尾逐像素处理。
+相机采集由 `vision/camera/gstreamer/gstreamer.cpp` 管理管线、首帧、取消和 EOS。`sample_pixels.cpp` 负责校验格式、映射像素和转换 BGR，分割直接用 NVMM 帧做 CUDA 预处理。只需要目标框或标签时不读回整帧 BGR。原图先限帧，预览与处理图按需求共享转色结果。控制台仅在浏览器拉图时订阅预览，超过 2 秒无人请求就释放订阅。AArch64 上，I420 色转合并定点移位与饱和窄化，回放上传每次处理 16 个 BGR 像素，行尾逐像素处理。
 
-YOLO 分割由 `vision/yolo/yolo.cpp` 提交推理，`candidates.cpp` 解码 end-to-end 和 legacy 输出，按类别执行 NMS。候选数不超过检测预算时稳定排序，超出时按置信度从索引堆取框，同分按输入顺序处理。被抑制的框不占预算。`postprocess.cpp` 只为掩膜预算内的实例合成掩膜，尺寸相同时省去插值和中间复制。
+YOLO 分割由 `vision/yolo/yolo.cpp` 通过 CUDA Graph 提交推理，`candidates.cpp` 解码 end-to-end 和 legacy 输出，按类别执行 NMS。候选数不超过检测预算时稳定排序，超出时按置信度从索引堆取框，同分按输入顺序处理。被抑制的框不占预算。`postprocess.cpp` 只为掩膜预算内的实例合成掩膜，尺寸相同时省去插值和中间复制。
 
 场地识别由 `vision/field/opencv/score.cpp` 评估候选区，按列分批投影近墙采样点，遇到非墙区域或画外点就停止该列。通过评分后，`split.cpp` 在鸟瞰图中检测黑色分隔带。跟踪由 `tracking/tracking.cpp` 按类别管理轨迹。OC-SORT 的 `Overlap.cpp` 负责框重叠计算，`Association.cpp` 结合运动方向分配检测与轨迹。
 
-搜索时，`tracking/selector.cpp` 先复核锁定 ID 的资格、蓝块间隙和代价。安全锁定或短暂丢失时跳过其他候选的拥挤度计算，只有无锁或解锁后才对全部候选评分。邻块评分更高时保持原目标，丢失前两帧不发旧坐标，第三帧仍未找回才重新选择。蓝块挡路、资格变化或任务状态切换时立即解锁。换 ID 后重新累计对准帧，避免把两个目标的观测合并成一次确认。
+选块器与控制器共用相机内外参、夹口几何和抓取参考点。`tracking/selector.cpp` 将本帧轨迹投到物块中心平面，预测从对准到进爪结束期间哪些邻块会进入夹口。中心越过画面下沿但仍部分可见的邻块也参与判断，不能作为伺服目标。`cargo::pickupRejection` 同时用于预测和闭爪后验收。首抓混夹、橙块不独占或绿黑超容量时排除该候选。蓝块首次出现即检查接近路线和预计闭爪图像窗口，无需等 OC-SORT 确认。
 
-闭爪后，`rules/roi_confirmation.hpp` 只统计验收期限内、新鲜且来自分割任务的帧。帧序号允许回绕，重复、倒退及无效帧不占票数。到达超时点先进入误夹恢复，迟到的票不能触发投放。ROI 票数按投放侧和补给件数分别累计。
+在合规候选中，比较车体实际移动距离、夹口内的邻块间距和置信度加权分值。分值折算的收益最多一个夹口纵深。锁定后逐帧复核可夹性，不因相邻高分块突然出现而来回切换。失去资格时当帧重选，单纯遮挡时等待两帧且不发旧框。换 ID 后重新累计对准帧，伺服时限不会因切换目标而反复延长。
+
+抓取伺服用车体系位置差乘 `control.servo_kp_cargo` 得到平移速度。横差大时先横移，再平滑加入前进速度。接近物块和半区时按同向轮速与延迟预留制动距离，坡前视觉投放和直退不做轮速补偿。
+
+抓取前伺服超时保留返程闭爪事务。首趟未定位时转向重搜，已定位时沿下一巡查方向向堆外多留一段视距，取相机反投影夹取目标点的前向距离。普通巡查和返程距离保持不变。若换位期间定位失效或超过一轮伺服时限，转为原地转向。只有实际抓取失败才开爪、退让并累计失败次数。
+
+闭爪后，`rules/roi_confirmation.hpp` 只统计验收期限内、新鲜且来自分割任务的帧。帧序号允许回绕，重复、倒退及无效帧不占票数。到达超时点先进入误夹恢复，迟到的票不能触发投放。ROI 票数按投放侧和补给件数分别累计。块心在夹区外侧、检测框仍压住夹口的绿黑块仅用于判定超载，不能增加交付件数。
 
 `rules/roi_verifier.hpp` 负责单帧判定。目标块（绿/黑/橙）必须同时在归一化像素窗口内，并满足相机投影到车体系后的物理夹区（前向 0.08–0.20 m、横向半宽 0.045 m）；蓝块和未知类仍按像素窗口中心或 25% 交叠判定。目标和场地的多帧确认也按新观测计票。
 
 首趟运送切到场地视觉。IMU 引导车头转向己方，进入搜索扇区后只要目标半区可见，就同时转向和平移。只看到整框时先向它靠近，看到目标半区立即切换。未见目标时在己方朝向左右各 45° 内扫描，IMU 未就绪时按出发区方向慢转。
 
-远边两端点反投影到地面后给出偏航角。`CameraProjection::dockOffset` 把实测中心和标定中心投影到地面，将标定向量旋转到当前车体系，再相减得到车心到停靠点的位移。平移速度按距离调节并沿同一方向限速。半区中心和朝向连续达标后才启用场地里程计，首次对准前不按超时盲推。
+若外框拟合角点明显偏离本帧轮廓并向内收缩，直接拒绝该候选。远边两端点反投影到地面后给出偏航角。射线未落地或远边退化时丢弃该观测。`CameraProjection::dockOffset` 把实测中心和标定中心投影到地面，将标定向量旋转到当前车体系，再相减得到车心到停靠点的位移。平移速度按距离调节并沿同一方向限速。半区中心和朝向连续达标后才启用场地里程计，首次对准前不按超时盲推。
 
-后续运送使用校准后的里程计直接前往目标半区。开启蓝块避让时，沿途用分割结果规划至多一次侧移和越过，到停靠点后切场地视觉并等新帧。本趟绕过蓝块、首次访问该侧或画面显示偏差时先视觉对准，其他复访沿用直接盲推。
+后续运送使用校准后的里程计直接前往目标半区。开启蓝块避让时，分割断流会停车等待新帧。沿途用分割结果规划至多一次侧移和越过，到停靠点后切场地视觉并等新帧。每趟都要视觉确认半区中心和车身平行度。复访时只看见整框就按整框纠偏，超时短退后重新导航，不能跳过检查。投放时按当前半区中心相对目标的地面位移逐帧降速，车身偏斜时暂停前进，丢失半区时停车。只有投放位置、平行度和角速度连续达标才能开爪。超时仍持货，拉开视距重新定位。退坡时保持最终确认的车身航向。
 
-投放后沿车身纵轴直退。只要同侧半区可见，就用该半区停靠点减去当前车心到停靠点的位移，得到实际车心坐标，无需横移回整框。仅整框可见时沿用整框对准。两种观测分别确认，切换时重置计数，超时不更新里程计。默认保留 IMU 航向，开启 `drop.realign_update_yaw` 后才用视觉更新航向。复位完成后直接返回物块堆附近的搜索点。
+投放后沿车身纵轴直退。优先用同侧半区，其次用整框，以对应停靠点减去当前车心到停靠点的位移，得到实际车心坐标。只允许原地纠偏，丢框时停车等候，复位最多使用场地等帧时间与对准时限中较短的一项。两种观测分别确认，切换时重置计数，超时不更新里程计。默认保留 IMU 航向，开启 `drop.realign_update_yaw` 后才用视觉更新航向。复位完成后直接返回物块堆附近的搜索点。
 
-暂停只把对外状态切到 `IDLE`，保留原状态、子步骤、ROI 票数和在途夹爪回执；恢复时继续缓存阶段计时并保持总比赛时钟。空闲时暂停会取消本次自动启动；重复暂停不覆盖恢复状态。`FAULT_RECOVERY` 中拒绝暂停，软件故障锁存必须先清除，遥控通道不经过状态机。
+暂停只把对外状态切到 `IDLE`，保留原状态、子步骤、ROI 票数和在途夹爪回执，恢复时从暂停前的阶段计时继续。空闲时暂停会取消本次自动启动；重复暂停不覆盖恢复状态。`FAULT_RECOVERY` 中拒绝暂停，软件故障锁存必须先清除，遥控通道不经过状态机。
 
 ```mermaid
 stateDiagram-v2
@@ -81,12 +93,11 @@ stateDiagram-v2
   CONFIRM_CARGO_ROI --> NAV_TO_SAFE_ZONE: ROI passed
   CONFIRM_CARGO_ROI --> ROI_FAIL_RECOVERY: ROI failed or timeout
   ROI_FAIL_RECOVERY --> SEARCH_AND_SERVO_CARGO: open, retreat, close
-  NAV_TO_SAFE_ZONE --> ALIGN_SAFE_HALF_ZONE: first visit, detour or visible offset
-  NAV_TO_SAFE_ZONE --> BLIND_PUSH_RELEASE_RETREAT: repeat without visible offset
-  ALIGN_SAFE_HALF_ZONE --> BLIND_PUSH_RELEASE_RETREAT: first visual fix or subsequent alignment
-  BLIND_PUSH_RELEASE_RETREAT --> POST_DROP_REALIGN_ODOM: push, open, retreat
-  POST_DROP_REALIGN_ODOM --> RETURN_TO_CENTER: realigned or timed out, trips remain
-  POST_DROP_REALIGN_ODOM --> MISSION_COMPLETE: delivery cap reached
+  NAV_TO_SAFE_ZONE --> ALIGN_SAFE_HALF_ZONE: fresh field observation
+  ALIGN_SAFE_HALF_ZONE --> VISUAL_RELEASE_RETREAT: first visual fix or subsequent alignment
+  VISUAL_RELEASE_RETREAT --> POST_DROP_REALIGN_ODOM: visual approach, open, retreat
+  VISUAL_RELEASE_RETREAT --> NAV_TO_SAFE_ZONE: release_reacquire
+  POST_DROP_REALIGN_ODOM --> RETURN_TO_CENTER: realigned or timed out
   RETURN_TO_CENTER --> SEARCH_AND_SERVO_CARGO: back near center
   FAULT_RECOVERY --> NAV_TO_SAFE_ZONE: recovered while holding
   FAULT_RECOVERY --> RETURN_TO_CENTER: calibrated and empty
@@ -105,23 +116,21 @@ stateDiagram-v2
 
 默认从 `left_red` 自动开始。配置编译器按 `arena.departure_zones` 确定起点，按 `arena.safe_zones` 确定停靠位和半区偏移。`match.safe_zone: auto` 使用起点指定的颜色，手选 `red` 或 `blue` 会同步更新视觉内场颜色、导航和控制台。起点指向物块堆的向量决定初始航向和自动直行时长。每区均可覆盖速度或时长，详见[部署与调参指南](deployment_and_tuning.md)。
 
-紫色安全区是 660×360 mm 的框（`vision.field_w_m` 0.66、`vision.field_h_m` 0.36）。沿纵轴，坡道唇 ±1.14 m，内侧地面 ±1.17 m 至 ±1.47 m，唇到墙 ±1.50 m 的深度是 360 mm。接近停靠 ±0.80 m，在开阔地面、坡道外。`BLIND_PUSH_RELEASE_RETREAT` 以 `drop.blind_push_speed_mps` 0.25 推 `drop.blind_push_duration_s` 1.00 s，名义行程 0.25 m。从 `|x|=0.80` 起到 `|x|=1.05`，车体中心距坡道唇的名义余量为 0.09 m。随后 0.25 m/s 退 1.10 s，即 0.275 m，退过停靠点，再做 `POST_DROP_REALIGN_ODOM`。
+紫色安全区是 660×360 mm 的框（`vision.field_w_m` 0.66、`vision.field_h_m` 0.36）。沿纵轴，坡道唇 ±1.14 m，内侧地面 ±1.17 m 至 ±1.47 m，唇到墙 ±1.50 m 的深度是 360 mm。接近停靠 ±0.80 m，在开阔地面、坡道外。`VISUAL_RELEASE_RETREAT` 按 `drop.release_advance_m` 0.25 m 计算半区目标投影，前进速度上限 `drop.release_speed_mps` 为 0.25 m/s。从 `|x|=0.80` 起到 `|x|=1.05`，车体中心距坡道唇的名义余量为 0.09 m。随后 0.25 m/s 退 1.10 s，即 0.275 m，退过停靠点，再做 `POST_DROP_REALIGN_ODOM`。
 
-对方安全区地理围栏由 `clampArenaGoal` 加在导航目标上。目标先被夹进 `arena.arena_half_extent_m`（1.35 m）的正方形。`arena.avoid_opponent_safe_zone` 为 true 时再挡对方安全区：己方停靠 x 为负（红）时，不把目标放进 `x>0.85` 且 `|y|<0.50`；己方停靠 x 为正（蓝）时，不把目标放进 `x<-0.85` 且 `|y|<0.50`。0.85 与 0.50 是状态机常数，不是 yaml 键。己方仍停在 ±0.80 m，盲推向己方坡道唇。
+对方安全区地理围栏由 `clampArenaGoal` 加在导航目标上。目标先被夹进 `arena.arena_half_extent_m`（1.35 m）的正方形。`arena.avoid_opponent_safe_zone` 为 true 时再挡对方安全区：己方停靠 x 为负（红）时，不把目标放进 `x>0.85` 且 `|y|<0.50`；己方停靠 x 为正（蓝）时，不把目标放进 `x<-0.85` 且 `|y|<0.50`。0.85 与 0.50 是状态机常数，不是 yaml 键。己方仍停在 ±0.80 m，再根据半区视觉接近投放点。
 
 物块堆在 `[0.00, 0.00]`，`center_search_standoff_m` 为 0.28。`SCATTER_PILE` 在 scatter 开启时原地转 360°，`wz` 2.00 rad/s，`vx` 0，超时 5 s，然后进入搜索。夹爪每次尝试等待 `gripper.wait_timeout_s` 2.5 s，失败后补发一次。
 
-## 5. 比赛限额与配置编译
+## 5. 连续搬运与配置编译
 
-三个上限不要混用：
+默认启动后持续执行找块、夹取、运送、投放、复位和返程。没有可夹目标时继续搜索。累计件数仅用于显示和统计，时间、投放件数和趟数均不触发任务结束。`MissionStatus` 保留空号 13，`FAULT_RECOVERY` 仍为 14。
 
-- `max_targets_per_trip` = 3：单趟最多携带件数。`CONFIRM_CARGO_ROI` 按这一上限拒绝超载。
-- `max_supply_count` = 12：赛季补给 / 拾取预算，跨趟累计，不是单趟件数。
-- `max_total_deliveries` = 16：整场成功投放件数。`CONFIRM_CARGO_ROI` 在验收时按剩余总额拒绝超限，绿色和黑色按件、单独投放橙色计一件。达到后 `POST_DROP_REALIGN_ODOM` 进入 `MISSION_COMPLETE`，不再 `RETURN_TO_CENTER`。
+`match.max_targets_per_trip` 默认限制单爪绿黑合计最多 3 件。首抓默认恰好一块绿，关闭 `match.first_trip_single_green` 后首抓也只能是绿块。后续绿黑送左侧，橙色单独送右侧。蓝块和未知类别不能随车投放。每次闭爪均须通过新帧验收。
 
-`first_trip_single_green` 为 true 时，首趟必须恰好一块绿；为 false 时首趟只要求至少一块绿且不能夹黑/橙，仍受单趟和总件数配额约束。`operator_clear_required` 为 false 时，启动夹爪连续失败两次会降级出发，软件锁存故障在健康保持 0.5 s 后自动恢复；为 true 时必须先清除锁存。`ClearFault` 只在 `FAULT_RECOVERY` 中接受，空闲时发送不会预存。启动夹爪失败后的第一次抓取会先确认张开。`match_duration_s` 为 180.0：离开 `IDLE` 后的 180 s 比赛时钟，到时直接 `MISSION_COMPLETE`。时钟、单趟件数、拾取预算、投放总件数是四件不同的事。
+启动夹爪失败会进入故障状态。`operator_clear_required` 为真时必须先清除软件锁存，健康保持 0.5 秒后才能恢复。`ClearFault` 只在故障状态接受。急停仍须显式解除。
 
-配置文件是 `Jetson/src/omni_system/config/robot.yaml`。`omni_system.config_loader` 在环境装有 PyYAML 时使用 `yaml.safe_load`；没有 PyYAML 时退回最小解析器，只接受缩进映射和一维 `[标量]` 列表。`schema.json` 校验包含 `match.safe_zone`、`arena.safe_zones.{red,blue}.safe_zone_standoff_xy_yaw_deg` 在内的必填项。`compile_node_params` 发给 `mission_node` 的 ROS 参数名包括 `max_targets_per_trip`、`operator_clear_required`、`match_duration_s`、`arena_half_extent_m`、`avoid_opponent_safe_zone`、`gripper_wait_timeout_s`，发给 `chassis_node` 的参数包含 `min_linear_mps`、`min_wz_rad_s`、`max_jerk_linear_mps3`、`max_jerk_wz_rad_s3` 等平滑与防静摩擦参数。
+`omni_system.config_loader` 使用 PyYAML 读取 `robot.yaml` 和 `robot_advanced.yaml`，依照 `schema.json` 校验并向跟踪和任务节点下发同一组几何参数。旧配置迁移见[部署指南](deployment_and_tuning.md)。
 
 ## 6. 闭环运行边界
 
@@ -129,4 +138,4 @@ stateDiagram-v2
 
 包为 `omni_interfaces`、`omni_perception`、`omni_control`、`omni_system`、`omni_recorder`。Launch 入口为 `Jetson/src/omni_system/launch/bringup.launch.py`。
 
-无下位机时，Linux（WSL2 或 Jetson）在仓库根目录用 `tools/protocol/mock_stm32_chassis.py` 的 pty 把串口闭环接上：模拟器按 100 Hz 积分三轮全向里程计并回夹爪，`serial_device` 指向该从设备。Windows 没有 pty，只做内存环回自检。场地与限额是否按上面的数编译进节点，在仓库根目录执行 `python Jetson/src/omni_system/test/test_system_config.py`，期望输出 `test_system_config PASSED`。
+无下位机时，Linux（WSL2 或 Jetson）在仓库根目录用 `tools/protocol/mock_stm32_chassis.py` 的 pty 把串口闭环接上：模拟器按 100 Hz 积分三轮全向里程计并回夹爪，`serial_device` 指向该从设备。Windows 没有 pty，只做内存环回自检。场地与单爪容量是否按上面的数编译进节点，在仓库根目录执行 `python Jetson/src/omni_system/test/test_system_config.py`，期望输出 `test_system_config PASSED`。

@@ -29,6 +29,7 @@ vision_static_library(vision_field
   vision/field/opencv/score.cpp
   vision/field/opencv/split.cpp)
 vision_core_target(vision_field)
+target_include_directories(vision_field PUBLIC ${omni_interfaces_INCLUDE_DIRS})
 target_link_libraries(vision_field PUBLIC ${OpenCV_LIBS})
 add_subdirectory(vision/field/cuda)
 

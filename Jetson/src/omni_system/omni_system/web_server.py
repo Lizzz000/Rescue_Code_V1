@@ -11,7 +11,21 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from omni_system.teleop_state import DriveMode
+
 MAX_POST_BYTES = 65536
+PREVIEW_LEASE_S = 2.0
+PREVIEW_MAX_AGE_S = 1.0
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _optional_number(data: dict, key: str, default: float) -> float:
@@ -26,9 +40,9 @@ def _optional_number(data: dict, key: str, default: float) -> float:
     return num
 
 
-def _optional_int(data: dict, key: str, default: int, min_val: int, max_val: int) -> int:
+def _required_int(data: dict, key: str, min_val: int, max_val: int) -> int:
     if key not in data:
-        return default
+        raise ValueError(f'{key} is required')
     value = data[key]
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f'{key} must be an integer')
@@ -51,13 +65,17 @@ class ConsoleWebServer:
         port: int = 8092,
         gripper_open_deg: float = 0.0,
         gripper_close_deg: float = -50.0,
+        teleop_profile: bool = False,
     ) -> None:
         self.teleop_state = teleop_state
+        self._teleop_profile = teleop_profile
         self.web_root = Path(web_root)
         self._preview_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
         self._actions: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self._latest_jpeg: bytes = b''
+        self._preview_requested_at = float('-inf')
+        self._preview_received_at = float('-inf')
         self.telemetry: dict = {
             'link_online': False,
             'battery_v': 0.0,
@@ -66,12 +84,12 @@ class ConsoleWebServer:
             'gripper_close_deg': float(gripper_close_deg),
             'watchdog_latched': False,
             'motor_fault': False,
-            'drive_mode': 2,
+            'drive_mode': int(DriveMode.DISABLED),
+            'manual_enabled': False,
             'active_source': 0,
             'vision_task': 'seg',
             'mission_state': 'IDLE',
             'delivered': 0,
-            'has_preview': False,
             'last_action_error': '',
             'lifecycle': {'all_active': False, 'nodes': [], 'last_event': ''},
             'odom': {'x': 0.0, 'y': 0.0, 'yaw': 0.0},
@@ -83,11 +101,35 @@ class ConsoleWebServer:
     def port(self) -> int:
         return int(self._server.server_address[1])
 
+    def preview_requested(self) -> bool:
+        with self._preview_lock:
+            now = time.monotonic()
+            if now - self._preview_requested_at < PREVIEW_LEASE_S:
+                return True
+            self._latest_jpeg = b''
+            return False
+
     def update_preview_jpeg(self, data: bytes) -> None:
         with self._preview_lock:
-            self._latest_jpeg = data
-        if data:
-            self.update_telemetry({'has_preview': True})
+            now = time.monotonic()
+            if now - self._preview_requested_at < PREVIEW_LEASE_S:
+                self._latest_jpeg = data
+                self._preview_received_at = now
+
+    def request_preview(self) -> bytes:
+        with self._preview_lock:
+            now = time.monotonic()
+            # 重新打开页面时，等待新的相机帧。
+            if now - self._preview_requested_at >= PREVIEW_LEASE_S:
+                self._latest_jpeg = b''
+            self._preview_requested_at = now
+            return self._fresh_preview(now)
+
+    def _fresh_preview(self, now: float) -> bytes:
+        # 调用方持有 _preview_lock。
+        if now - self._preview_received_at >= PREVIEW_MAX_AGE_S:
+            self._latest_jpeg = b''
+        return self._latest_jpeg
 
     _NESTED_DICTS = ('odom', 'lifecycle', 'arena_pose', 'field')
 
@@ -100,6 +142,18 @@ class ConsoleWebServer:
                     self.telemetry[key] = list(value)
                 else:
                     self.telemetry[key] = value
+            if 'drive_mode' in patch or 'link_online' in patch:
+                # 纯遥控档没有任务节点。自动搬运时必须由底盘确认接管后才能调试。
+                mode = self.telemetry['drive_mode']
+                enabled = self.telemetry['link_online'] and (
+                    mode == DriveMode.TELEOP_ONLY or (self._teleop_profile and mode == DriveMode.AUTO))
+                if not enabled and self.telemetry['manual_enabled']:
+                    self.teleop_state.release(time.monotonic())
+                self.telemetry['manual_enabled'] = enabled
+
+    def manual_enabled(self) -> bool:
+        with self._telemetry_lock:
+            return self.telemetry['manual_enabled']
 
     def snapshot_telemetry(self) -> dict:
         with self._telemetry_lock:
@@ -109,15 +163,21 @@ class ConsoleWebServer:
                     snap[nested] = dict(snap[nested])
             if isinstance(snap.get('recent_steps'), list):
                 snap['recent_steps'] = list(snap['recent_steps'])
-            return snap
+        with self._preview_lock:
+            snap['has_preview'] = bool(self._fresh_preview(time.monotonic()))
+        return snap
 
     def poll_actions(self) -> list[tuple[str, Any]]:
         items: list[tuple[str, Any]] = []
         while True:
             try:
-                items.append(self._actions.get_nowait())
+                item = self._actions.get_nowait()
             except queue.Empty:
                 return items
+            # 请求入队后，底盘可能已切回自动或急停。
+            if item[0] == 'gripper' and not self.manual_enabled():
+                continue
+            items.append(item)
 
     def start(self) -> None:
         self._thread.start()
@@ -134,7 +194,7 @@ class ConsoleWebServer:
                 return
 
             def _send_json(self, code: int, payload: dict) -> None:
-                body = json.dumps(payload).encode('utf-8')
+                body = json.dumps(_json_safe(payload), allow_nan=False).encode('utf-8')
                 self.send_response(code)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
@@ -167,13 +227,14 @@ class ConsoleWebServer:
                 elif path == '/api/status':
                     self._send_json(200, parent.snapshot_telemetry())
                 elif path == '/api/preview.jpg':
-                    with parent._preview_lock:
-                        jpg = parent._latest_jpeg
+                    jpg = parent.request_preview()
                     if not jpg:
                         self.send_response(204)
+                        self.send_header('Cache-Control', 'no-store')
                         self.end_headers()
                         return
                     self.send_response(200)
+                    self.send_header('Cache-Control', 'no-store')
                     self.send_header('Content-Type', 'image/jpeg')
                     self.send_header('Content-Length', str(len(jpg)))
                     self.end_headers()
@@ -192,39 +253,50 @@ class ConsoleWebServer:
                 now = time.monotonic()
                 try:
                     if path == '/api/teleop':
-                        cmd = parent.teleop_state.set_command(
-                            _optional_number(data, 'vx', 0.0),
-                            _optional_number(data, 'vy', 0.0),
-                            _optional_number(data, 'wz', 0.0),
-                            now,
-                        )
+                        vx = _optional_number(data, 'vx', 0.0)
+                        vy = _optional_number(data, 'vy', 0.0)
+                        wz = _optional_number(data, 'wz', 0.0)
+                        with parent._telemetry_lock:
+                            if not parent.telemetry['manual_enabled']:
+                                raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
+                            cmd = parent.teleop_state.set_command(vx, vy, wz, now)
                         self._send_json(200, {'ok': True, 'vx': cmd.vx, 'vy': cmd.vy, 'wz': cmd.wz})
                     elif path == '/api/release':
                         parent.teleop_state.release(now)
                         self._send_json(200, {'ok': True})
                     elif path == '/api/drive_mode':
-                        mode = _optional_int(data, 'mode', 2, 0, 3)
+                        mode = _required_int(data, 'mode', 0, 3)
+                        if mode == DriveMode.ESTOP:
+                            parent.teleop_state.release(now)
                         parent._actions.put(('drive_mode', mode))
                         self._send_json(200, {'ok': True})
+                    elif path == '/api/clear_estop':
+                        parent.teleop_state.release(now)
+                        parent._actions.put(('clear_estop', None))
+                        self._send_json(200, {'ok': True})
                     elif path == '/api/gripper':
-                        action = _optional_int(data, 'action', 1, 0, 3)
+                        action = _required_int(data, 'action', 0, 3)
                         target_deg = _optional_number(data, 'target_deg', 0.0)
+                        if not parent.manual_enabled():
+                            raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
                         parent._actions.put(('gripper', (action, target_deg)))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/clear_watchdog':
                         parent._actions.put(('clear_watchdog', None))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/mission':
-                        cmd = _optional_int(data, 'command', 1, 1, 4)
+                        cmd = _required_int(data, 'command', 1, 4)
                         parent._actions.put(('mission', cmd))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/lifecycle':
-                        cmd = _optional_int(data, 'command', 1, 1, 3)
+                        cmd = _required_int(data, 'command', 1, 3)
                         target = str(data.get('target_node', '')).strip()
                         parent._actions.put(('lifecycle', (cmd, target)))
                         self._send_json(200, {'ok': True})
                     else:
                         self._send_json(404, {'error': 'not found'})
+                except PermissionError as exc:
+                    self._send_json(409, {'error': str(exc)})
                 except (TypeError, ValueError) as exc:
                     self._send_json(400, {'error': str(exc)})
 

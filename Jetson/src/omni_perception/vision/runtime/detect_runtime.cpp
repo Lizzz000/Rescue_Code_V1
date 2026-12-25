@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "runtime/detect_runtime.hpp"
-#include "yolo/yolo.hpp"
+#include "yolo/backend_error.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -128,43 +128,12 @@ void DetectRuntime::clearPendingFrames()
   result_slot_.clear();
 }
 
-std::shared_ptr<void> DetectRuntime::trackNvmm(std::shared_ptr<void> raw)
-{
-  if (!raw) {return {};}
-  {
-    std::lock_guard<std::mutex> lock(nvmm_mutex_);
-    ++active_nvmm_;
-  }
-  struct Releaser
-  {
-    DetectRuntime * owner;
-    std::shared_ptr<void> surface;
-    ~Releaser()
-    {
-      surface.reset();
-      std::lock_guard<std::mutex> lock(owner->nvmm_mutex_);
-      if (owner->active_nvmm_ > 0 && --owner->active_nvmm_ == 0) {
-        owner->nvmm_cv_.notify_all();
-      }
-    }
-  };
-  auto holder = std::make_shared<Releaser>(Releaser{this, std::move(raw)});
-  return std::shared_ptr<void>(holder, holder->surface.get());
-}
-
-void DetectRuntime::waitNvmmIdle()
-{
-  std::unique_lock<std::mutex> lock(nvmm_mutex_);
-  nvmm_cv_.wait(lock, [this] {return active_nvmm_ == 0;});
-}
-
 void DetectRuntime::start(bool raw_enabled)
 {
   workers_.rethrowIfFailed();
   inference_slot_.reopen();
   raw_slot_.reopen();
   result_slot_.reopen();
-  raw_limiter_.reset();
   if (camera_) {camera_->clearStop();}
   // 启动失败也先唤醒并回收已启动线程，再关闭相机并向上抛出。
   std::vector<WorkerGroup::Task> tasks{
@@ -184,7 +153,7 @@ void DetectRuntime::stop()
   // 摄像头由采集线程独占；先回收线程并释放队列里残留的 NVMM 表面，再关闭管线。
   // 已进入的同步 open/read 仍须由后端返回，唤醒邮箱和重试等待不等于能强行中断驱动调用。
   clearPendingFrames();
-  waitNvmmIdle();
+  nvmm_.waitIdle();
   if (camera_) {camera_->close();}
 }
 
@@ -204,6 +173,8 @@ void DetectRuntime::wakeWaiters()
 void DetectRuntime::captureLoop()
 {
   int consecutive_failures = 0;
+  FrameRateLimiter raw_limiter;
+  std::uint64_t raw_generation = 0;
 
   while (workers_.running()) {
     if (!camera_->isOpen()) {
@@ -220,11 +191,20 @@ void DetectRuntime::captureLoop()
       ports_.log(Log::Info, "camera open: " + camera_->description());
       logLetterboxScale();
       consecutive_failures = 0;
+      raw_limiter.reset();
     }
 
     CameraFrame camera_frame;
     if (!workers_.running()) {break;}
-    const bool received = camera_->read(camera_frame);
+    // 原图独立限帧，避免低帧率订阅触发每张 NVMM 的 CPU 读回。
+    const auto generation = stage_.generation();
+    if (raw_generation != generation) {
+      raw_limiter.reset();
+      raw_generation = generation;
+    }
+    const bool raw = ports_.wants_raw() &&
+      raw_limiter.allow(std::chrono::steady_clock::now(), raw_max_fps_);
+    const bool received = camera_->read(camera_frame, raw || !segActive());
     if (!workers_.running()) {break;}
     if (!received) {
       if (!camera_->lastError().empty()) {
@@ -237,7 +217,7 @@ void DetectRuntime::captureLoop()
             clearPendingFrames();
           });
         // 等推理线程放开全部在途旧表面之后，再把管线拉到 NULL。
-        waitNvmmIdle();
+        nvmm_.waitIdle();
         camera_->close();
         camera_reopens_.fetch_add(1);
         consecutive_failures = 0;
@@ -249,15 +229,8 @@ void DetectRuntime::captureLoop()
     }
     consecutive_failures = 0;
 
-    auto frame = std::make_shared<DetectFrame>();
-    frame->image = std::move(camera_frame.image);
-    auto inf = std::make_shared<InferenceFrame>();
-    inf->frame = frame;
-    if (segActive() && camera_frame.nvmm) {
-      inf->nvmm = trackNvmm(std::move(camera_frame.nvmm));
-    } else {
-      camera_frame.nvmm.reset();
-    }
+    DetectFrame frame;
+    frame.image = std::move(camera_frame.image);
     // 用 camera_frame.at 的 steady_clock 间隔回推 ROS 源时间；该时刻由各后端定义，不是曝光时间。
     // 只扣除该时刻之后的耗时，GStreamer 管线内解码不计入；无法回推时沿用当前 ROS 时间。
     {
@@ -265,22 +238,27 @@ void DetectRuntime::captureLoop()
       const auto decode_delay = std::chrono::steady_clock::now() - camera_frame.at;
       const auto delay_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(decode_delay).count();
-      frame->stamp_ns = (camera_frame.at.time_since_epoch().count() != 0 && delay_ns > 0 &&
+      frame.stamp_ns = (camera_frame.at.time_since_epoch().count() != 0 && delay_ns > 0 &&
         delay_ns < stamp_now) ?
         stamp_now - delay_ns : stamp_now;
     }
-    frame->sequence = sequence_++;
-    frame->camera_session = stage_.cameraSession();
+    frame.sequence = sequence_++;
+    frame.camera_session = stage_.cameraSession();
     captured_frames_.fetch_add(1);
 
     // 两个最新值邮箱共享只读帧；各自覆盖未消费帧，图像、源时间与相机会话始终随帧交接。
     // 阶段检查、赋代次与入槽同持采集锁，防止切阶段清槽后旧帧重新入槽。
-    stage_.capture(frame->stamp_ns, [&](std::uint64_t generation) {
-        frame->generation = generation;
-        if (ports_.wants_raw()) {
-          raw_slot_.set(frame);
+    stage_.capture(frame.stamp_ns, [&](std::uint64_t admitted_generation) {
+        // read() 可能跨越 seg → field 切换，纯 NVMM 帧不能交给场地识别。
+        const bool segmentation = segActive();
+        if (!segmentation && frame.image.empty()) {return;}
+        frame.generation = admitted_generation;
+        auto surface = segmentation ? std::move(camera_frame.nvmm) : nullptr;
+        if (raw) {
+          raw_slot_.set(std::make_shared<DetectFrame>(frame));
         }
-        inference_slot_.set(std::move(inf));
+        inference_slot_.set(std::make_shared<InferenceFrame>(
+          std::move(frame), nvmm_, std::move(surface)));
       });
   }
 }
@@ -294,17 +272,17 @@ void DetectRuntime::inferenceLoop()
   while (workers_.running()) {
     auto item = inference_slot_.take();
     if (!item) {break;}
-    auto nvmm = std::move(item->nvmm);
-    const auto & frame = item->frame;
+    CompletedFrame completed{std::move(item->frame), SegRun{}};
+    auto & frame = completed.frame;
     const int active = stage_.active();
-    if ((active != 1 && active != 2) || !frameIsCurrent(*frame, active)) {continue;}
+    if ((active != 1 && active != 2) || !frameIsCurrent(frame, active)) {continue;}
 
     // 代次变化时标记场地需复位，在下一张场地帧到来时与尺寸变化走同一个入口。
-    if (seen_generation != frame->generation || seen_camera_session != frame->camera_session) {
+    if (seen_generation != frame.generation || seen_camera_session != frame.camera_session) {
       limits[0].reset();
       limits[1].reset();
-      seen_generation = frame->generation;
-      seen_camera_session = frame->camera_session;
+      seen_generation = frame.generation;
+      seen_camera_session = frame.camera_session;
       field_frame_size = {};
     }
 
@@ -316,31 +294,46 @@ void DetectRuntime::inferenceLoop()
       continue;
     }
 
-    CompletedFrame completed{frame, SegRun{}};
+    // 预览只消耗已准入推理帧的额度，避免和相机采样、推理节流错相。
+    frame.preview = ports_.take_preview();
+    if (segmentation && frame.image.empty() && (frame.preview || ports_.wants_processed())) {
+      std::string error;
+      try {
+        if (!vision_camera::copyNvmmBgr(item->nvmm.get(), frame.image, error)) {
+          ports_.log(Log::ReadFailed, error);
+        }
+      } catch (const cv::Exception & e) {
+        frame.image.release();
+        ports_.log(Log::ReadFailed, e.what());
+      }
+      // 可选图像读回失败不应吞掉 NVMM 检测框和标签掩膜。
+      if (frame.image.empty()) {frame.preview = false;}
+    }
     try {
       if (segmentation) {
-        if (!frameIsCurrent(*frame, active)) {continue;}
-        completed.result = detector_->segment(frame->image, ports_.wants_mask(), nvmm.get());
-        nvmm.reset();
+        if (!frameIsCurrent(frame, active)) {continue;}
+        // 返回和异常展开都在这里归还表面，结果发布只持有 BGR。
+        const auto input = std::move(item);
+        completed.result = detector_->segment(input->nvmm.get(), ports_.wants_mask());
       } else {
-        nvmm.reset();
-        if (field_frame_size != frame->image.size()) {
+        item.reset();
+        if (field_frame_size != frame.image.size()) {
           detector_->resetField();
-          field_frame_size = frame->image.size();
+          field_frame_size = frame.image.size();
         }
-        completed.result = detector_->field(frame->image);
+        completed.result = detector_->field(frame.image);
       }
     } catch (const vision::BackendError &) {
       throw;  // 后端失败由 WorkerGroup 关闭会话，禁止在损坏的 GPU 状态上继续交付。
     } catch (const std::exception & error) {
       ports_.log(Log::InferenceFailed, std::string(segmentation ? "seg" : "field") +
-        " frame " + std::to_string(frame->sequence) + " failed: " + error.what());
+        " frame " + std::to_string(frame.sequence) + " failed: " + error.what());
       // 这一帧改发空结果，下游不必一直拿着上一条有效目标。
       if (segmentation) {completed.result.emplace<SegRun>();}
       else {completed.result.emplace<FieldResult>();}
     }
     // 后端可能跨越阶段切换；先丢弃过期结果，最终 ROS 发布仍用同一把锁复核。
-    if (frameIsCurrent(*frame, active)) {
+    if (frameIsCurrent(frame, active)) {
       result_slot_.set(std::make_shared<CompletedFrame>(std::move(completed)));
     }
   }
@@ -351,7 +344,7 @@ void DetectRuntime::resultLoop()
   while (workers_.running()) {
     auto completed = result_slot_.take();
     if (!completed) {break;}
-    const auto & frame = *completed->frame;
+    const auto & frame = completed->frame;
     try {
       if (const auto * seg = std::get_if<SegRun>(&completed->result)) {
         if (frameIsCurrent(frame, 1) && ports_.publish_seg(frame, *seg)) {
@@ -375,19 +368,11 @@ void DetectRuntime::resultLoop()
 
 void DetectRuntime::rawLoop()
 {
-  std::uint64_t generation = 0, session = 0;
   while (workers_.running()) {
     auto frame = raw_slot_.take();
     if (!frame) {break;}
-    if (generation != frame->generation || session != frame->camera_session) {
-      raw_limiter_.reset();
-      generation = frame->generation;
-      session = frame->camera_session;
-    }
     try {
-      if (ports_.wants_raw() && frameIsCurrent(*frame, 0) &&
-        raw_limiter_.allow(std::chrono::steady_clock::now(), raw_max_fps_))
-      {
+      if (ports_.wants_raw() && frameIsCurrent(*frame, 0)) {
         ports_.publish_raw(*frame);
       }
     } catch (const std::exception & error) {

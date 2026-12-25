@@ -4,7 +4,7 @@
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: Apache-2.0
 // UVC 相机取流封装（V4L2 或 GStreamer/NVDEC）：按配置协商格式与尺寸、探测首帧，read() 返回独占的帧。
-// 自动管线、V4L2 与 file 交付 BGR；自定义 pipeline 必须输出 BGR，逐帧核验 caps 后才允许交付。
+// 自动管线交付 NVMM 并按需转 BGR；V4L2、file 和自定义管线交付 BGR。
 //       另有 file 后端：把图片或视频当作相机循环播放，可在无摄像头的板端验证处理链路。
 // 协商顺序为像素格式→尺寸→帧率，避免驱动在未压缩格式下因带宽不足退回低分辨率。
 // read() 每次取到新的 Mat；仅外部内存或后端仍引用的像素需要克隆，防止下一帧覆盖已交付图像。
@@ -60,9 +60,9 @@ struct CameraConfig
 
 struct CameraFrame
 {
-  cv::Mat image;  ///< BGR，本帧独占（必要时 read() 内部已 clone），可以安全长期持有
+  cv::Mat image;  ///< 独占 BGR，纯 NVMM 分割时为空
   /// V4L2 grab()/GStreamer appsink 返回的取帧时刻；V4L2尚待retrieve解码，GStreamer已在管线解码。
-  /// 自动 MJPEG 管线取帧后在本地把 I420 转成 BGR。
+  /// 自动 MJPEG 管线仅在需要 CPU 像素时把 I420 转成 BGR。
   /// detect_node 用它回推 ROS 时间戳，不读取jpegparse可能重写的GST PTS；它不是传感器曝光时刻。
   /// file 后端没有曝光/驱动队列，此处记录节拍等待结束后的交付时刻；所有后端均用 steady_clock。
   std::chrono::steady_clock::time_point at{};
@@ -87,7 +87,7 @@ public:
 
   /// 失败返回 false；调用方仅在成功时消费 out。
   /// V4L2/file 连续失败门槛、重连计数和 ROS 时间映射属于节点；GStreamer 预算耗尽会要求立即重连。
-  bool read(CameraFrame & out);
+  bool read(CameraFrame & out, bool need_bgr = true);
 
   void close();
 

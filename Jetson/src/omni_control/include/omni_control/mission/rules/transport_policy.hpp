@@ -1,24 +1,15 @@
 #pragma once
 
-#include <cstdint>
+#include <cmath>
 
 namespace omni_control_mission
 {
 
-struct SafeArrivalDecision
+// 车辆前沿和安全区横边平行，且车体已基本停止转动，才允许累计对准帧。
+inline bool parallelToZone(double yaw_error, double yaw_rate, double tolerance)
 {
-  bool align{false};
-  const char * detail{nullptr};
-};
-
-// 到达半区停靠点后的运送决策：首次、绕行后或画面有偏差时先视觉对准，否则直接盲推。
-inline SafeArrivalDecision decideSafeArrival(
-  bool forced_align, std::uint32_t visits, bool visible, bool offset)
-{
-  if (forced_align || visits == 0U || (visible && offset)) {
-    return {true, visits == 0U ? "align_half" : "repeat_half_align"};
-  }
-  return {false, "repeat_half_push"};
+  return std::isfinite(yaw_error) && std::abs(yaw_error) <= tolerance &&
+         std::isfinite(yaw_rate) && std::abs(yaw_rate) <= 0.10;
 }
 
 }  // namespace omni_control_mission

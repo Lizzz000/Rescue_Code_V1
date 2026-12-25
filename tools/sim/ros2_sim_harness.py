@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """2027 场地闭环仿真。
 
---self-test 只使用 Python 标准库，在 Windows 上也不导入 rclpy / PyYAML。
+--self-test 依赖 PyYAML，在 Windows 上也不导入 rclpy。
 --ros2-closed-loop 在 Linux/WSL2 上拉起 mock_stm32 pty、三个 C++ 节点和本进程里的 ArenaSimNode。
 --gazebo 用 Gazebo Sim 的平面运动和位姿反馈运行同一闭环，--gui 同时显示场地。
 """
@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import json
 import math
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -58,8 +60,6 @@ STATIONARY_SPEED_MPS = 0.02
 STATIONARY_WZ = 0.05
 STATIONARY_LIMIT_S = 15.0
 DEFAULT_MAX_TARGETS_PER_TRIP = 3
-DEFAULT_MAX_SUPPLY_COUNT = 12
-DEFAULT_MAX_TOTAL_DELIVERIES = 16
 GRIPPER_CLOSED_DEG = -25.0
 CORRAL_X = (0.08, 0.20)
 CORRAL_Y = 0.035
@@ -456,14 +456,10 @@ class Referee:
         self,
         own_negative_x: bool,
         max_targets_per_trip: int = DEFAULT_MAX_TARGETS_PER_TRIP,
-        max_supply_count: int = DEFAULT_MAX_SUPPLY_COUNT,
-        max_total_deliveries: int = DEFAULT_MAX_TOTAL_DELIVERIES,
         first_trip_single_green: bool = True,
     ) -> None:
         self.own_negative_x = own_negative_x
         self.max_targets_per_trip = max_targets_per_trip
-        self.max_supply_count = max_supply_count
-        self.max_total_deliveries = max_total_deliveries
         self.first_trip_single_green = first_trip_single_green
         self.violations = []
         self.deliveries = 0
@@ -472,7 +468,9 @@ class Referee:
         self.saw_realign = False
         self.saw_repeat = False
         self.skipped_align = False
+        self._previous_state = None
         self.trip_subsequent = False
+        self.started = False
         self.max_stationary_s = 0.0
         self._stationary_s = 0.0
         self._seen = set()
@@ -486,8 +484,17 @@ class Referee:
             self.saw_realign = True
         if max(left_half_visits, right_half_visits) >= 2:
             self.saw_repeat = True
-        if detail == 'repeat_half_push':
+
+    def observe_mission_state(self, state: str, context: dict | None = None) -> None:
+        if state == 'VISUAL_RELEASE_RETREAT' and self._previous_state not in (
+                'ALIGN_SAFE_HALF_ZONE', 'VISUAL_RELEASE_RETREAT'):
             self.skipped_align = True
+            self.violate('ALIGN_SKIPPED', 'release phase entered without half alignment', context)
+        self._previous_state = state
+        if state in ('MISSION_COMPLETE', 'FAULT_RECOVERY') or (self.started and state == 'IDLE'):
+            self.violate('MISSION_STOP', f'autonomous mission entered {state}', context)
+        elif state and state != 'IDLE':
+            self.started = True
 
     def passed(self, minimum: int) -> bool:
         return (
@@ -495,6 +502,7 @@ class Referee:
             and self.mission_deliveries == self.deliveries
             and self.saw_realign
             and self.saw_repeat
+            and not self.skipped_align
             and not self.violations
         )
 
@@ -556,12 +564,6 @@ class Referee:
         self.deliveries += len(counted)
         self.supply_deliveries += sum(
             1 for item in counted if item in (CLASS_GREEN, CLASS_BLACK))
-        if self.supply_deliveries > self.max_supply_count:
-            self.violate(
-                'SUPPLY_LIMIT', f'supply deliveries must be <= {self.max_supply_count}', context)
-        if self.deliveries > self.max_total_deliveries:
-            self.violate(
-                'TOTAL_LIMIT', f'total deliveries must be <= {self.max_total_deliveries}', context)
 
     def observe_blocks(self, blocks, context: dict | None = None) -> None:
         for block in blocks:
@@ -615,12 +617,13 @@ def initial_blocks():
 class ArenaWorld:
     """场地真值来自 Gazebo 或本地积分。mock 的原始里程计始终从 (0, 0, 0) 另算。"""
 
-    def __init__(self, start_pose, own_negative_x: bool, limits=None) -> None:
+    def __init__(self, start_pose, own_negative_x: bool, limits=None, *, continuous_feed=False) -> None:
         self.gazebo = None
         self.true_x = start_pose[0]
         self.true_y = start_pose[1]
         self.true_yaw = start_pose[2]
-        self.blocks = initial_blocks()
+        self.continuous_feed = continuous_feed
+        self.blocks = [Block(0.0, 0.0, CLASS_GREEN)] if continuous_feed else initial_blocks()
         self.gripped_names = []
         self.held = []
         self.gripper_deg = 0.0
@@ -632,11 +635,10 @@ class ArenaWorld:
         self._slip_direction = (1.0, 0.0)
         self._release_kind = 'delivery'
         limits = limits or {}
+        self.parallel_tol_rad = limits.get('zone_parallel_tol_rad', math.radians(2.0))
         self.referee = Referee(
             own_negative_x,
             limits.get('max_targets_per_trip', DEFAULT_MAX_TARGETS_PER_TRIP),
-            limits.get('max_supply_count', DEFAULT_MAX_SUPPLY_COUNT),
-            limits.get('max_total_deliveries', DEFAULT_MAX_TOTAL_DELIVERIES),
             bool(limits.get('first_trip_single_green', True)),
         )
         self.releases = []
@@ -666,7 +668,7 @@ class ArenaWorld:
                 self.first_search_duration_s = self.elapsed_s - self.first_search_start_s
         if state_name == 'ROI_FAIL_RECOVERY':
             self._release_kind = 'discard'
-        elif state_name == 'BLIND_PUSH_RELEASE_RETREAT':
+        elif state_name == 'VISUAL_RELEASE_RETREAT':
             self._release_kind = 'delivery'
         self.state_name = state_name or ''
         self.detail = detail or ''
@@ -755,9 +757,9 @@ class ArenaWorld:
             block.y = clamp(block.y, -BLOCK_CLAMP_M, BLOCK_CLAMP_M)
 
     def _slip_hot(self, vx: float, wz: float) -> bool:
-        if self.state_name == 'SCATTER_PILE' or self.detail == 'blind_push':
+        if self.state_name == 'SCATTER_PILE' or self.detail == 'release_approach':
             return True
-        if self.state_name == 'BLIND_PUSH_RELEASE_RETREAT' and vx > 0.15:
+        if self.state_name == 'VISUAL_RELEASE_RETREAT' and vx > 0.15:
             return True
         return abs(wz) >= 1.5
 
@@ -798,16 +800,24 @@ class ArenaWorld:
         kind = self._release_kind
         is_delivery = kind == 'delivery'
         context = self._violation_context()
+        if is_delivery and self.state_name == 'VISUAL_RELEASE_RETREAT':
+            # 开爪时按模拟车真值复核平行度，不能只看状态机报告的对准结果。
+            heading = math.pi if self.own_negative_x else 0.0
+            if abs(wrap_angle(self.true_yaw - heading)) > self.parallel_tol_rad:
+                self.referee.violate('RELEASE_YAW', 'vehicle not parallel to the safe zone', context)
         correct_landings = []
         landings = []
         count = len(self.held)
         for index, class_id in enumerate(self.held):
-            if measured is None:
+            # 位置按实体名匹配。缺帧时仅估算该物块，不挪用其他物块的落点。
+            position = None if measured is None else measured.get(self.gripped_names[index])
+            if position is None:
                 offset_y = (index - (count - 1) / 2.0) * 0.05
                 world_x, world_y = self.body_to_world(0.22, offset_y)
-                self.blocks.append(Block(world_x, world_y, class_id))
+                if measured is None:
+                    self.blocks.append(Block(world_x, world_y, class_id))
             else:
-                world_x, world_y = measured[index]
+                world_x, world_y = position[:2]
             inside = in_supply_zone(world_x, world_y, self.own_negative_x)
             correct = is_delivery and inside and self.referee.correct_half(class_id, world_y)
             landings.append({
@@ -823,6 +833,9 @@ class ArenaWorld:
         if measured is None:
             self._clamp_blocks()
         self.referee.observe_release(held, correct_landings, kind, context)
+        # 持续供料试验只改变场地输入。投放成功且堆区已空才补料，不改计数和裁判规则。
+        if self.continuous_feed and correct_landings and not any(abs(b.x) < 0.8 for b in self.blocks):
+            self.blocks.extend([Block(-0.035, 0.0, CLASS_GREEN), Block(0.025, 0.0, CLASS_BLACK)])
         self.releases.append({
             'state': self.state_name,
             'detail': self.detail,
@@ -845,6 +858,10 @@ class ArenaWorld:
         # 遥测约 100 Hz，视觉约 20 Hz。用下位机时钟保留定时器抖动期间的位移。
         if self.last_stamp_ms is not None:
             dt_ms = (stamp_ms - self.last_stamp_ms) & 0xFFFFFFFF
+            if dt_ms >= 0x80000000:
+                self.referee.violate('TELEMETRY_ORDER', 'STM32 timestamp moved backwards',
+                                     self._violation_context())
+                return
             if dt_ms:
                 self.step(vx, vy, wz, dt_ms / 1000.0)
         self.last_stamp_ms = stamp_ms
@@ -882,7 +899,7 @@ class ArenaWorld:
         # 真值只供裁判、日志和回放。夹持靠碰撞维持，严禁重设物块位姿。
         closed = self.gripper_deg <= GRIPPER_CLOSED_DEG
         if self._gripper_closed and not closed:
-            self._release([positions[name][:2] for name in self.gripped_names if name in positions])
+            self._release(positions)
         self._gripper_closed = closed
         self.blocks = []
         self.gripped_names = []
@@ -902,12 +919,15 @@ def calibrate_physical_camera(compiled):
     # 仿真按同一视场降采样，内参与任务、选目标节点的像素尺寸一起缩放。
     params = compiled['mission_node']
     width, height = params['image_width'] // 2, params['image_height'] // 2
-    compiled['detect_node'].update(camera_width=width, camera_height=height)
-    compiled['target_tracker_node'].update(image_width=width, image_height=height)
     params.update(image_width=width, image_height=height,
                   camera_fx_px=params['camera_fx_px']/2, camera_fy_px=params['camera_fy_px']/2,
                   camera_x_m=0.115, camera_cx_px=width/2, camera_cy_px=height/2,
                   gripper_roi_x_min_m=0.17, gripper_roi_x_max_m=0.27)
+    detector = compiled['detect_node']
+    detector.update(camera_width=width, camera_height=height)
+    for key in ('camera_fx_px', 'camera_fy_px', 'camera_cx_px', 'camera_cy_px',
+                'camera_z_m', 'camera_pitch_rad'):
+        detector[key] = params[key]
     # 闭爪前缘在 0.27 m，先停在块前张爪，再推进至夹口中心。
     approach = 0.32
     params['grasp_advance_duration_s'] = (approach - 0.217) / params['grasp_advance_speed_mps']
@@ -917,6 +937,12 @@ def calibrate_physical_camera(compiled):
         u, v = camera.project_robot(distance, 0, height)[:2]
         params[target + '_target_x'] = u
         params[target + '_target_y'] = v
+    tracker = compiled['target_tracker_node']
+    shared_fields = ('image_width', 'image_height', 'cargo_center_height_m', 'cargo_lateral_gate_norm', 'cargo_align_tol_y',
+                     'grasp_advance_speed_mps', 'grasp_advance_duration_s')
+    for key in tracker.keys() & params.keys():
+        if key in shared_fields or key.startswith(('camera_', 'cargo_target_', 'gripper_roi_')):
+            tracker[key] = params[key]
 
 
 def format_ros_scalar(value):
@@ -1126,7 +1152,7 @@ def test_corral_and_delivery() -> None:
     expect(world.referee.deliveries == 0, 'mis-grip release counted as delivery')
     expect(world.releases[-1]['kind'] == 'discard', 'mis-grip release not classified as discard')
     world.held = [CLASS_GREEN]
-    world.set_mission('BLIND_PUSH_RELEASE_RETREAT', 'opening_to_release')
+    world.set_mission('VISUAL_RELEASE_RETREAT', 'opening_to_release')
     world._release()
     expect(world.referee.deliveries == 1, 'delivery after mis-grip release not counted')
 
@@ -1198,11 +1224,11 @@ def test_slip_and_calibrator() -> None:
     expect(abs(mapped[1] - world.true_y) < 1e-9, 'recalibrated y')
     expect(abs(wrap_angle(mapped[2] - world.true_yaw)) < 1e-9, 'recalibrated yaw')
 
-    # 红蓝区盲推镜像：打滑都应沿各自车头方向，前向偏移量相同。
+    # 红蓝区视觉投放镜像：打滑都应沿各自车头方向，前向偏移量相同。
     for yaw in (0.0, math.pi):
         world = ArenaWorld((0.0, 0.0, yaw), True)
         world.blocks = []
-        world.set_mission('BLIND_PUSH_RELEASE_RETREAT', 'blind_push')
+        world.set_mission('VISUAL_RELEASE_RETREAT', 'release_approach')
         raw_pose = (0.0, 0.0, yaw)
         for _ in range(100):
             world.step(0.25, 0.0, 0.0, 0.01)
@@ -1353,16 +1379,13 @@ def test_referee() -> None:
     single_green.observe_release([CLASS_GREEN, CLASS_GREEN], [CLASS_GREEN, CLASS_GREEN])
     expect(any(item['rule'] == 'R10' for item in single_green.violations), 'single-green switch not enforced')
 
-    # 配置限额要参与判罚。
-    limited = Referee(True, max_targets_per_trip=1, max_supply_count=2, max_total_deliveries=3)
-    limited.observe_release([CLASS_GREEN], [CLASS_GREEN])
-    limited.observe_release([CLASS_GREEN], [CLASS_GREEN])
-    limited.observe_release([CLASS_ORANGE], [CLASS_ORANGE])
-    expect(limited.violations == [], f'configured limits flagged legal sequence: {limited.violations}')
-    expect(limited.deliveries == 3 and limited.supply_deliveries == 2, 'configured limits miscounted deliveries')
-    limited.observe_release([CLASS_GREEN], [CLASS_GREEN])
-    expect(any(item['rule'] == 'SUPPLY_LIMIT' for item in limited.violations), 'supply limit not flagged')
-    expect(any(item['rule'] == 'TOTAL_LIMIT' for item in limited.violations), 'total limit not flagged')
+    # 累计计件不触发停止或罚分。超过旧的场次上限仍应连续搬运。
+    continuous = Referee(True, max_targets_per_trip=1)
+    for _ in range(20):
+        continuous.observe_release([CLASS_GREEN], [CLASS_GREEN])
+    expect(continuous.deliveries == 20 and continuous.supply_deliveries == 20,
+           'continuous delivery count stopped at the old quota')
+    expect(not continuous.violations, 'cumulative count triggered a violation')
     per_trip = Referee(True, max_targets_per_trip=1)
     per_trip.observe_release([CLASS_GREEN], [CLASS_GREEN])
     per_trip.observe_release([CLASS_GREEN, CLASS_BLACK], [CLASS_GREEN, CLASS_BLACK])
@@ -1390,12 +1413,12 @@ def test_params_yaml() -> None:
     text = format_ros_params_yaml(compiled)
     expect('\r' not in text, 'YAML must use LF newlines')
     expect('reset_timeout_s: 1.0' in text, 'reset_timeout_s was not preserved as 1.0')
-    from omni_system.config_loader import _minimal_yaml_load
+    from omni_system.config_loader import load_yaml
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.yaml', delete=False, newline='\n') as handle:
         handle.write(text)
         yaml_path = Path(handle.name)
     try:
-        loaded = _minimal_yaml_load(yaml_path)
+        loaded = load_yaml(yaml_path)
     finally:
         yaml_path.unlink(missing_ok=True)
     chassis = loaded['chassis_node']['ros__parameters']
@@ -1404,6 +1427,18 @@ def test_params_yaml() -> None:
     expect(tracker['reset_timeout_s'] == 1.0, tracker['reset_timeout_s'])
     expect(tracker['candidate_class_ids'] == [0, 2, 3], tracker['candidate_class_ids'])
     expect(tracker['candidate_class_points'] == [5.0, 10.0, 15.0], tracker['candidate_class_points'])
+    calibrate_physical_camera(compiled)
+    detector = compiled['detect_node']
+    expect(detector['camera_width'] == mission['image_width'] and
+           detector['camera_height'] == mission['image_height'], 'physical camera size mismatch')
+    for key in ('camera_fx_px', 'camera_fy_px', 'camera_cx_px', 'camera_cy_px',
+                'camera_z_m', 'camera_pitch_rad'):
+        expect(detector[key] == mission[key], f'physical field projection mismatch: {key}')
+    physical_tracker = compiled['target_tracker_node']
+    for key in ('image_width', 'image_height', 'camera_fx_px', 'camera_cx_px', 'camera_x_m',
+                'cargo_target_x', 'cargo_target_y', 'gripper_roi_x_min_m', 'gripper_roi_x_max_m'):
+        if key in physical_tracker:
+            expect(physical_tracker[key] == mission[key], f'physical camera field not shared: {key}')
     layout = executable_path(Path('/tmp/rescue_omni_colcon/install'), 'omni_perception', 'perception_node')
     expect(layout.as_posix().endswith('omni_perception/lib/omni_perception/perception_node'), layout.as_posix())
 
@@ -1486,7 +1521,91 @@ def test_violation_context() -> None:
     expect(first['robot_pose'] == [0.0, 0.0, 0.0], f"first robot pose {first['robot_pose']}")
 
 
+def test_partial_physical_release() -> None:
+    world = ArenaWorld((0.0, 0.0, 0.0), True)
+    world.gripper_deg = GRIPPER_CLOSED_DEG
+    world.observe_physical_blocks({'cargo_0_a': (0.2, -0.02, 0.03), 'cargo_2_b': (0.2, 0.02, 0.03)})
+    world.gripper_deg = 0.0
+    world.observe_physical_blocks({'cargo_2_b': (0.4, 0.15, 0.03)})
+    first, second = world.releases[-1]['landings']
+    expect(first['class_id'] == '0' and first['x_m'] == 0.22, 'missing block must use fallback')
+    expect(second['class_id'] == '2' and second['x_m'] == 0.4, 'measured block changed identity')
+    expect(not world.held and len(world.blocks) == 1, 'estimated release spawned a physical block')
+
+
+def test_missing_ros_cleanup() -> None:
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    report = StringIO()
+    with patch.dict(sys.modules, {'rclpy': None}), redirect_stdout(report):
+        result = run_closed_loop(parse_args(['--ros2-closed-loop']))
+    expect(result == 1 and 'rclpy is required' in json.loads(report.getvalue())['error'],
+           'missing ROS must return the original import error')
+
+
+def test_continuous_observation() -> None:
+    if sys.platform.startswith('linux'):
+        first, first_lease = reserve_sim_domain()
+        with first_lease:
+            second, second_lease = reserve_sim_domain()
+            with second_lease:
+                expect(first != second, 'concurrent simulations share a ROS domain')
+    replay = ArenaWorld((0, 0, 0), True)
+    replay.step_telemetry(200, 0.5, 0, 0)
+    replay.step_telemetry(10, 0.5, 0, 0)
+    expect(replay.referee.violations[0]['rule'] == 'TELEMETRY_ORDER', 'backwards time accepted')
+    expect(replay.true_x == 0 and replay.elapsed_s == 0, 'backwards time advanced simulation')
+    feed = parse_args(['--ros2-closed-loop', '--continuous-feed', '--duration-s', '220'])
+    world = ArenaWorld((-1.05, -0.15, math.pi), True, continuous_feed=feed.continuous_feed)
+    expect([b.class_id for b in world.blocks] == [CLASS_GREEN], 'feed must start with one green')
+    world.held = [world.blocks.pop().class_id]
+    world._release()
+    remaining = [b.class_id for b in world.blocks if abs(b.x) < 0.8]
+    expect(remaining == [CLASS_GREEN, CLASS_BLACK], 'empty pile was not replenished')
+    expect(world.referee.deliveries == 1, 'replenishment must not add to the delivery count')
+    world.held = [world.blocks.pop().class_id]
+    world._release()
+    expect(sum(abs(b.x) < 0.8 for b in world.blocks) == 1, 'nonempty pile was replenished')
+    args = parse_args(['--duration-s', '240'])
+    expect(args.duration_s == 240.0 and args.timeout_s is None, 'duration option not parsed')
+    expect(closed_loop_result(True, False, 85.0, 85.0, 240.0) is None,
+           'continuous run stopped once scoring threshold was reached')
+    expect(closed_loop_result(True, False, 240.0, 85.0, 240.0) is True, 'duration success rejected')
+    expect(closed_loop_result(False, False, 240.0, 85.0, 240.0) is False, 'duration failure passed')
+    expect(closed_loop_result(True, True, 200.0, 85.0, 240.0) is False, 'exited child passed')
+    expect(closed_loop_result(True, False, 80.0, 85.0, None) is True, 'short run cannot finish early')
+    expect(closed_loop_result(False, False, 85.0, 85.0, None) is False, 'short timeout not enforced')
+    referee = Referee(True)
+    referee.observe_mission_state('IDLE')
+    referee.observe_mission_state('STARTUP_PREP')
+    expect(not referee.violations, 'startup IDLE invalidated mission')
+    referee.observe_mission_state('IDLE')
+    expect(any(v['rule'] == 'MISSION_STOP' for v in referee.violations), 'unexpected pause not flagged')
+    skipped = Referee(True)
+    skipped.observe_mission_state('NAV_TO_SAFE_ZONE')
+    skipped.observe_mission_state('VISUAL_RELEASE_RETREAT')
+    expect(skipped.skipped_align and skipped.violations, 'direct release bypassed alignment')
+    aligned = Referee(True)
+    aligned.observe_mission_state('ALIGN_SAFE_HALF_ZONE')
+    aligned.observe_mission_state('VISUAL_RELEASE_RETREAT')
+    aligned.observe_mission_state('VISUAL_RELEASE_RETREAT')
+    expect(not aligned.violations, 'release status refresh mistaken for a skipped alignment')
+    skew = ArenaWorld((-1.05, -0.15, math.pi - math.radians(3.0)), True)
+    skew.held = [CLASS_GREEN]
+    skew.set_mission('VISUAL_RELEASE_RETREAT', 'opening_to_release')
+    skew._release()
+    expect(any(v['rule'] == 'RELEASE_YAW' for v in skew.referee.violations), 'skewed release accepted')
+    complete = Referee(True)
+    complete.observe_mission_state('MISSION_COMPLETE')
+    expect(bool(complete.violations), 'legacy completion accepted')
+
+
 def run_self_test() -> None:
+    test_continuous_observation()
+    test_missing_ros_cleanup()
+    test_partial_physical_release()
     test_blocks_and_scatter()
     test_corral_and_delivery()
     test_trajectory()
@@ -1499,11 +1618,44 @@ def run_self_test() -> None:
     print('ros2_sim_harness self-test PASSED')
 
 
+def closed_loop_result(
+    passed: bool, child_exited: bool, elapsed_s: float, timeout_s: float, duration_s: float | None
+) -> bool | None:
+    """None 表示继续运行；持续验收只在观测窗口结束时评分。"""
+    if child_exited:
+        return False
+    if duration_s is not None:
+        return passed if elapsed_s >= duration_s else None
+    if passed:
+        return True
+    return False if elapsed_s >= timeout_s else None
+
+
+def reserve_sim_domain() -> tuple[int, socket.socket]:
+    """Linux 抽象套接字随进程退出释放，保证本机并发仿真各自独占一个 ROS 域。"""
+    lease = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    for domain in range(80, 100):
+        try:
+            lease.bind(f'\0rescue_omni_sim_domain_{domain}')
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                continue
+            lease.close()
+            raise
+        return domain, lease
+    lease.close()
+    raise RuntimeError('No free local Rescue_omni simulation domain')
+
+
 def run_closed_loop(args) -> int:
     """只在这条路径导入 rclpy。失败时 finally 里关掉 mock 和三个 C++ 进程。"""
     procs = []
+    domain_lease = None
+    saved_range = os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE")
     node = None
     rclpy_mod = None
+    mock_log = None
+    display = None
     gazebo = None
     temp_dir = None
     trace_file = None
@@ -1543,8 +1695,6 @@ def run_closed_loop(args) -> int:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 1
         rclpy_mod = rclpy
-        mock_log = None
-        display = None
 
         if report_dir is not None:
             work = report_dir
@@ -1561,17 +1711,17 @@ def run_closed_loop(args) -> int:
                 raise FileNotFoundError(path)
             resolved.append((node_name, path, role_args))
 
+        domain, domain_lease = reserve_sim_domain()
+        os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
         env = os.environ.copy()
-        env['ROS_DOMAIN_ID'] = str(30 + (os.getpid() % 50))
-        env['ROS_LOCALHOST_ONLY'] = '1'
-        # ArenaSimNode 与三个 C++ 子进程必须在同一 DDS 域，rclpy.init() 读的是当前进程环境。
-        os.environ['ROS_DOMAIN_ID'] = env['ROS_DOMAIN_ID']
-        os.environ['ROS_LOCALHOST_ONLY'] = '1'
+        env['ROS_DOMAIN_ID'] = str(domain)
         popen_kwargs = {'start_new_session': True} if os.name != 'nt' else {}
 
         mock_script = TOOLS_ROOT / 'protocol' / 'mock_stm32_chassis.py'
         mock_log = open(work / 'mock_stm32.log', 'w', encoding='utf-8')
         mock_command = [sys.executable, str(mock_script)]
+        if args.chassis_stress:
+            mock_command.append('--chassis-stress')
         if args.onnx:
             mock_command.append('--gazebo-imu')
             env['GZ_PARTITION'] = f'rescue_physics_{os.getpid()}'
@@ -1592,9 +1742,7 @@ def run_closed_loop(args) -> int:
         mission_params = params['mission_node']
         if args.onnx:
             calibrate_physical_camera(params)
-        timeout_s = args.timeout_s
-        if timeout_s is None:
-            timeout_s = mission_params['match_duration_s'] + 15.0 if args.full_match else 85.0
+        timeout_s = args.timeout_s if args.timeout_s is not None else 85.0
         yaml_path = work / 'ros_params.yaml'
         yaml_path.write_text(format_ros_params_yaml(params), encoding='utf-8', newline='\n')
 
@@ -1611,12 +1759,11 @@ def run_closed_loop(args) -> int:
         camera = camera_from_mission_params(mission_params)
         landmark = FieldLandmark(safe_pose[0] < 0.0, camera)
         limits = {
+            'zone_parallel_tol_rad': float(mission_params['zone_parallel_tol_rad']),
             'max_targets_per_trip': int(mission_params['max_targets_per_trip']),
-            'max_supply_count': int(mission_params['max_supply_count']),
-            'max_total_deliveries': int(mission_params['max_total_deliveries']),
             'first_trip_single_green': bool(mission_params['first_trip_single_green']),
         }
-        world = ArenaWorld(start_pose, safe_pose[0] < 0.0, limits)
+        world = ArenaWorld(start_pose, safe_pose[0] < 0.0, limits, continuous_feed=args.continuous_feed)
         if args.gazebo:
             from gazebo_backend import GazeboBackend
             from gazebo_world import cargo_poses, write_world
@@ -1692,6 +1839,8 @@ def run_closed_loop(args) -> int:
                 self.last_display = None
                 self.trip_phase = 0
                 self.started = time.monotonic()
+                self.last_status_at = self.started
+                self.last_telemetry_at = self.started
                 if gazebo is not None:
                     self.gazebo_start_s = gazebo.sim_time_s
                 self.summary = dict(summary)
@@ -1714,8 +1863,19 @@ def run_closed_loop(args) -> int:
                 target = msg.detections[0] if msg.detections else None
                 track_id = target.id if target else ''
                 if track_id != self.last_target_id:
+                    observation = {}
+                    if target is not None:
+                        hypothesis = target.results[0].hypothesis if target.results else None
+                        width, height = self.landmark.camera.image_width, self.landmark.camera.image_height
+                        observation = {
+                            'class_id': hypothesis.class_id if hypothesis else None,
+                            'score': hypothesis.score if hypothesis else None,
+                            'image_norm': [target.bbox.center.position.x / width,
+                                           target.bbox.center.position.y / height],
+                            'size_norm': [target.bbox.size_x / width, target.bbox.size_y / height],
+                        }
                     self._log_event('target', previous=self.last_target_id, track=track_id,
-                                    state=world.state_name)
+                                    state=world.state_name, **observation)
                     self.last_target_id = track_id
 
             def _on_set_field(self, request, response):
@@ -1764,6 +1924,7 @@ def run_closed_loop(args) -> int:
                     return
                 if msg.stm32_stamp_ms == world.last_stamp_ms:
                     return
+                self.last_telemetry_at = time.monotonic()
                 release_count = len(world.releases)
                 world.gripper_deg = float(msg.gripper_pos_deg)
                 world.wall_elapsed_s = time.monotonic() - self.started
@@ -1786,8 +1947,9 @@ def run_closed_loop(args) -> int:
                     stream.write(json.dumps(record, ensure_ascii=False) + '\n')
 
             def _on_status(self, msg) -> None:
+                self.last_status_at = time.monotonic()
                 state_name = msg.state_name
-                if world.first_fix_error_m is None and state_name == 'BLIND_PUSH_RELEASE_RETREAT':
+                if world.first_fix_error_m is None and state_name == 'VISUAL_RELEASE_RETREAT':
                     world.first_fix_error_m = math.hypot(msg.arena_x_m - world.true_x, msg.arena_y_m - world.true_y)
                 if world.first_fix_error_m is not None:
                     self.arena_pose = (msg.arena_x_m, msg.arena_y_m, msg.arena_yaw_rad)
@@ -1805,6 +1967,7 @@ def run_closed_loop(args) -> int:
                         held=self.world.held, drop_side=msg.drop_side,
                         deliveries=self.world.referee.deliveries, mission_deliveries=msg.delivered_total_count)
                 self.world.set_mission(state_name, msg.detail)
+                self.world.referee.observe_mission_state(state_name, self.world._violation_context())
                 self.trip_phase = int(msg.trip_phase)
 
             def _publish_detections(self, stamp) -> None:
@@ -1898,6 +2061,9 @@ def run_closed_loop(args) -> int:
                     'last_state': self.world.state_name,
                     'last_detail': self.world.detail,
                     'elapsed_s': round(time.monotonic() - self.started, 3),
+                    'duration_s': args.duration_s,
+                    'continuous_feed': args.continuous_feed,
+                    'ros_domain_id': domain,
                     'deliveries': self.world.referee.deliveries,
                     'mission_deliveries': self.world.referee.mission_deliveries,
                     'releases': self.world.releases,
@@ -1951,28 +2117,36 @@ def run_closed_loop(args) -> int:
                         self._publish_field(stamp)
                     else:
                         self._publish_detections(stamp)
+                # 节点可能仍存活但已经停止提供任务状态或有效遥测，持续验收不能据旧计件通过。
+                if self.world.referee.started:
+                    for topic, last_at in (('mission/status', self.last_status_at),
+                                           ('chassis/telemetry', self.last_telemetry_at)):
+                        if now - last_at >= STATIONARY_LIMIT_S:
+                            self.world.referee.violate(
+                                'MISSION_STOP', f'/{topic} stopped updating',
+                                self.world._violation_context())
                 passed = (
                     self.world.referee.passed(args.min_deliveries)
                     and self.trip_phase == MissionStatus.TRIP_SUBSEQUENT
                 )
-                dead = [proc.args[0] for proc in procs if proc.poll() not in (None, 0)]
-                complete = self.world.state_name == 'MISSION_COMPLETE'
-                if not dead and (complete or (passed and not args.full_match)):
-                    self._finish(passed)
-                    return
-                if dead or (now - self.started) >= timeout_s:
-                    if dead:
-                        self.world.referee.violate(
-                            'PROCESS', 'child exited: ' + ', '.join(str(item) for item in dead),
-                            self.world._violation_context())
-                    self._finish(False)
+                dead = [proc.args[0] for proc in procs if proc.poll() is not None]
+                if dead:
+                    self.world.referee.violate(
+                        'PROCESS', 'child exited: ' + ', '.join(str(item) for item in dead),
+                        self.world._violation_context())
+                result = closed_loop_result(
+                    passed, bool(dead), now - self.started, timeout_s, args.duration_s)
+                if result is not None:
+                    self._finish(result)
 
-        rclpy.init()
+        rclpy.init(domain_id=domain)
         node = ArenaSimNode()
         while rclpy.ok() and not node.finished:
             rclpy.spin_once(node, timeout_sec=0.05)
         summary = node.summary
         exit_code = node.exit_code
+        if not node.finished:
+            summary['error'] = 'ROS stopped before observation completed'
     except Exception as exc:
         summary['error'] = str(exc)
         summary['passed'] = False
@@ -1993,11 +2167,21 @@ def run_closed_loop(args) -> int:
             rclpy_mod.shutdown()
         for proc in procs:
             _stop_process(proc)
+        if domain_lease is not None:
+            domain_lease.close()
+            if saved_range is None:
+                os.environ.pop('ROS_AUTOMATIC_DISCOVERY_RANGE', None)
+            else:
+                os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = saved_range
         if gazebo is not None:
             gazebo.close()
         if temp_dir is not None:
             import shutil
             shutil.rmtree(temp_dir, ignore_errors=True)
+    if args.chassis_stress:
+        sys.path.insert(0, str(TOOLS_ROOT / 'protocol'))
+        from mock_stm32_chassis import STRESS_PROFILE
+        summary['chassis_stress'] = STRESS_PROFILE
     summary['motion_backend'] = 'gazebo' if args.gazebo else 'integrated'
     if args.onnx:
         summary['motion_backend'] = 'gazebo_wheels'
@@ -2011,7 +2195,8 @@ def run_closed_loop(args) -> int:
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description='2027 arena ROS 2 simulation harness')
-    parser.add_argument('--self-test', action='store_true', help='Run deterministic stdlib tests')
+    parser.add_argument('--self-test', action='store_true', help='Run deterministic host tests')
+    parser.add_argument('--chassis-stress', action='store_true', help='Simulate command delay, drive lag and load')
     parser.add_argument('--ros2-closed-loop', action='store_true', help='Launch mock chassis and ROS 2 nodes')
     parser.add_argument('--gazebo', action='store_true', help='Run the ROS 2 closed loop with Gazebo Sim')
     parser.add_argument('--onnx', help='Use Gazebo wheels, contacts, IMU and camera with this YOLO26-seg model')
@@ -2020,13 +2205,23 @@ def parse_args(argv):
     parser.add_argument('--zone', default='', help='1..4, zone_1..zone_4 or alias (default: robot.yaml)')
     parser.add_argument('--safe-zone', default='', choices=('', 'auto', 'red', 'blue'))
     parser.add_argument('--preview', action='store_true', help='Show effective routes without ROS or hardware')
+    parser.add_argument('--continuous-feed', action='store_true',
+                        help='Integrated ROS 2 endurance test with replenished green and black blocks')
     parser.add_argument('--min-deliveries', type=int, default=3)
-    parser.add_argument('--full-match', action='store_true', help='Wait for MISSION_COMPLETE before scoring')
-    parser.add_argument('--timeout-s', type=float, help='Default: 85 s, or match duration + 15 s for --full-match')
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument('--duration-s', type=float, help='Observe continuously for this many seconds before scoring')
+    timing.add_argument('--timeout-s', type=float, help='Maximum time to reach the acceptance criteria (default: 85 s)')
     parser.add_argument('--install-prefix', default='/tmp/rescue_omni_colcon/install')
     parser.add_argument('--log-dir', default='')
     args = parser.parse_args(argv)
+    for value in (args.duration_s, args.timeout_s):
+        if value is not None and (not math.isfinite(value) or value <= 0.0):
+            parser.error('duration and timeout must be positive finite seconds')
+    if args.min_deliveries <= 0:
+        parser.error('--min-deliveries must be positive')
     args.gazebo = args.gazebo or args.gui or bool(args.onnx)
+    if args.continuous_feed and (args.gazebo or not args.ros2_closed_loop or not args.duration_s):
+        parser.error('--continuous-feed requires --ros2-closed-loop and --duration-s without Gazebo')
     return args
 
 

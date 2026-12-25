@@ -8,7 +8,7 @@ out="${TMPDIR:-/tmp}/gc_rescue_host/omni_perception"
 mkdir -p "$out"
 python3 "$here/field_config.py" "$out/field_config_values.inc"
 start=$(date +%s%3N)
-${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -I"$here" -I"$vision" -I"$out" \
+${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -I"$here" -I"$vision" -I"$vision/../.." -I"$out" \
   $(pkg-config --cflags opencv4) \
   "$here/test_main.cpp" "$here/test_colour.cpp" "$here/test_field.cpp" \
   "$vision"/field/*.cpp "$vision"/field/opencv/*.cpp \

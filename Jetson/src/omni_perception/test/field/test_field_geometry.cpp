@@ -11,6 +11,30 @@ namespace {
 using namespace field_scene;
 using namespace field_test;
 
+void inconsistentCorners()
+{
+  Group group("Measured edges cannot silently turn into a convex hull");
+  auto cfg = productionConfig();
+  field_detail::QuadEvidence evidence;
+  evidence.pts = {{50, 50}, {250, 50}, {250, 150}, {50, 150}};
+  // 孤立角点给出凸包，连续边界实际向内偏了 4 px。
+  for (int x = 54; x <= 246; ++x) {
+    evidence.pts.emplace_back(x, 54);
+    evidence.pts.emplace_back(x, 146);
+  }
+  for (int y = 55; y < 146; ++y) {
+    evidence.pts.emplace_back(54, y);
+    evidence.pts.emplace_back(246, y);
+  }
+  cfg.prior_corner_tol_frac = 0.04;
+  const auto fit = field_detail::fitQuad(evidence, cfg);
+  CHECK(fit.measured_edges == 4 && fit.quad.size() == 4);
+  CHECK(!fit.quad.empty() && cv::norm(fit.quad.front() - cv::Point2f(54, 54)) < 0.5);
+  cfg.prior_corner_tol_frac = 0.01;
+  const auto rejected = field_detail::fitQuad(evidence, cfg);
+  CHECK(rejected.quad.empty() && !rejected.reason.empty());
+}
+
 void cargoOccludesClippedSide()
 {
   Group group("A box beside a clipped wall cannot determine the ground side slope");
@@ -79,6 +103,9 @@ void independentRows()
   Group group("independent interior rows");
   const auto cfg = productionConfig();
   const std::vector<cv::Point2f> outer{{0, 0}, {263, 0}, {263, 143}, {0, 143}};
+  const auto singular = field_detail::fitInnerQuad(cv::Mat::zeros(144, 264, CV_8U),
+    {{0, 0}, {50, 0}, {100, 0}, {150, 0}}, cfg);
+  CHECK(singular.measured_edges == 0 && singular.quad.empty());
   for (int rows : {1, 2, 5, 8, 16}) {
     cv::Mat mask = cv::Mat::zeros(144, 264, CV_8U);
     mask(cv::Rect(10, 90, 244, rows)).setTo(255);
@@ -602,6 +629,7 @@ void purplePanelsAreNotGround()
 
 int main()
 {
+  inconsistentCorners();
   cargoOccludesClippedSide();
   calibratedFloorExposure();
   groundPerspectiveDirection();

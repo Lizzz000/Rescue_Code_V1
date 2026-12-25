@@ -125,15 +125,15 @@ class GazeboBackend:
                 1.0 - 2.0 * (qy * qy + qz * qz),
             )
             with self._lock:
-                if blocks_snapshot is not None:
-                    self.blocks = blocks_snapshot
+                if blocks_snapshot:
+                    self.blocks.update(blocks_snapshot)
                 self._pose = (x, y, yaw)
                 self.sim_time_s = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
             self._pose_ready.set()
             return
-        if blocks_snapshot is not None:
+        if blocks_snapshot:
             with self._lock:
-                self.blocks = blocks_snapshot
+                self.blocks.update(blocks_snapshot)
 
     def snapshot_state(self) -> tuple[float, dict]:
         with self._lock:

@@ -1,4 +1,4 @@
-# 固定归档展开后的应用层补丁：输出按需回传、后端失败拒绝交付、资源事务及图捕获回退。
+# 固定归档展开后的应用层补丁：仅保留静态引擎的 NVMM 输入和 CUDA Graph 推理。
 # 完整函数匹配及幂等检查拒绝未知上游。
 function(_vision_replace_exact variable original revised description)
   set(_text "${${variable}}")
@@ -14,11 +14,19 @@ function(_vision_replace_exact variable original revised description)
   set(${variable} "${_text}" PARENT_SCOPE)
 endfunction()
 
+# CMakeLists 每次校验归档，但只在首次配置时展开整个源码树。
+# 单独读取这三份原始头，避免将旧构建目录里的补丁产物再当成上游输入。
+get_filename_component(_package_name "${_upstream}" NAME)
+set(_headers "${_package_name}/include/yolos")
+file(ARCHIVE_EXTRACT INPUT "${_archive}" DESTINATION "${_vendor}/patch-input"
+  PATTERNS "${_headers}/core/trt_session_base.hpp" "${_headers}/core/trt_utils.hpp"
+           "${_headers}/tasks/segmentation.hpp")
+set(_original_headers "${_vendor}/patch-input/${_headers}")
+
 set(_session_header "${_upstream}/include/yolos/core/trt_session_base.hpp")
-file(READ "${_session_header}" _session_text)
+file(READ "${_original_headers}/core/trt_session_base.hpp" _session_text)
 # H13：推理前处理只走 NVMM 融合核（yolo/nvmm_preprocess.cu）。删除上游 cv::Mat 入口 inferGpu
 # （pinned memcpy + H2D + BGR letterbox kernel）及只为它服务的 pinned/device 暂存缓冲。
-# 旧构建目录里已打过旧 inferGpu 补丁的头文件不再兼容，需要清空构建目录重新展开归档。
 set(_removed_infer_gpu [=[
     // ====================================================================
     // GPU-accelerated full pipeline: cv::Mat → detect
@@ -129,34 +137,64 @@ set(_original [=[
         stream_.synchronize();
     }
 ]=])
-set(_revised [=[
-    void infer(const float* blob, size_t count) {
-        // Copy from pinned input host buffer for speed
-        TensorInfo& inp = inputTensors_[0];
-        const size_t bytes = count * sizeof(float);
-        assert(bytes <= inp.bytes);
+_vision_replace_exact(_session_text "${_original}" "    // vision: no CPU blob input\n" "inferCpuBlob")
+_vision_replace_exact(_session_text "    // Legacy CPU-blob path (kept for classification & fallback)\n"
+  "    // vision: NVMM only\n" "CPU blob path")
+_vision_replace_exact(_session_text "    bool graphCaptured_{false};\n"
+  "    // vision: graphExec_ is ready when construction succeeds\n" "graph capture flag")
 
-        // Copy blob into pinned buffer first, then async H2D
-        std::memcpy(inp.hostBuf.data(), blob, bytes);
-        CUDA_CHECK(cudaMemcpyAsync(
-            inp.deviceBuf.data(), inp.hostBuf.data(), bytes,
-            cudaMemcpyHostToDevice, stream_.get()));
-
-        if (graphCaptured_ && graphExec_) {
-            CUDA_CHECK(cudaGraphLaunch(graphExec_, stream_.get()));
-        } else {
-            ::vision::requireBackendSubmission(context_->enqueueV3(stream_.get()), "inferCpuBlob");
+# 实际推理使用独立的 runtime，和预验收使用相同的核心范围检查。
+set(_dla_init [=[
+        if (dlaCore >= 0) {
+            if (runtime_->getNbDLACores() > 0) {
+                runtime_->setDLACore(dlaCore);
+                std::cout << "[INFO] Using DLA core " << dlaCore << std::endl;
+            } else {
+                std::cout << "[WARN] DLA not available, using GPU." << std::endl;
+            }
         }
-
-        for (auto& out : outputTensors_) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                out.hostBuf.data(), out.deviceBuf.data(), out.bytes,
-                cudaMemcpyDeviceToHost, stream_.get()));
-        }
-        stream_.synchronize();
-    }
 ]=])
-_vision_replace_exact(_session_text "${_original}" "${_revised}" "inferCpuBlob")
+set(_strict_device [=[
+        if (dlaCore != -1) {
+            std::string error;
+            if (!::validateDlaCore(dlaCore, runtime_->getNbDLACores(), error)) {
+                throw ::vision::BackendError(error);
+            }
+            runtime_->setDLACore(dlaCore);
+        }
+]=])
+_vision_replace_exact(_session_text "${_dla_init}" "${_strict_device}" "explicit DLA device")
+
+# 捕获绑定固定的缓冲区和形状，不猜测输入的 profile 或输出缓冲大小。
+set(_dynamic_shape [=[
+            bool hasDynamic = false;
+            for (int d = 0; d < dims.nbDims; ++d) {
+                ti.shape[d] = dims.d[d];
+                if (dims.d[d] == -1) hasDynamic = true;
+            }
+
+            if (ti.isInput && hasDynamic) {
+                nvinfer1::Dims optDims = dims;
+                for (int d = 0; d < dims.nbDims; ++d) {
+                    if (dims.d[d] == -1) {
+                        if (d == 0) optDims.d[d] = 1;
+                        else if (d == 1) optDims.d[d] = 3;
+                        else optDims.d[d] = 640;
+                    }
+                }
+                context_->setInputShape(name, optDims);
+                for (int d = 0; d < optDims.nbDims; ++d) ti.shape[d] = optDims.d[d];
+            }
+]=])
+set(_fixed_shape [=[
+            for (int d = 0; d < dims.nbDims; ++d) {
+                if (dims.d[d] <= 0) {
+                    throw ::vision::BackendError(std::string("CUDA graph requires static tensor: ") + name);
+                }
+                ti.shape[d] = dims.d[d];
+            }
+]=])
+_vision_replace_exact(_session_text "${_dynamic_shape}" "${_fixed_shape}" "static tensor dimensions")
 set(_original [=[
     void warmUp(int runs) {
         if (runs <= 0) return;
@@ -223,122 +261,62 @@ set(_original [=[
     }
 ]=])
 set(_revised [=[
-protected:
-    // 捕获只是一项优化。仅明确的捕获不兼容允许回退，且必须先证实普通推理可用。
-    // submit 为应用层捕获边界，合同使用真实 CUDA 操作触发捕获失效，不替换驱动 API。
-    template<class Submit>
-    bool tryCaptureInferenceGraph(Submit&& submit) {
-        if (graph_ || graphExec_ || graphCaptured_) {
-            throw ::vision::BackendError("CUDA graph capture requires an empty graph state");
-        }
+    void captureInferenceGraph() {
         struct CaptureResources {
             cudaStream_t stream;
             cudaGraph_t graph{nullptr};
             cudaGraphExec_t executable{nullptr};
             bool active{false};
             ~CaptureResources() noexcept {
-                // 异常退出仍结束捕获；清理不能覆盖原来的 BackendError。
+                // 失败时结束已启动的捕获并释放部分成果，保留首个后端错误。
                 if (active) {cudaStreamEndCapture(stream, &graph);}
                 if (executable) {cudaGraphExecDestroy(executable);}
                 if (graph) {cudaGraphDestroy(graph);}
             }
-            void release() {
-                // 回退前释放两份资源，收齐清理错误后再检查，任何失败都禁止普通提交。
-                const auto exec_error = executable ? cudaGraphExecDestroy(executable) : cudaSuccess;
-                executable = nullptr;
-                const auto exec_pending = cudaGetLastError();
-                const auto graph_error = graph ? cudaGraphDestroy(graph) : cudaSuccess;
-                graph = nullptr;
-                const auto graph_pending = cudaGetLastError();
-                CUDA_CHECK(exec_error);
-                CUDA_CHECK(exec_pending);
-                CUDA_CHECK(graph_error);
-                CUDA_CHECK(graph_pending);
-            }
         } capture{stream_.get()};
-        const auto capture_ready = [](bool complete, std::initializer_list<cudaError_t> errors) {
-            bool unsupported = false;
-            auto failure = cudaSuccess;
-            for (const auto error : errors) {
-                if (error == cudaErrorStreamCaptureUnsupported ||
-                    error == cudaErrorStreamCaptureInvalidated || error == cudaErrorNotSupported) {
-                    unsupported = true;
-                } else if (error != cudaSuccess && failure == cudaSuccess) {
-                    failure = error;
-                }
-            }
-            const auto decision = ::vision::graphCaptureDecision(
-                complete, unsupported, failure != cudaSuccess);
-            if (decision == ::vision::GraphCaptureDecision::failure) {
-                CUDA_CHECK(failure);  // 优先报告真实错误，不能被同批捕获失效掩盖。
-                throw ::vision::BackendError("CUDA graph capture missing submission or graph resource");
-            }
-            return decision == ::vision::GraphCaptureDecision::captured;
-        };
-        const auto fallback = [&]() {
-            if (capture.active) {
-                const auto ended = cudaStreamEndCapture(stream_.get(), &capture.graph);
-                capture.active = false;
-                const auto end_error = cudaGetLastError();
-                capture_ready(true, {ended, end_error});
-            }
-            capture.release();
-            ::vision::requireBackendSubmission(context_->enqueueV3(stream_.get()), "graph fallback");
-            CUDA_CHECK(cudaGetLastError());
-            stream_.synchronize();
-            return false;
-        };
 
-        // 不把进入捕获前遗留的错误当作可恢复的不兼容。
-        CUDA_CHECK(cudaGetLastError());
-        const auto begin = cudaStreamBeginCapture(stream_.get(), cudaStreamCaptureModeGlobal);
-        capture.active = begin == cudaSuccess;
-        const auto begin_error = cudaGetLastError();
-        if (!capture_ready(capture.active, {begin, begin_error})) {return fallback();}
-        const bool submitted = submit();
-        // EndCapture 可能覆盖线程错误槽，先保留提交错误，再结束捕获后统一检查。
-        const auto submit_error = cudaGetLastError();
-        const auto ended = cudaStreamEndCapture(stream_.get(), &capture.graph);
+        const auto check = [](cudaError_t status, const char* stage) {
+            if (status != cudaSuccess) {
+                throw ::vision::BackendError(std::string("CUDA graph ") + stage +
+                    " failed: " + cudaGetErrorString(status));
+            }
+        };
+        check(cudaGetLastError(), "preflight");
+        check(cudaStreamBeginCapture(capture.stream, cudaStreamCaptureModeThreadLocal), "begin");
+        capture.active = true;
+        check(cudaGetLastError(), "begin");
+        const bool submitted = context_->enqueueV3(capture.stream);
+        // EndCapture 可能覆盖线程错误槽，先保存提交错误。每次成功的 Begin 只结束一次。
+        const auto submitError = cudaGetLastError();
+        const auto ended = cudaStreamEndCapture(capture.stream, &capture.graph);
         capture.active = false;
-        const auto end_error = cudaGetLastError();
-        if (!capture_ready(submitted && capture.graph, {submit_error, ended, end_error})) {
-            return fallback();
+        check(submitError, "submission");
+        ::vision::requireBackendSubmission(submitted, "CUDA graph capture");
+        check(ended, "end");
+        check(cudaGetLastError(), "end");
+        if (!capture.graph) {
+            throw ::vision::BackendError("CUDA graph capture returned no graph");
         }
 
-        const auto instantiated = cudaGraphInstantiate(&capture.executable, capture.graph, 0);
-        const auto instantiate_error = cudaGetLastError();
-        if (!capture_ready(capture.executable != nullptr, {instantiated, instantiate_error})) {
-            return fallback();
+        check(cudaGraphInstantiate(&capture.executable, capture.graph, 0), "instantiate");
+        check(cudaGetLastError(), "instantiate");
+        if (!capture.executable) {
+            throw ::vision::BackendError("CUDA graph instantiation returned no executable");
         }
 
-        // 全部成功后才转交所有权；此前任何异常均由 CaptureResources 清理。
+        // 构造函数成功返回前才转交所有权。逐帧推理只需启动这个可执行图。
         graph_ = capture.graph;
         graphExec_ = capture.executable;
         capture.graph = nullptr;
         capture.executable = nullptr;
-        graphCaptured_ = true;
-        return true;
-    }
-
-private:
-    void captureInferenceGraph() {
-        if (isDynamicInputShape_ || isDynamicBatchSize_) {
-            std::cout << "[INFO] Dynamic shapes — CUDA graph disabled." << std::endl;
-            return;
-        }
-        if (tryCaptureInferenceGraph([&]() {return context_->enqueueV3(stream_.get());})) {
-            std::cout << "[INFO] CUDA graph captured — inference dispatch optimised." << std::endl;
-        } else {
-            std::cout << "[WARN] CUDA graph capture unsupported — validated enqueueV3 fallback." << std::endl;
-        }
     }
 ]=])
 _vision_replace_exact(_session_text "${_original}" "${_revised}" "transactional CUDA graph capture")
 _vision_replace_exact(_session_text "#include <iostream>\n#include <numeric>"
-  "#include <iostream>\n#include <limits>\n#include <initializer_list>\n#include <numeric>" "limits/initializer_list include")
+  "#include <iostream>\n#include <limits>\n#include <numeric>\n#include <yolo/engine/engine.hpp>" "engine contract include")
 
 set(_utils_header "${_upstream}/include/yolos/core/trt_utils.hpp")
-file(READ "${_utils_header}" _utils_text)
+file(READ "${_original_headers}/core/trt_utils.hpp" _utils_text)
 set(_original [=[
 inline void cudaCheck(cudaError_t code, const char* file, int line) {
     if (code != cudaSuccess) {
@@ -362,15 +340,11 @@ inline void cudaCheck(cudaError_t code, const char* file, int line) {
 }
 ]=])
 _vision_replace_exact(_utils_text "${_original}" "${_revised}" "CUDA failure type")
-set(_backend_class "#include <vector>\n#include <stdexcept>\n#include <string>\nnamespace vision {\nclass BackendError : public std::runtime_error {\npublic:\n  using std::runtime_error::runtime_error;\n};\ninline void requireBackendSubmission(bool submitted, const char * operation) {\n  if (!submitted) {throw BackendError(std::string(operation) + \": TensorRT enqueueV3 failed\");}\n}\n}\n\nnamespace yolos {")
+set(_backend_class "#include <vector>\n#include <yolo/backend_error.hpp>\n#include <string>\nnamespace vision {\ninline void requireBackendSubmission(bool submitted, const char * operation) {\n  if (!submitted) {throw BackendError(std::string(operation) + \": TensorRT enqueueV3 failed\");}\n}\n}\n\nnamespace yolos {")
 _vision_replace_exact(_utils_text "#include <vector>\n\nnamespace yolos {" "${_backend_class}" "backend error include")
-# 所有匹配成功后再写入，不把失败配置留下的半补丁当成成功升级。
-file(WRITE "${_session_header}" "${_session_text}")
-file(WRITE "${_utils_header}" "${_utils_text}")
-
 # 上游分割任务的 cv::Mat 入口依赖已删除的 inferGpu，一并删除；本仓库只用 FastSegmentor::segmentFast。
 set(_segmentation_header "${_upstream}/include/yolos/tasks/segmentation.hpp")
-file(READ "${_segmentation_header}" _segmentation_text)
+file(READ "${_original_headers}/tasks/segmentation.hpp" _segmentation_text)
 set(_removed_segment [=[
     /// @brief Run segmentation on an image
     std::vector<Segmentation> segment(const cv::Mat& image,
@@ -382,4 +356,8 @@ set(_removed_segment [=[
     }
 ]=])
 _vision_replace_exact(_segmentation_text "${_removed_segment}" "    // vision: cv::Mat segment() removed\n" "segment")
+
+# 所有匹配成功后再写入，不把失败配置留下的半补丁当成成功升级。
+file(WRITE "${_session_header}" "${_session_text}")
+file(WRITE "${_utils_header}" "${_utils_text}")
 file(WRITE "${_segmentation_header}" "${_segmentation_text}")

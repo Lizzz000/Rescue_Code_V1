@@ -31,7 +31,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $cflags = (& pkg-config --cflags opencv4) -split " " | Where-Object { $_ }
 $libs = (& pkg-config --libs opencv4) -split " " | Where-Object { $_ }
 $common = @("-std=c++17", "-O2", "-Wall", "-Wextra", "-finput-charset=UTF-8",
-  "-DFIELD_DATA_DIR=`"$($here -replace '\\','/')/data`"", "-I$here", "-I$hostDir", "-I$vision", "-I$out") + $cflags
+  "-DFIELD_DATA_DIR=`"$($here -replace '\\','/')/data`"", "-I$here", "-I$hostDir", "-I$vision", "-I$vision/../..", "-I$out") + $cflags
 $sources = @(Get-ChildItem "$vision\field\*.cpp") + @(Get-ChildItem "$vision\field\opencv\*.cpp") |
   ForEach-Object { $_.FullName }
 

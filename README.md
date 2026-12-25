@@ -4,7 +4,7 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| [`docs/`](docs/system_architecture.md) | 系统架构图、15 状态机设计、[串口 v2 协议](docs/serial_protocol_v2.md) 与 [部署调参指南](docs/deployment_and_tuning.md) |
+| [`docs/`](docs/system_architecture.md) | 系统架构图、14 状态机设计、[串口 v2 协议](docs/serial_protocol_v2.md) 与 [部署调参指南](docs/deployment_and_tuning.md) |
 | [`Jetson/`](Jetson/README.md) | ROS 2 Jazzy `colcon` 工作区（5 个功能包）与 `models/` 模型目录 |
 | [`STM32/`](STM32/README.md) | 纯 C99 接口契约（`Interface/`）与下位机分层开发规范（零 `.c` 残留） |
 | [`tools/`](tools/README.md) | 无硬件宿主机测试、串口 v2 工具（`protocol/`）与 2027 场地仿真（`sim/`） |

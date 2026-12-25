@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0
 #include "yolo/cuda/nvmm_preprocess.hpp"
 #include "yolo/postprocess.hpp"
+#include "yolo/backend_error.hpp"
+#include "camera/gstreamer/nvmm_pixels.hpp"
 
 #include <cuda.h>
 #include <cudaEGL.h>
@@ -17,7 +19,7 @@ namespace {
 void check(CUresult result, const char * what)
 {
   if (result != CUDA_SUCCESS) {
-    throw std::runtime_error(std::string(what) + " failed: " + std::to_string(static_cast<int>(result)));
+    throw BackendError(std::string(what) + " failed: " + std::to_string(static_cast<int>(result)));
   }
 }
 
@@ -111,28 +113,25 @@ NvmmView::NvmmView(const void * nvbufsurface)
     throw std::invalid_argument(
       "segmentation requires an NVMM frame; file, V4L2 and pipelines that did not negotiate NVMM cannot segment");
   }
+  auto * surface = static_cast<NvBufSurface *>(surface_);
+  std::string error;
+  if (!vision_camera::detail::validNvmmLayout(surface, error)) {
+    throw std::invalid_argument(error);
+  }
   // Driver API 不会给新线程绑定主上下文。Runtime 的 cudaSetDevice 会。采集线程上的 NVDEC 绑过的上下文带不过来。
   const cudaError_t device_error = cudaSetDevice(0);
   if (device_error != cudaSuccess) {
-    throw std::runtime_error(std::string("cudaSetDevice(0) failed: ") + cudaGetErrorString(device_error));
+    throw BackendError(std::string("cudaSetDevice(0) failed: ") + cudaGetErrorString(device_error));
   }
-  auto * surface = static_cast<NvBufSurface *>(surface_);
   const auto format = surface->surfaceList[0].colorFormat;
-  // YUV420 与 YUV420_ER 都是分开的 Y/U/V 平面。JPEG 全范围系数由核自己套，不接受 NV12 这类交错色度。
-  const bool i420 = format == NVBUF_COLOR_FORMAT_YUV420 || format == NVBUF_COLOR_FORMAT_YUV420_ER;
   const bool bgrx_format = format == NVBUF_COLOR_FORMAT_BGRx;
-  if (!i420 && !bgrx_format) {
-    throw std::invalid_argument("NVMM segmentation only accepts planar I420 or BGRx");
-  }
   const int surface_width = static_cast<int>(surface->surfaceList[0].width);
   const int surface_height = static_cast<int>(surface->surfaceList[0].height);
-  if (surface_width < 2 || surface_height < 2 ||
-    (i420 && (surface_width % 2 != 0 || surface_height % 2 != 0)))
-  {
+  if (surface_width < 2 || surface_height < 2) {
     throw std::invalid_argument("NVMM frame dimensions are not usable for letterbox");
   }
   if (NvBufSurfaceMapEglImage(surface, 0) != 0) {
-    throw std::runtime_error("NvBufSurfaceMapEglImage failed");
+    throw BackendError("NvBufSurfaceMapEglImage failed");
   }
   CUgraphicsResource resource = nullptr;
   CUeglFrame frame{};
@@ -142,7 +141,9 @@ NvmmView::NvmmView(const void * nvbufsurface)
     result = cuGraphicsResourceGetMappedEglFrame(&frame, resource, 0, 0);
     if (result != CUDA_SUCCESS) {cuGraphicsUnregisterResource(resource);}
   }
-  if (result == CUDA_SUCCESS && frame.frameType != CU_EGL_FRAME_TYPE_PITCH) {
+  if (result == CUDA_SUCCESS && (frame.frameType != CU_EGL_FRAME_TYPE_PITCH ||
+    frame.planeCount != surface->surfaceList[0].planeParams.num_planes))
+  {
     cuGraphicsUnregisterResource(resource);
     result = CUDA_ERROR_INVALID_VALUE;
   }
@@ -161,7 +162,7 @@ NvmmView::NvmmView(const void * nvbufsurface)
       cuGraphicsUnregisterResource(resource);
       NvBufSurfaceUnMapEglImage(surface, 0);
       resource_ = nullptr;
-      throw std::runtime_error("NVMM plane pointer or pitch is unusable");
+      throw BackendError("NVMM plane pointer or pitch is unusable");
     }
   }
   width = static_cast<int>(frame.width);
@@ -170,7 +171,7 @@ NvmmView::NvmmView(const void * nvbufsurface)
     cuGraphicsUnregisterResource(resource);
     NvBufSurfaceUnMapEglImage(surface, 0);
     resource_ = nullptr;
-    throw std::runtime_error("NVMM EGL frame size does not match the surface");
+    throw BackendError("NVMM EGL frame size does not match the surface");
   }
 }
 

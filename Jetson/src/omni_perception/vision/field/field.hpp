@@ -10,6 +10,8 @@
 // 默认参数针对紫色边框、红色场地；角点顺序固定为图像中的 TL/TR/BR/BL。
 
 #include <opencv2/core.hpp>
+#include <omni_interfaces/common/core/camera_projection.hpp>
+#include <optional>
 #include <functional>
 #include <string>
 #include <vector>
@@ -36,6 +38,8 @@ struct CandidateScore
 // 纯值场地算法参数；使用前统一检查尺寸、比例和门槛范围。
 struct FieldConfig
 {
+  // 仅相机有标定时可从本帧的实测远边、黑带及侧墙恢复被画面截断的近端。
+  std::optional<rescue::CameraProjection> camera;
   // 新参数同时登记节点字段映射、统一配置及 validateFieldConfig；核心默认值仅供直接开发 API 使用。
   // ---- [分组] 处理尺寸：宽为正像素数；仅高度为 0 时按源图宽高比推算 ----
   int proc_width = 640;
@@ -271,7 +275,7 @@ struct FieldResult
 {
   bool ok = false;
   std::string state = "SEARCH";        // SEARCH / LOCATE / TRACK
-  std::string quality = "unknown";     // 可为 good/degraded/prior_fallback/hold/overflow/none 等诊断值
+  std::string quality = "unknown";     // 可为 good/degraded/hold/overflow/none 等诊断值
   std::string reason;
   // 内部地面（内沿，z=0）的 TL/TR/BR/BL，均为处理分辨率像素。缺失的区留空。
   std::vector<cv::Point2f> corners;

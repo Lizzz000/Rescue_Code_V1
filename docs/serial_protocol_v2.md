@@ -20,7 +20,7 @@ C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[cha
 
 `0x10` 状态位 `flags` 定义：`bit0 = ENABLED`、`bit1 = WATCHDOG_LATCHED`、`bit2 = IMU_READY`、`bit3 = MOTOR_FAULT`；IMU 就绪时 `gyro_z_mradps` 上报经零偏校准与死区滤波后的角速度。
 
-本次连接收到有效 `0x10` 后驱动才报告 `link_online`。串口断开、连续 250 ms 没有有效遥测、**`stamp_ms` 回退（STM32 重启）**或 **`stamp_ms` 连续超过 250 ms 无递增（时间戳冻结）**时判定离线并切回 `Disable`。夹爪回执不延长在线时间，且活跃 `0x02` 事务期间忽略 `0x10` 中滞后的 `gripper_state`。IMU 未就绪时清除就绪标志，底盘改用轮速积分，驱动暂停发布 IMU 消息。
+本次连接收到有效 `0x10` 后驱动才报告 `link_online`。串口断开、连续 250 ms 没有有效遥测、**`stamp_ms` 回退超过 50 ms 或倒退至零（正常 32 位回绕除外）**或 **`stamp_ms` 连续超过 250 ms 无递增（时间戳冻结）**时判定离线，清除在途夹爪事务和旧速度并发送 `Disable`，已急停时保持主动刹车。小幅乱序帧不刷新在线时间。重启后收到新周期递增帧才恢复。夹爪回执不延长在线时间，且活跃 `0x02` 事务期间忽略 `0x10` 中滞后的 `gripper_state`。IMU 未就绪时清除就绪标志，底盘改用轮速积分，驱动暂停发布 IMU 消息。
 
 同一夹爪请求在首次执行后 200 ms 内重传，且编号、动作、目标角和有效超时相同，STM32 只补发当前回执，不重启动作和计时。
 

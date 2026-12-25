@@ -263,6 +263,11 @@ static inline void ChassisCore_SetMotorFault(ChassisCoreState *st, bool fault)
     if (fault)
     {
         st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_MOTOR_FAULT) & (uint8_t)~CHASSIS_FLAG_ENABLED);
+        /* BSP 按 mode 驱动轮子，故障时立即失能，保留已经生效的主动刹车。 */
+        if (st->mode != CHASSIS_MODE_ESTOP_BRAKE)
+        {
+            st->mode = CHASSIS_MODE_DISABLE;
+        }
         ChassisCore_ZeroCommand(st);
     }
     else
@@ -495,6 +500,15 @@ static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const Chassis
     latched = (uint8_t)((st->flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U);
     st->last_cmd_ms = now_ms;
     st->cmd_seen = 1U;
+    /* 看门狗已锁存时仍应响应主动刹车，不允许使能命令降级制动。 */
+    if (cmd->mode == CHASSIS_MODE_ESTOP_BRAKE)
+    {
+        st->mode = CHASSIS_MODE_ESTOP_BRAKE;
+        st->disable_streak = 0U;
+        st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
+        ChassisCore_ZeroCommand(st);
+        return;
+    }
     if (latched)
     {
         if (cmd->mode == CHASSIS_MODE_DISABLE)
@@ -505,6 +519,7 @@ static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const Chassis
             }
             if (st->disable_streak >= CHASSIS_CORE_UNLOCK_FRAMES)
             {
+                st->mode = CHASSIS_MODE_DISABLE;
                 st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_WATCHDOG_LATCHED);
                 st->disable_streak = 0U;
             }
@@ -552,6 +567,12 @@ static inline void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisG
     uint32_t timeout_ms;
     if ((st == NULL) || (cmd == NULL))
     {
+        return;
+    }
+    if ((st->mode == CHASSIS_MODE_ESTOP_BRAKE) || ((st->flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U))
+    {
+        /* 拒绝本次请求，不覆盖已交给执行器的事务及其终态回执。 */
+        ChassisCore_QueueGripperAckFor(st, cmd->req_id, CHASSIS_GRIPPER_REJECTED, st->gripper_pos_01deg);
         return;
     }
     /* 上位机每 50 ms 最多重发两次。短窗口内只补回执，重启后允许复用序号。 */
@@ -694,7 +715,10 @@ static inline void ChassisCore_Tick1kHz(
     if ((st->cmd_seen != 0U) && ChassisCore_ElapsedExceeds(now_ms, st->last_cmd_ms, CHASSIS_CORE_WATCHDOG_MS))
     {
         ChassisCore_ZeroCommand(st);
-        st->mode = CHASSIS_MODE_DISABLE;
+        if (st->mode != CHASSIS_MODE_ESTOP_BRAKE)
+        {
+            st->mode = CHASSIS_MODE_DISABLE;
+        }
         st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_WATCHDOG_LATCHED) & (uint8_t)~CHASSIS_FLAG_ENABLED);
         st->disable_streak = 0U;
     }

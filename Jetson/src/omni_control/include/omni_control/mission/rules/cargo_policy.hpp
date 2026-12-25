@@ -39,8 +39,6 @@ struct CargoDecision
 CargoDecision evaluateCargoPolicy(
   const std::string & class_id,
   const CargoIds & ids,
-  TripPhase trip_phase,
-  std::uint32_t delivered_supply_count,
-  std::uint32_t max_supply_count = 2U);
+  TripPhase trip_phase);
 
 }  // namespace omni_control_mission

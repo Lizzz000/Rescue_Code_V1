@@ -55,8 +55,8 @@ public:
   bool hasSeg() const {return static_cast<bool>(segmentor_);}
   bool hasField() const {return field_locator_.has_value();}
   cv::Size segInput() const;
-  // nvmm：同一帧的 NvBufSurface（见 CameraFrame::nvmm），非空时推理前处理直接在 GPU 上读它。
-  SegRun segment(const cv::Mat & image, bool want_label_mask, const void * nvmm = nullptr) const;
+  // 分割只借用 NVMM，调用方负责保持表面到 GPU 同步完成。
+  SegRun segment(const void * nvmm, bool want_label_mask) const;
   FieldResult field(const cv::Mat & image);
   void resetField();
   const DetectorConfig & config() const {return config_;}

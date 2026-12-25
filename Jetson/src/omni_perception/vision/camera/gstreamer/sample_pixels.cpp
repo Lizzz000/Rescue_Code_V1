@@ -8,10 +8,11 @@
 
 #include "camera/neon/i420.hpp"
 #if VISION_ENABLE_NVMM
+#include "camera/gstreamer/gstreamer.hpp"
 #include "camera/gstreamer/nvmm_pixels.hpp"
 #endif
 
-namespace vision_camera::detail {
+namespace vision_camera {
 #if VISION_ENABLE_NVMM
 namespace {
 struct NvmmSampleMap {
@@ -29,8 +30,7 @@ struct NvmmSampleMap {
   }
 };
 
-// CPU 侧从 NVMM 的各平面直接转换为独占的 BGR 图像，CUDA 推理仍读取同一块 NVMM。
-bool copyNvmm(GstSample * sample, GstBuffer * buffer, cv::Mat & image,
+bool retainNvmm(GstSample * sample, GstBuffer * buffer, cv::Size size,
   std::string & error, std::shared_ptr<void> & nvmm)
 {
   // NvBufSurface 描述符属于 GstBuffer 映射，最后一个消费者释放帧时才解除映射并归还 sample。
@@ -42,7 +42,20 @@ bool copyNvmm(GstSample * sample, GstBuffer * buffer, cv::Mat & image,
     return false;
   }
   auto * surface = reinterpret_cast<NvBufSurface *>(mapped->map.data);
-  const bool copied = withNvmmCpuPixels(surface, error,
+  if (!detail::validNvmmLayout(surface, error)) {return false;}
+  const auto & params = surface->surfaceList[0];
+  if (static_cast<int>(params.width) != size.width || static_cast<int>(params.height) != size.height) {
+    error = "NVMM surface size does not match appsink caps";
+    return false;
+  }
+  nvmm = std::shared_ptr<void>(std::move(mapped), surface);
+  return true;
+}
+}  // namespace
+
+bool copyNvmmBgr(void * nvmm, cv::Mat & image, std::string & error)
+{
+  return detail::withNvmmCpuPixels(static_cast<NvBufSurface *>(nvmm), error,
     [&](const NvBufSurfaceParams & params) {
       const int width = static_cast<int>(params.width);
       const int height = static_cast<int>(params.height);
@@ -58,15 +71,11 @@ bool copyNvmm(GstSample * sample, GstBuffer * buffer, cv::Mat & image,
         image = fullRangeI420ToBgr(luma, cb, cr);
       }
     });
-  if (!copied) {return false;}
-  nvmm = std::shared_ptr<void>(std::move(mapped), surface);
-  return true;
 }
-}  // namespace
 #endif
 
-bool copySamplePixels(GstSample * sample, cv::Mat & image, std::string & error, bool require_bgr,
-  std::shared_ptr<void> & nvmm)
+bool detail::readSample(GstSample * sample, cv::Mat & image, cv::Size & size, std::string & error,
+  bool require_bgr, std::shared_ptr<void> & nvmm)
 {
   GstVideoInfo info;
   gst_video_info_init(&info);
@@ -84,9 +93,10 @@ bool copySamplePixels(GstSample * sample, cv::Mat & image, std::string & error, 
       std::string(gst_video_format_to_string(format)) + (has_nvmm ? " in NVMM" : "");
     return false;
   }
+  size = cv::Size(GST_VIDEO_INFO_WIDTH(&info), GST_VIDEO_INFO_HEIGHT(&info));
   if (has_nvmm) {
 #if VISION_ENABLE_NVMM
-    return copyNvmm(sample, buffer, image, error, nvmm);
+    return retainNvmm(sample, buffer, size, error, nvmm);
 #else
     (void)nvmm;
     error = "NVMM capture is unavailable in this build";
@@ -97,8 +107,8 @@ bool copySamplePixels(GstSample * sample, cv::Mat & image, std::string & error, 
     error = std::string("unsupported appsink raw format: ") + gst_video_format_to_string(format);
     return false;
   }
-  const int width = GST_VIDEO_INFO_WIDTH(&info);
-  const int height = GST_VIDEO_INFO_HEIGHT(&info);
+  const int width = size.width;
+  const int height = size.height;
   if (width <= 0 || height <= 0 ||
     (format == GST_VIDEO_FORMAT_I420 && (width % 2 || height % 2 || height > G_MAXINT / 3 * 2)))
   {
@@ -137,4 +147,4 @@ bool copySamplePixels(GstSample * sample, cv::Mat & image, std::string & error, 
   }
   return true;
 }
-}  // namespace vision_camera::detail
+}  // namespace vision_camera

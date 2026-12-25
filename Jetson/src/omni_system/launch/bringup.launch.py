@@ -8,7 +8,7 @@ from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 from launch_ros.parameter_descriptions import ParameterValue
 
-from omni_system.config_loader import compile_node_params, load_and_validate, route_summary
+from omni_system.config_loader import compile_node_params, load_and_validate, route_summary, validate_baudrate
 from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PROFILES
 
 
@@ -21,7 +21,10 @@ def _launch_setup(context, *args, **kwargs):
     baudrate_text = LaunchConfiguration('baudrate').perform(context).strip()
     departure_zone = LaunchConfiguration('departure_zone').perform(context).strip()
     safe_zone = LaunchConfiguration('safe_zone').perform(context).strip()
-    preview = LaunchConfiguration('preview').perform(context).strip().lower() == 'true'
+    preview_text = LaunchConfiguration('preview').perform(context).strip().lower()
+    if preview_text not in ('true', 'false'):
+        raise RuntimeError('preview must be true or false')
+    preview = preview_text == 'true'
     auto_start = LaunchConfiguration('auto_start').perform(context).strip().lower()
     config_arg = LaunchConfiguration('config').perform(context).strip()
 
@@ -43,7 +46,12 @@ def _launch_setup(context, *args, **kwargs):
         vision_share=perception_share,
         departure_zone_override=departure_zone,
         safe_zone_override=safe_zone,
+        profile=profile,
     )
+    if baudrate_text:
+        compiled['chassis_node']['baudrate'] = validate_baudrate(baudrate_text)
+    if auto_start not in ('', 'true', 'false'):
+        raise RuntimeError('auto_start must be true or false')
     if auto_start:
         compiled['mission_node']['auto_start'] = auto_start == 'true'
     route = LogInfo(
@@ -53,8 +61,6 @@ def _launch_setup(context, *args, **kwargs):
 
     if serial_device:
         compiled['chassis_node']['serial_device'] = serial_device
-    if baudrate_text:
-        compiled['chassis_node']['baudrate'] = int(baudrate_text)
 
     xacro_file = system_share / 'urdf' / 'omni_robot.urdf.xacro'
     xacro_cmd = ['xacro ', str(xacro_file)]
@@ -158,10 +164,10 @@ def generate_launch_description():
         DeclareLaunchArgument('baudrate', default_value=''),
         DeclareLaunchArgument('departure_zone', default_value='',
                               description='1..4, zone_1..zone_4 or a color alias'),
-        DeclareLaunchArgument('safe_zone', default_value='', choices=['', 'auto', 'red', 'blue']),
-        DeclareLaunchArgument('auto_start', default_value='', choices=['', 'true', 'false'],
+        DeclareLaunchArgument('safe_zone', default_value=''),
+        DeclareLaunchArgument('auto_start', default_value='',
                               description='false waits for a Start command'),
-        DeclareLaunchArgument('preview', default_value='false', choices=['true', 'false'],
+        DeclareLaunchArgument('preview', default_value='false',
                               description='Print the route without starting any nodes'),
         OpaqueFunction(function=_launch_setup),
     ])

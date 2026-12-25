@@ -49,13 +49,11 @@ private:
     TrackerParameters tracker{};
     std::int64_t image_width{1920};
     std::int64_t image_height{1080};
-    double blue_distance_ratio{0.10};
     std::vector<std::int64_t> candidate_classes;
     std::vector<double> candidate_class_points;
     std::int64_t blue_class{1};
     std::int64_t first_class{0};
-    std::vector<std::int64_t> supply_classes;
-    std::int64_t max_supply_count{12};
+    SelectionPolicy selection{};
   };
 
   void declareAndLoadParameters();
@@ -68,7 +66,8 @@ private:
   void checkTimeout();
   void clearOutputs(const builtin_interfaces::msg::Time & stamp);
 
-  bool parameters_declared_{false};
+  std::vector<PixelBox> fresh_blues_;
+  std::string blue_id_;
   Settings settings_{};
   std::unique_ptr<SegTracker> tracker_;
   std::unique_ptr<TargetSelector> selector_;

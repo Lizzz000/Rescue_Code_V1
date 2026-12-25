@@ -12,6 +12,7 @@
 #include "camera/camera.hpp"
 #include "node/detector.hpp"
 #include "runtime/frame_rate_limiter.hpp"
+#include "runtime/runtime_log.hpp"
 
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -105,6 +106,7 @@ private:
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr set_field_service_;
   rclcpp::TimerBase::SharedPtr status_timer_;
 
+  RuntimeLog runtime_log_;
   std::unique_ptr<DetectRuntime> runtime_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr mode_param_cb_;
 };

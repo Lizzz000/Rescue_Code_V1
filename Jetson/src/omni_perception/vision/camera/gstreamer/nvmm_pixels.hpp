@@ -7,9 +7,8 @@
 #include <utility>
 
 namespace vision_camera::detail {
-// 回调须在解映射前用完 CPU 像素，不能留存平面指针。
-template<class Copy>
-bool withNvmmCpuPixels(NvBufSurface * surface, std::string & error, Copy && copy)
+// CPU 拷贝与 CUDA 映射都必须在解引用表面及平面前验证同一布局。
+inline bool validNvmmLayout(const NvBufSurface * surface, std::string & error)
 {
   if (!surface || !surface->surfaceList || surface->batchSize < 1 || surface->numFilled != 1) {
     error = "NVMM capture requires one populated surface";
@@ -50,6 +49,16 @@ bool withNvmmCpuPixels(NvBufSurface * surface, std::string & error, Copy && copy
       return false;
     }
   }
+  return true;
+}
+
+// 回调须在解映射前用完 CPU 像素，不能留存平面指针。
+template<class Copy>
+bool withNvmmCpuPixels(NvBufSurface * surface, std::string & error, Copy && copy)
+{
+  if (!validNvmmLayout(surface, error)) {return false;}
+  const auto & params = surface->surfaceList[0];
+  const auto planes = params.planeParams.num_planes;
   if (NvBufSurfaceMap(surface, 0, -1, NVBUF_MAP_READ) != 0) {
     error = "NvBufSurfaceMap failed";
     return false;

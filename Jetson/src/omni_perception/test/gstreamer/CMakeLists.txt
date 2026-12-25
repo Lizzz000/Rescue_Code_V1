@@ -27,10 +27,29 @@ else()
   target_compile_definitions(test_capture_startup PRIVATE VISION_ENABLE_NVMM=0)
 endif()
 
-if(COMMAND ament_add_test)
-  ament_add_test(test_capture_startup COMMAND $<TARGET_FILE:test_capture_startup>
-    GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 15)
-else()
-  add_test(NAME test_capture_startup COMMAND test_capture_startup)
-  set_tests_properties(test_capture_startup PROPERTIES TIMEOUT 15)
-endif()
+# 以模拟的 Jetson SDK 验证 NVMM 采集分流，避免依赖实机或向生产库注入测试符号。
+add_executable(test_nvmm_capture test_nvmm_capture.cpp
+  ../../vision/camera/gstreamer/gstreamer.cpp ../../vision/camera/gstreamer/sample_pixels.cpp
+  ../../vision/camera/neon/i420.cpp ../../vision/camera/v4l2_controls.cpp)
+target_compile_features(test_nvmm_capture PRIVATE cxx_std_17)
+target_compile_definitions(test_nvmm_capture PRIVATE VISION_ENABLE_NVMM=1)
+target_include_directories(test_nvmm_capture PRIVATE ../nvmm/stubs ../../vision ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(test_nvmm_capture PRIVATE
+  PkgConfig::GSTREAMER_APP PkgConfig::GSTREAMER_VIDEO Threads::Threads ${OpenCV_LIBS})
+target_link_options(test_nvmm_capture PRIVATE "-Wl,--wrap=gst_app_sink_try_pull_sample")
+
+add_executable(test_nvmm_runtime test_nvmm_runtime.cpp ../../vision/runtime/detect_runtime.cpp)
+target_compile_features(test_nvmm_runtime PRIVATE cxx_std_17)
+target_compile_definitions(test_nvmm_runtime PRIVATE VISION_ENABLE_NVMM=1)
+target_include_directories(test_nvmm_runtime PRIVATE ../../.. ../../vision ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(test_nvmm_runtime PRIVATE Threads::Threads ${OpenCV_LIBS})
+
+foreach(test_name IN ITEMS test_capture_startup test_nvmm_capture test_nvmm_runtime)
+  if(COMMAND ament_add_test)
+    ament_add_test(${test_name} COMMAND $<TARGET_FILE:${test_name}>
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 15)
+  else()
+    add_test(NAME ${test_name} COMMAND ${test_name})
+    set_tests_properties(${test_name} PROPERTIES TIMEOUT 15)
+  endif()
+endforeach()

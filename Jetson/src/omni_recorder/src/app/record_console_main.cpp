@@ -74,7 +74,10 @@ int main(int argc, char** argv) {
     server.set_read_timeout(2, 0).set_write_timeout(2, 0).set_payload_max_length(4096);
     server.set_default_headers({{"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"}});
     const auto output = std::filesystem::canonical(options.output_dir);
-    server.Get("/", [&](const httplib::Request&, httplib::Response& res) { res.set_content(record::web_page, "text/html; charset=utf-8"); });
+    server.Get("/", [&](const httplib::Request&, httplib::Response& res) {
+      res.set_content(reinterpret_cast<const char*>(record::web_page_bytes),
+                      sizeof(record::web_page_bytes), "text/html; charset=utf-8");
+    });
     server.Get("/api/status", [&](const httplib::Request&, httplib::Response& res) { res.set_content(console.status().dump(), "application/json; charset=utf-8"); });
     server.Get("/preview.jpg", [&](const httplib::Request&, httplib::Response& res) {
       const auto frame = console.preview();
@@ -143,7 +146,10 @@ int main(int argc, char** argv) {
         auto progressed = record::monotonic_ns();
         record::FrameParser parser([&](record::FramePtr frame) { progressed = record::monotonic_ns(); console.receive(std::move(frame)); });
         const auto result = camera.Get("/stream.mjpg", [&](const httplib::Response& res) {
-          return res.status == 200 && res.get_header_value("Content-Type").find("multipart/x-mixed-replace") == 0;
+          if (res.status != 200 || res.get_header_value("Content-Type").find("multipart/x-mixed-replace") != 0) return false;
+          // 连接和等待响应头不占用首帧的接收时间。
+          progressed = record::monotonic_ns();
+          return true;
         }, [&](const char* bytes, std::size_t length) {
           if (stopped.load()) return false;
           if (record::monotonic_ns() - progressed > 2000000000ULL) { failure = "完整相机帧接收超时，正在重连"; return false; }

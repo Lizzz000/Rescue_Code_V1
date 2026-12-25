@@ -22,21 +22,6 @@
 #include <type_traits>
 #include <utility>
 
-namespace vision
-{
-enum class GraphCaptureDecision {captured, fallback, failure};
-
-// 调用者先收齐真实 CUDA 状态；致命错误优先于不兼容，缺提交/资源本身不能授权回退。
-constexpr GraphCaptureDecision graphCaptureDecision(
-  bool complete, bool unsupported, bool cuda_failed) noexcept
-{
-  if (cuda_failed) {return GraphCaptureDecision::failure;}
-  if (unsupported) {return GraphCaptureDecision::fallback;}
-  return complete ? GraphCaptureDecision::captured : GraphCaptureDecision::failure;
-}
-
-}  // namespace vision
-
 #include "yolo/engine/engine.hpp"
 
 #include <cstddef>

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <geometry_msgs/msg/twist.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -18,6 +19,8 @@
 #include "omni_interfaces/srv/mission_control.hpp"
 #include "omni_interfaces/srv/set_drive_mode.hpp"
 #include "omni_control/mission/fsm/mission_fsm.hpp"
+#include "omni_control/mission/fsm/transport_feedback.hpp"
+#include "omni_control/mission/vision/observation_window.hpp"
 
 namespace omni_control
 {
@@ -48,18 +51,20 @@ private:
 
   omni_control_mission::OmniMissionStateMachine fsm_;
   omni_control_mission::MissionInput input_{};
+  omni_control_mission::TransportFeedback feedback_;
   bool use_sim_time_{false};
   std::chrono::steady_clock::time_point steady_epoch_{std::chrono::steady_clock::now()};
   int image_width_{1920};
   int image_height_{1080};
-  omni_control_mission::CameraProjection camera_{};
+  rescue::CameraProjection camera_{};
   double gripper_open_deg_{0.0};
   double gripper_close_deg_{-50.0};
   std::uint16_t gripper_timeout_ms_{1500U};
   double last_telemetry_rx_s_{-1.0};
-  double last_target_rx_s_{-1.0};
-  double last_field_rx_s_{-1.0};
-  double last_detections_rx_s_{-1.0};
+  omni_control_mission::ObservationWindow target_window_;
+  omni_control_mission::ObservationWindow field_window_;
+  omni_control_mission::ObservationWindow detections_window_;
+  std::optional<recognition::TaskSession> vision_session_;
   std::string last_requested_vision_task_;
   std::string departure_zone_{"left_red"};
   double last_vision_req_s_{-1.0};
