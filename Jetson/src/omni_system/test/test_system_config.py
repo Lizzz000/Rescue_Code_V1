@@ -29,7 +29,8 @@ def _extract_field_keys(field_hpp: Path) -> set[str]:
 
 
 def test_system_config() -> None:
-    assert set(PROFILES) == {'observe', 'teleop', 'autonomy'}
+    assert set(PROFILES) == {'observe', 'teleop', 'autonomy', 'calibration'}
+    assert PROFILES['calibration'] == ('driver', 'vision')
     assert set(COMPOSABLE_PLUGINS) == {'driver', 'vision', 'tracker', 'mission'}
     assert MANAGED_LIFECYCLE_ORDER == (
         'chassis_node', 'detect_node', 'target_tracker_node', 'mission_node')
@@ -37,6 +38,14 @@ def test_system_config() -> None:
     cfg = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
     params = compile_node_params(cfg, workspace_root=SRC.parent)
     assert params['chassis_node']['baudrate'] == 921600
+    assert 'chassis_radius_m' not in params['chassis_node']
+    assert 'wheel_radius_m' not in params['chassis_node']
+    assert float(params['urdf_args']['chassis_radius']) == 0.115
+    assert float(params['urdf_args']['wheel_radius']) == 0.035
+    calibration = compile_node_params(cfg, profile='calibration')
+    assert calibration['detect_node']['publish_raw'] is True
+    assert calibration['detect_node']['task'] == calibration['detect_node']['active_task'] == 'field'
+    assert params['detect_node']['publish_raw'] == bool(cfg['vision']['detect'].get('publish_raw', False))
     assert params['mission_node']['auto_start'] is True
     for removed in ('match_duration_s', 'max_total_deliveries', 'max_supply_count'):
         assert removed not in cfg['match']

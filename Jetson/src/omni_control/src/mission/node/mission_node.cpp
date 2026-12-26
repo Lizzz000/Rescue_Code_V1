@@ -206,7 +206,7 @@ MissionNode::CallbackReturn MissionNode::on_configure(const rclcpp_lifecycle::St
         last_telemetry_rx_s_ = now_s;
         input_.link_online = msg->link_online;
         input_.imu_ready = msg->imu_ready;
-        input_.yaw_rate_rad_s = msg->imu_ready ? msg->gyro_z_rad_s : msg->wz_rad_s;
+        input_.yaw_rate_rad_s = msg->gyro_z_rad_s;
         input_.watchdog_latched = msg->watchdog_latched;
         input_.motor_fault = msg->motor_fault;
         const bool pose_finite = std::isfinite(msg->odom_x_m) &&

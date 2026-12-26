@@ -5,6 +5,11 @@
 #include <string.h>
 
 #include "chassis_core.h"
+#include "bmi088_gyro.h"
+
+static const float nominal[3][3] = {
+    {35, -90, 115}, {35, 30, 115}, {35, 150, 115}
+};
 #include "chassis_protocol.h"
 
 static int hex_nibble(char text)
@@ -196,28 +201,29 @@ static void test_kinematics_odometry_and_watchdog(void)
     ChassisCoreState st;
     ChassisVelocityCmd cmd;
 
-    ChassisCore_InverseKinematics(0.0f, 1000.0f, 0.0f, 160.0f, wheels);
+    assert(ChassisCore_Init(&st, nominal));
+    ChassisCore_InverseKinematics(&st, 0.0f, 1000.0f, 0.0f, wheels);
     /* 按 CAN 1/2/3 固定轮序检查，防止正逆解同时写反却能相互抵消。 */
     assert(fabsf(wheels[0] + 1000.0f) < 1.0e-3f);
     assert(fabsf(wheels[1] - 500.0f) < 1.0e-3f);
     assert(fabsf(wheels[2] - 500.0f) < 1.0e-3f);
-    ChassisCore_ForwardKinematics(wheels, 160.0f, &vx, &vy, &wz);
+    ChassisCore_ForwardKinematics(&st, wheels, &vx, &vy, &wz);
     assert(fabsf(vx) < 1.0e-2f);
     assert(fabsf(vy - 1000.0f) < 1.0e-2f);
     assert(fabsf(wz) < 1.0e-2f);
 
-    ChassisCore_InverseKinematics(1000.0f, 0.0f, 500.0f, 160.0f, wheels);
-    assert(fabsf(wheels[0] - 80.0f) < 1.0e-3f);
-    assert(fabsf(wheels[1] - 946.0254f) < 1.0e-3f);
-    assert(fabsf(wheels[2] + 786.0254f) < 1.0e-3f);
-    ChassisCore_ForwardKinematics(wheels, 160.0f, &vx, &vy, &wz);
+    ChassisCore_InverseKinematics(&st, 1000.0f, 0.0f, 500.0f, wheels);
+    assert(fabsf(wheels[0] - 57.5f) < 1.0e-3f);
+    assert(fabsf(wheels[1] - 923.5254f) < 1.0e-3f);
+    assert(fabsf(wheels[2] + 808.5254f) < 1.0e-3f);
+    ChassisCore_ForwardKinematics(&st, wheels, &vx, &vy, &wz);
     assert(fabsf(vx - 1000.0f) < 1.0e-2f);
     assert(fabsf(vy) < 1.0e-2f);
     assert(fabsf(wz - 500.0f) < 1.0e-2f);
 
-    ChassisCore_Init(&st, 160.0f);
-    ChassisCore_InverseKinematics(1000.0f, 0.0f, 1000.0f, 160.0f, wheels);
-    ChassisCore_IntegrateOdometry(&st, wheels, false, 0, 0.2f);
+    assert(ChassisCore_Init(&st, nominal));
+    ChassisCore_InverseKinematics(&st, 1000.0f, 0.0f, 1000.0f, wheels);
+    ChassisCore_IntegrateOdometry(&st, wheels, true, 1000, 0.2f);
     assert(fabsf(st.x_mm - (cosf(0.1f) * 200.0f)) < 0.5f);
     assert(fabsf(st.y_mm - (sinf(0.1f) * 200.0f)) < 0.5f);
     assert(fabsf(st.yaw_rad - 0.2f) < 1.0e-3f);
@@ -229,9 +235,10 @@ static void test_kinematics_odometry_and_watchdog(void)
     assert((st.flags & CHASSIS_FLAG_IMU_READY) != 0U);
     ChassisCore_IntegrateOdometry(&st, wheels, false, 0, 0.1f);
     assert((st.flags & CHASSIS_FLAG_IMU_READY) == 0U);
-    assert(fabsf(st.yaw_rad - 0.3f) < 1.0e-3f);
+    assert(fabsf(st.yaw_rad - 0.2f) < 1.0e-3f);
+    assert(fabsf(st.meas_wz_mradps - 1000.0f) < 1.0e-3f);
 
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     memset(&cmd, 0, sizeof cmd);
     cmd.seq = 1U;
     cmd.mode = CHASSIS_MODE_ENABLE;
@@ -256,17 +263,93 @@ static void test_kinematics_odometry_and_watchdog(void)
     assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) == 0U);
 }
 
+static void test_calibrated_wheel_geometry(void)
+{
+    ChassisCoreState st;
+    float wheels[3];
+    float vx, vy, wz;
+    assert(ChassisCore_Init(&st, nominal));
+    ChassisCore_InverseKinematics(&st, 0.0f, 0.0f, 1000.0f, wheels);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        assert(fabsf(wheels[i] - 115.0f) < 1e-4f);
+        assert(st.geometry.wheel_radius_mm[i] == 35.0f);
+    }
+
+    /* 刻意选用不对称的轮径、切向和力臂，固定 120° 模型无法通过。 */
+    const float measured[3][3] = {
+        {34.0f, -90.0f, 110.0f},
+        {35.0f, 0.0f, 115.0f},
+        {36.0f, 135.0f, 120.0f}
+    };
+    const float singular[3][3] = {
+        {35.0f, 0.0f, 110.0f},
+        {35.0f, 0.0f, 115.0f},
+        {35.0f, 0.0f, 120.0f}
+    };
+    assert(ChassisCore_SetGeometry(&st, measured));
+    assert(!ChassisCore_SetGeometry(&st, singular));
+    ChassisCore_InverseKinematics(&st, 300.0f, -100.0f, 2000.0f, wheels);
+    assert(fabsf(wheels[0] - 320.0f) < 1e-3f);
+    assert(fabsf(wheels[1] - 530.0f) < 1e-3f);
+    assert(fabsf(wheels[2] + 42.84271f) < 1e-3f);
+    assert(st.geometry.wheel_radius_mm[0] == 34.0f && st.geometry.wheel_radius_mm[2] == 36.0f);
+    st.max_wheel_mmps = 420.0f;
+    st.wheel_limit_mmps[0] = 160.0f;
+    ChassisCore_DesaturateWheels(&st, wheels);
+    ChassisCore_ForwardKinematics(&st, wheels, &vx, &vy, &wz);
+    assert(fabsf(vx - 150.0f) < 1e-3f && fabsf(vy + 50.0f) < 1e-3f);
+    assert(fabsf(wz - 1000.0f) < 1e-3f);
+}
+
+static void test_realtime_yaw_feedback(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd cmd = {0};
+    const float stopped[3] = {0};
+    assert(ChassisCore_Init(&st, nominal));
+    cmd.seq = 65535U;
+    cmd.mode = CHASSIS_MODE_ENABLE;
+    cmd.vx_mmps = 350;
+    ChassisCore_ApplyVelocity(&st, &cmd, 0U);
+    assert(st.last_cmd_seq == 65535U);
+    ChassisCore_Tick1kHz(&st, 1U, stopped, true, 200);
+    assert(fabsf(st.cmd_wheel_mmps[0] + 3.45f) < 1e-3f);
+    ChassisCore_Tick1kHz(&st, 2U, stopped, true, -200);
+    assert(fabsf(st.cmd_wheel_mmps[0] - 3.45f) < 1e-3f);
+    assert(st.cmd_wz_mradps == 0.0f);
+    cmd.seq = 0U;
+    cmd.vx_mmps = 0;
+    cmd.wz_mradps = 1000;
+    ChassisCore_ApplyVelocity(&st, &cmd, 3U);
+    assert(st.last_cmd_seq == 0U);
+    ChassisCore_Tick1kHz(&st, 3U, stopped, true, 500);
+    assert(fabsf(st.cmd_wheel_mmps[0] - 123.625f) < 1e-3f);
+    ChassisCore_Tick1kHz(&st, 4U, stopped, true, 1000);
+    assert(fabsf(st.cmd_wheel_mmps[0] - 115.0f) < 1e-3f);
+
+    cmd.wz_mradps = 0;
+    ChassisCore_ApplyVelocity(&st, &cmd, 5U);
+    ChassisCore_Tick1kHz(&st, 5U, stopped, true, 1000);
+    assert(st.cmd_wheel_mmps[0] == 0 && st.cmd_wheel_mmps[1] == 0 && st.cmd_wheel_mmps[2] == 0);
+    cmd.mode = CHASSIS_MODE_DISABLE;
+    cmd.vx_mmps = 300;
+    ChassisCore_ApplyVelocity(&st, &cmd, 6U);
+    ChassisCore_Tick1kHz(&st, 6U, stopped, true, -900);
+    assert(st.cmd_wheel_mmps[0] == 0 && st.cmd_wheel_mmps[1] == 0 && st.cmd_wheel_mmps[2] == 0);
+}
+
 static void test_missing_feedback_stops_odometry(void)
 {
     ChassisCoreState st;
     ChassisVelocityCmd cmd = {0};
     ChassisTelemetryFrame telemetry;
     const float measured[3] = {-140.0f, 180.0f, 80.0f};
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     cmd.mode = CHASSIS_MODE_ENABLE;
     cmd.vx_mmps = 450;
     ChassisCore_ApplyVelocity(&st, &cmd, 100U);
-    ChassisCore_Tick1kHz(&st, 100U, measured, false, 0);
+    ChassisCore_Tick1kHz(&st, 100U, measured, true, 250);
     const float x = st.x_mm;
     const float y = st.y_mm;
     const float yaw = st.yaw_rad;
@@ -276,8 +359,14 @@ static void test_missing_feedback_stops_odometry(void)
     assert(st.x_mm == x && st.y_mm == y && st.yaw_rad == yaw);
     assert(telemetry.vx_mmps == 0 && telemetry.vy_mmps == 0 && telemetry.wz_mradps == 0);
     /* 恢复时仅积分新的一拍，不能补算失联时间。 */
-    ChassisCore_Tick1kHz(&st, 131U, measured, false, 0);
+    ChassisCore_Tick1kHz(&st, 131U, measured, true, 250);
     assert(fabsf(st.yaw_rad - 2.0f * yaw) < 1.0e-6f);
+    ChassisCore_Tick1kHz(&st, 132U, NULL, true, 250);
+    assert(fabsf(st.yaw_rad - 3.0f * yaw) < 1.0e-6f);
+    assert((st.flags & CHASSIS_FLAG_IMU_READY) != 0U && st.gyro_z_mradps == 250);
+    ChassisCore_Tick1kHz(&st, 133U, NULL, false, 450);
+    assert((st.flags & CHASSIS_FLAG_IMU_READY) == 0U && st.gyro_z_mradps == 0);
+    assert(fabsf(st.yaw_rad - 3.0f * yaw) < 1.0e-6f);
 }
 
 static void test_yaw_wrap_and_gripper_lifecycle(void)
@@ -298,10 +387,10 @@ static void test_yaw_wrap_and_gripper_lifecycle(void)
     int i = 0;
 
     /* 1. Multi-turn spin (>12 turns) must wrap yaw_rad into [-pi, pi] and avoid int16 saturation */
-    ChassisCore_Init(&st, 160.0f);
-    ChassisCore_InverseKinematics(0.0f, 0.0f, 2000.0f, 160.0f, spin_wheels);
+    assert(ChassisCore_Init(&st, nominal));
+    ChassisCore_InverseKinematics(&st, 0.0f, 0.0f, 2000.0f, spin_wheels);
     for (i = 0; i < 400; ++i) {
-        ChassisCore_IntegrateOdometry(&st, spin_wheels, false, 0, 0.1f);
+        ChassisCore_IntegrateOdometry(&st, spin_wheels, true, 2000, 0.1f);
         assert(fabsf(st.yaw_rad) <= 3.1416f);
     }
     tlm_len = ChassisCore_BuildTelemetryFrame(&st, 100U, telem_bytes);
@@ -312,7 +401,7 @@ static void test_yaw_wrap_and_gripper_lifecycle(void)
     assert(tlm.yaw_mrad >= -3142 && tlm.yaw_mrad <= 3142);
 
     /* 2. Early terminal completion clears busy and prevents false timeout across UINT32_MAX */
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     memset(&gcmd, 0, sizeof gcmd);
     gcmd.req_id = 77U;
     gcmd.action = CHASSIS_GRIPPER_CLOSE;
@@ -370,7 +459,7 @@ static void test_estop_watchdog_gripper_interlock(void)
     ChassisGripperAckFrame ack;
     int calls = 0;
 
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     st.gripper_hook = count_gripper_calls;
     st.gripper_user = &calls;
     ChassisCore_ApplyGripper(&st, &grip, 0U);
@@ -391,7 +480,7 @@ static void test_estop_watchdog_gripper_interlock(void)
     assert(ack.req_id == 42U && ack.status == CHASSIS_GRIPPER_REACHED);
 
     /* 先超时锁存再急停，只有连续三帧禁用才允许恢复。 */
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     st.gripper_hook = count_gripper_calls;
     st.gripper_user = &calls;
     cmd.mode = CHASSIS_MODE_ENABLE;
@@ -423,7 +512,7 @@ static void test_gripper_retry(void)
     SerialFrame frames[4];
     ChassisGripperAckFrame ack;
     int calls = 0;
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     st.gripper_hook = count_gripper_calls;
     st.gripper_user = &calls;
 
@@ -467,7 +556,7 @@ static void test_saturation_rejected_busy_and_battery_u16(void)
     assert(ChassisCore_SaturateI32(NAN) == 0);
 
     /* 2. Unsigned battery_mv > 32767 round-trips cleanly */
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     st.battery_mv = 40000U;
     st.x_mm = 1e12f;
     assert(ChassisCore_BuildTelemetryFrame(&st, 55U, raw) == 34U);
@@ -478,7 +567,7 @@ static void test_saturation_rejected_busy_and_battery_u16(void)
     assert(tlm.odom_x_mm == INT32_MAX);
 
     /* 3. Rejected 0x02 while busy must not clobber active gripper request */
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     cmd.req_id = 10U;
     cmd.action = CHASSIS_GRIPPER_CLOSE;
     cmd.target_01deg = -500;
@@ -557,7 +646,7 @@ static void test_hardening_guards(void)
     }
 
     /* 2. Invalid mode > 2 ignored without corrupting mode or refreshing watchdog */
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     memset(&vcmd, 0, sizeof(vcmd));
     vcmd.mode = CHASSIS_MODE_ENABLE;
     vcmd.vx_mmps = 200;
@@ -604,13 +693,13 @@ static void test_precision_and_safety_hardening(void)
     float desat_wheels[3] = {600.0f, -300.0f, 300.0f};
 
     /* 1. Real elapsed dt integration and duplicate-ms skip */
-    ChassisCore_Init(&st, 160.0f);
-    ChassisCore_Tick1kHz(&st, 100U, wheels, false, 0);
+    assert(ChassisCore_Init(&st, nominal));
+    ChassisCore_Tick1kHz(&st, 100U, wheels, true, 625);
     const float yaw_first = st.yaw_rad;
     assert(yaw_first > 0.0f);
-    ChassisCore_Tick1kHz(&st, 100U, wheels, false, 0);
+    ChassisCore_Tick1kHz(&st, 100U, wheels, true, 625);
     assert(fabsf(st.yaw_rad - yaw_first) < 1e-7f);
-    ChassisCore_Tick1kHz(&st, 110U, wheels, false, 0);
+    ChassisCore_Tick1kHz(&st, 110U, wheels, true, 625);
     assert(st.yaw_rad > yaw_first * 5.0f);
 
     /* 2. NaN wheel speed does not poison odometry */
@@ -620,26 +709,35 @@ static void test_precision_and_safety_hardening(void)
     ChassisCore_IntegrateOdometry(&st, bad_wheels, false, 0, 0.01f);
     assert(st.x_mm == saved_x && st.y_mm == saved_y && st.yaw_rad == saved_yaw);
 
-    /* 3. Gyro bias & deadband calibration suppress stationary drift */
-    ChassisCore_Init(&st, 160.0f);
-    ChassisCore_SetGyroCalibration(&st, 10.0f, 5.0f);
-    ChassisCore_IntegrateOdometry(&st, wheels, true, 13, 0.1f);
-    assert(fabsf(st.yaw_rad) < 1e-7f);
-    assert(st.gyro_z_mradps == 0);
-    ChassisCore_IntegrateOdometry(&st, wheels, true, 110, 0.1f);
-    assert(fabsf(st.yaw_rad - 0.01f) < 1e-4f);
-    assert(st.gyro_z_mradps == 100);
-    ChassisCore_UpdateGyroBiasSample(&st, 20, 0.5f);
-    assert(fabsf(st.gyro_z_bias_mradps - 15.0f) < 1e-4f);
+    /* 静止校准不能跨越运动、掉帧和坏数据。 */
+    GyroBias bias = {0};
+    uint8_t raw_gyro[9] = {0, GYRO_ID, 0, 0, 0, 0, 0, 10, 0};
+    for (uint32_t t = 0; t < 511; ++t) {assert(!Gyro_Decode(&bias, t, raw_gyro).ready);}
+    raw_gyro[3] = 200;
+    assert(!Gyro_Decode(&bias, 511, raw_gyro).ready && bias.count == 0);
+    raw_gyro[3] = 0;
+    assert(!Gyro_Decode(&bias, 512, raw_gyro).ready);
+    assert(!Gyro_Decode(&bias, 520, raw_gyro).ready && bias.count == 1);
+    assert(!Gyro_Decode(&bias, 521, NULL).ready && bias.count == 0);
+    for (uint32_t t = 522; t < 1033; ++t) {assert(!Gyro_Decode(&bias, t, raw_gyro).ready);}
+    GyroSample sample = Gyro_Decode(&bias, 1033, raw_gyro);
+    assert(sample.ready && sample.rate_mradps == 0);
+    raw_gyro[8] = 0x40;
+    assert(Gyro_Decode(&bias, 1034, raw_gyro).rate_mradps == 4363);
+    raw_gyro[8] = 0xc0;
+    assert(Gyro_Decode(&bias, 1035, raw_gyro).rate_mradps == -4363);
+    raw_gyro[1] = 0xff;
+    assert(!Gyro_Decode(&bias, 1036, raw_gyro).ready);
 
     /* 4. Proportional wheel desaturation preserves ratios */
-    ChassisCore_DesaturateWheels(desat_wheels, 300.0f);
+    st.max_wheel_mmps = 300.0f;
+    ChassisCore_DesaturateWheels(&st, desat_wheels);
     assert(fabsf(desat_wheels[0] - 300.0f) < 1e-4f);
     assert(fabsf(desat_wheels[1] + 150.0f) < 1e-4f);
     assert(fabsf(desat_wheels[2] - 150.0f) < 1e-4f);
 
     /* 5. Motor fault interlock forces zero velocity even on ENABLE */
-    ChassisCore_Init(&st, 160.0f);
+    assert(ChassisCore_Init(&st, nominal));
     ChassisCore_SetMotorFault(&st, true);
     memset(&vcmd, 0, sizeof(vcmd));
     vcmd.mode = CHASSIS_MODE_ENABLE;
@@ -700,6 +798,8 @@ int main(void)
     test_golden_roundtrip();
     test_half_sticky_and_crc_resync();
     test_kinematics_odometry_and_watchdog();
+    test_calibrated_wheel_geometry();
+    test_realtime_yaw_feedback();
     test_missing_feedback_stops_odometry();
     test_yaw_wrap_and_gripper_lifecycle();
     test_gripper_retry();

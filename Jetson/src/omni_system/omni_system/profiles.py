@@ -1,6 +1,7 @@
 """Rescue_omni 运行档案、可组合组件插件与生命周期启动顺序定义。"""
 
 PROFILES = {
+    'calibration': ('driver', 'vision'),
     'observe': ('vision', 'tracker'),
     'teleop': ('driver', 'console'),
     'autonomy': ('driver', 'console', 'vision', 'tracker', 'mission'),

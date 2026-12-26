@@ -48,6 +48,7 @@ public:
     arrival_ = now_s;
     stamp_ = stamp_ms;
     wheels_ = wheels;
+    gyro_ = gyro;
     trusted_ = autonomous && imu_ready && std::isfinite(gyro);
     if (!trusted_) {
       slip_ = 0.0;
@@ -112,8 +113,8 @@ public:
         if (docking) {gain = cfg.servo_kp_zone;}
         scale *= 1.0 - std::clamp(gain * horizon * along / speed, 0.0, 0.25);
       }
-      if (!pickup && std::abs(request.wz) < 0.8 && request.wz * wheels_.wz > 0.0) {
-        turn *= 1.0 - std::clamp(cfg.nav_kp_yaw * horizon * wheels_.wz / request.wz, 0.0, 0.30);
+      if (!pickup && std::abs(request.wz) < 0.8 && request.wz * gyro_ > 0.0) {
+        turn *= 1.0 - std::clamp(cfg.nav_kp_yaw * horizon * gyro_ / request.wz, 0.0, 0.30);
       }
     }
 
@@ -160,6 +161,7 @@ private:
   std::uint32_t stamp_{0};
   double arrival_{0.0};
   double backlog_{0.0};
+  double gyro_{0.0};
   double slip_{0.0};
   double last_control_{0.0};
   Twist2D wheels_{};

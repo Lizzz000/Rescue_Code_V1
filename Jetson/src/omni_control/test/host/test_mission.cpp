@@ -402,6 +402,7 @@ MissionInput freshInput()
 {
   MissionInput in;
   in.link_online = true;
+  in.imu_ready = true;
   in.raw_robot_pose = {0.0, 0.0, 0.0, true};
   in.active_vision_task = "seg";
   in.raw_detections_fresh = true;
@@ -500,7 +501,7 @@ void testDepartureSpin(const Pose2D & start)
   cfg.scatter_timeout_s = 8.0;
   OmniMissionStateMachine fsm(cfg);
   MissionInput in = freshInput();
-  // 故意冻结原始里程计，确认开局直行、转圈只按时间推进。
+  // 直行保持初始航向，旋转阶段按测得的航向闭环减速。
   in.raw_robot_pose = {2.0, -1.2, 0.81, true};
   closeAndReach(fsm, in, MissionState::TransitToPile);
   assert(!fsm.homePose().valid);
@@ -526,15 +527,23 @@ void testDepartureSpin(const Pose2D & start)
   for (int i = 0; i < 500 && fsm.state() == MissionState::ScatterPile; ++i) {
     const auto out = fsm.step(in);
     if (fsm.state() == MissionState::ScatterPile) {
-      assert(near(out.twist.wz, cfg.scatter_spin_wz_rad_s, 1e-9));
+      assert(out.twist.wz > 0 && out.twist.wz <= cfg.scatter_spin_wz_rad_s);
       assert(near(out.twist.vx, 0.0, 1e-9));
     }
     rotation += out.twist.wz * dt;
+    in.raw_robot_pose.yaw_rad = std::remainder(0.81 + rotation, 2 * kPi);
     in.now_s += dt;
   }
   assert(fsm.state() == MissionState::SearchAndServoCargo);
   assert(!fsm.homePose().valid);
-  assert(near(rotation, cfg.scatter_spin_angle_rad, cfg.scatter_spin_wz_rad_s * dt));
+  assert(near(rotation, cfg.scatter_spin_angle_rad, cfg.nav_yaw_tol_rad));
+  in.imu_ready = false;
+  const auto lost = fsm.step(in);
+  assert(fsm.state() == MissionState::FaultRecovery);
+  assert(lost.detail == "imu_unavailable" && lost.desired_drive_mode == 0U);
+  in.now_s += 2;
+  fsm.step(in);
+  assert(fsm.state() == MissionState::FaultRecovery);
 }
 
 void bootToSearch(OmniMissionStateMachine & fsm, MissionInput & in)
@@ -1017,6 +1026,15 @@ void testFullDeliveryFlow()
   assert(std::fabs(seek.twist.wz) > 0.0);
   assert(near(seek.twist.vx, 0.0));
   assert(near(seek.twist.vy, 0.0));
+  // 先按闭环转向指令更新 IMU 航向，再让安全区进入画面。
+  auto turn = seek;
+  for (int i = 0; i < 100 && turn.detail == "turn_to_safe_zone"; ++i) {
+    integrate(sim, turn.twist, kDt);
+    writeRaw(in, sim);
+    in.now_s += kDt;
+    turn = fsm.step(in);
+  }
+  assert(near(wrap(cfg.start_pose.yaw_rad + sim.raw_yaw - half_yaw), 0.0, cfg.nav_yaw_tol_rad));
   in.whole_valid = true;
   in.whole_norm_x = cfg.whole_target_x;
   in.whole_norm_y = cfg.whole_target_y - 0.12;
@@ -1251,8 +1269,9 @@ void recoverAfterBadRoi(OmniMissionStateMachine & fsm, MissionInput & in, const 
   if (cfg.roi_fail_turn_away_rad != 0.0) {
     assert(fsm.state() == MissionState::RoiFailRecovery);
     assert(turn.twist.wz * cfg.roi_fail_turn_away_rad > 0.0);
-    // 原始朝向不变，转向依然应按设定时间结束。
+    // 模拟转向完成的航向反馈，负角转动同样需要正确回绕。
     in.now_s += std::fabs(cfg.roi_fail_turn_away_rad / turn.twist.wz) + kDt;
+    in.raw_robot_pose.yaw_rad = wrap(in.raw_robot_pose.yaw_rad + cfg.roi_fail_turn_away_rad);
     fsm.step(in);
   }
   assert(fsm.state() == MissionState::SearchAndServoCargo);

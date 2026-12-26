@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -55,9 +57,18 @@ struct GripperCmd
 };
 
 // STM32 上行遥测数据结构（里程计、IMU、电压与故障标志）。
+struct WheelFeedback
+{
+  std::uint32_t stamp_ms{};
+  std::uint16_t command_seq{};
+  std::array<double, 3> angle_rad{};
+  std::array<double, 3> rate_rad_s{};
+};
+
 struct Stm32Telemetry
 {
   std::uint32_t stamp_ms{0U};
+  std::optional<WheelFeedback> wheels;
   double odom_x_m{0.0};
   double odom_y_m{0.0};
   double yaw_rad{0.0};
@@ -122,6 +133,24 @@ public:
     writeI16(&p[5], clampI16(cmd.target_deg * 10.0));
     writeU16(&p[7], cmd.timeout_ms);
     return SerialFrameCodec::encode(kMsgGripperCmd, p);
+  }
+
+  static constexpr std::uint8_t kMsgWheels = 0x12U;
+
+  static std::optional<WheelFeedback> decodeWheels(const SerialFrame & frame)
+  {
+    if (frame.msg_id != kMsgWheels || frame.payload.size() != 30U) {
+      return std::nullopt;
+    }
+    const auto * data = frame.payload.data();
+    WheelFeedback wheels;
+    wheels.stamp_ms = readU32(data);
+    wheels.command_seq = readU16(data + 4);
+    for (std::size_t i = 0; i < 3; ++i) {
+      wheels.angle_rad[i] = readI32(data + 6 + 4 * i) * 0.001;
+      wheels.rate_rad_s[i] = readI32(data + 18 + 4 * i) * 0.001;
+    }
+    return wheels;
   }
 
   static bool decodeTelemetry(const SerialFrame & frame, Stm32Telemetry & out)

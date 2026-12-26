@@ -16,6 +16,8 @@ uint8 GRIPPER_REJECTED = 5
 
 std_msgs/Header header
 uint32 stm32_stamp_ms
+bool wheels_valid
+uint16 command_seq
 float64 odom_x_m
 float64 odom_y_m
 float64 yaw_rad

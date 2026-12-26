@@ -6,7 +6,7 @@
 | --- | --- |
 | [`docs/`](docs/system_architecture.md) | 系统架构图、14 状态机设计、[串口 v2 协议](docs/serial_protocol_v2.md) 与 [部署调参指南](docs/deployment_and_tuning.md) |
 | [`Jetson/`](Jetson/README.md) | ROS 2 Jazzy `colcon` 工作区（5 个功能包）与 `models/` 模型目录 |
-| [`STM32/`](STM32/README.md) | 大疆 C 板 (`STM32F407IGH6`) + CAN1 + 3 台达妙 DM-H3510，含串口 v2、三轮运动学和实测轮速里程计，未接 IMU 和夹爪 |
+| [`STM32/`](STM32/README.md) | 大疆 C 板 (`STM32F407IGH6`) + CAN1 + 3 台达妙 DM-H3510，含串口 v2、分轮运动学、BMI088 航向闭环和轮速里程计，未接夹爪 |
 | [`tools/`](tools/README.md) | 无硬件宿主机测试、串口 v2 工具（`protocol/`）与 2027 场地仿真（`sim/`） |
 
 ## 快速开始
@@ -15,4 +15,5 @@
 - **分步上车**　构建并加载工作区后运行 `ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false`，核对控制台后按 START。首次上车先按[调参指南](docs/deployment_and_tuning.md)标定相机和夹爪。
 - **Jetson 构建与启动**：进入 `Jetson/` 执行 `colcon build --base-paths src --packages-skip omni_recorder` 与 `ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true`。
 - **控制与配置特性**：底盘端内置 2D 矢量加加速度限幅 S 曲线与防静摩擦最小启动速度补偿，串口层启用低延迟与重启/冻结检测；配置加载阶段按 `schema.json` 校验必填项、波特率白名单与底盘速度约束。
+- **底盘标定**见[实车标定工具](Jetson/tools/chassis_calibration/README.md)。首次上电保持静止，确认 IMU 就绪。
 - **宿主机测试**：在仓库根目录运行 `python tools/run_host_tests.py`。

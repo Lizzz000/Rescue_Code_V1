@@ -61,7 +61,7 @@ def sensors(params):
     </sensor>"""
 
 
-def write_world(path, world, physical_params=None):
+def write_world(path, world, physical_params=None, wheel_geometry=None):
     colors = {'0': '0.04 0.72 0.24', '1': '0.02 0.24 1', '2': '0.02 0.02 0.03', '3': '1 0.36 0.02'}
     floor = [box('mat', '0 0 -0.015', '3 3 0.03', '0.76 0.79 0.82')]
     for side, color in [(-1, '0.75 0.025 0.035'), (1, '0.012 0.26 0.7')]:
@@ -97,7 +97,9 @@ def write_world(path, world, physical_params=None):
           <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>"""
         floor.append("""<collision name="ground"><geometry><plane>
           <normal>0 0 1</normal><size>3 3</size></plane></geometry></collision>""")
-        robot = robot_sdf((world.true_x, world.true_y, world.true_yaw), sensors(physical_params))
+        robot = robot_sdf(
+            (world.true_x, world.true_y, world.true_yaw), sensors(physical_params), wheel_geometry
+        )
     else:
         robot = kinematic_robot(world)
 

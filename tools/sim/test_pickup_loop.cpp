@@ -64,6 +64,7 @@ void runPickup(double image_scale)
   OmniMissionStateMachine fsm(cfg);
   MissionInput in;
   in.link_online = true;
+  in.imu_ready = true;
   in.raw_robot_pose.valid = true;
   const auto ack = [&](const MissionOutput & cmd) {
       assert(cmd.gripper_cmd_seq != 0);
@@ -148,6 +149,7 @@ void runBlueObstacleMultiBlockPickup()
   OmniMissionStateMachine fsm(cfg);
   MissionInput in;
   in.link_online = true;
+  in.imu_ready = true;
   in.raw_robot_pose.valid = true;
   const auto ack = [&](const MissionOutput & cmd) {
       assert(cmd.gripper_cmd_seq != 0);

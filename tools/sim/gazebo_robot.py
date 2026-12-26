@@ -8,11 +8,7 @@ import math
 CHASSIS_RADIUS_M = 0.160
 CHASSIS_HEIGHT_M = 0.095
 CHASSIS_MASS_KG = 2.40
-# 底盘底面与地面留出轮半径高度，避免车壳擦地。
-CHASSIS_BOTTOM_Z_M = 0.038
-WHEEL_RADIUS_M = 0.038
 WHEEL_WIDTH_M = 0.026
-WHEEL_RING_RADIUS_M = 0.160
 WHEEL_MASS_KG = 0.10
 WHEEL_ANGLES_RAD = (math.pi, -math.pi / 3.0, math.pi / 3.0)
 WHEEL_NAMES = ('rear', 'front_right', 'front_left')
@@ -33,8 +29,8 @@ JAW_LENGTH_M = 0.106
 JAW_GRAB_REAR_X_M = 0.180
 JAW_GRAB_BOTTOM_Z_M = 0.020
 JAW_GRAB_TOP_Z_M = 0.062
-# 前轮顶部 z = 2 * r = 0.076，后桥底面留 4 mm 间隙。
-JAW_OVER_WHEEL_BOTTOM_Z_M = 2.0 * WHEEL_RADIUS_M + 0.004
+# 夹爪后桥的安装高度与轮径标定互相独立。
+JAW_OVER_WHEEL_BOTTOM_Z_M = 0.080
 JAW_OVER_WHEEL_TOP_Z_M = JAW_OVER_WHEEL_BOTTOM_Z_M + 0.012
 JAW_BRIDGE_FRONT_X_M = JAW_GRAB_REAR_X_M + 0.010
 JAW_BODY_THICKNESS_Y_M = 0.012
@@ -130,8 +126,8 @@ def _composite_inertia(
     return com, tuple(inertia)
 
 
-def _base_link_xml(camera_sdf: str) -> str:
-    center_z = CHASSIS_BOTTOM_Z_M + CHASSIS_HEIGHT_M / 2.0
+def _base_link_xml(camera_sdf: str, wheel_radius: float) -> str:
+    center_z = wheel_radius + CHASSIS_HEIGHT_M / 2.0
     ixx, iyy, izz = _chassis_inertia(CHASSIS_MASS_KG, CHASSIS_RADIUS_M, CHASSIS_HEIGHT_M)
     camera_block = ''
     if camera_sdf.strip():
@@ -150,7 +146,6 @@ def _base_link_xml(camera_sdf: str) -> str:
       <izz>{_num(izz)}</izz>
     </inertia>
   </inertial>
-  <!-- 壳体底面 z=0.038，离地 38 mm；顶部 z=0.133。 -->
   <visual name="chassis_visual">
     <pose>0 0 {_num(center_z)} 0 0 0</pose>
     <geometry>
@@ -176,12 +171,12 @@ def _base_link_xml(camera_sdf: str) -> str:
 </link>"""
 
 
-def _wheel_link_xml(name: str, angle: float) -> str:
-    x = WHEEL_RING_RADIUS_M * math.cos(angle)
-    y = WHEEL_RING_RADIUS_M * math.sin(angle)
-    ixx, iyy, izz = _wheel_inertia(WHEEL_MASS_KG, WHEEL_RADIUS_M, WHEEL_WIDTH_M)
+def _wheel_link_xml(name: str, angle: float, ring_radius: float, wheel_radius: float) -> str:
+    x = ring_radius * math.cos(angle)
+    y = ring_radius * math.sin(angle)
+    ixx, iyy, izz = _wheel_inertia(WHEEL_MASS_KG, wheel_radius, WHEEL_WIDTH_M)
     return f"""<link name="wheel_{name}_link">
-  <pose>{_num(x)} {_num(y)} {_num(WHEEL_RADIUS_M)} 0 0 {_num(angle)}</pose>
+  <pose>{_num(x)} {_num(y)} {_num(wheel_radius)} 0 0 {_num(angle)}</pose>
   <inertial>
     <pose>0 0 0 0 0 0</pose>
     <mass>{_num(WHEEL_MASS_KG)}</mass>
@@ -198,7 +193,7 @@ def _wheel_link_xml(name: str, angle: float) -> str:
     <pose>0 0 0 0 1.5707963 0</pose>
     <geometry>
       <cylinder>
-        <radius>{_num(WHEEL_RADIUS_M)}</radius>
+        <radius>{_num(wheel_radius)}</radius>
         <length>{_num(WHEEL_WIDTH_M)}</length>
       </cylinder>
     </geometry>
@@ -211,7 +206,7 @@ def _wheel_link_xml(name: str, angle: float) -> str:
     <pose>0 0 0 0 1.5707963 0</pose>
     <geometry>
       <cylinder>
-        <radius>{_num(WHEEL_RADIUS_M)}</radius>
+        <radius>{_num(wheel_radius)}</radius>
         <length>{_num(WHEEL_WIDTH_M)}</length>
       </cylinder>
     </geometry>
@@ -325,11 +320,15 @@ def _jaw_plugin_xml(side: str) -> str:
 </plugin>"""
 
 
-def robot_sdf(start_pose: tuple[float, float, float], camera_sdf: str) -> str:
+def robot_sdf(
+    start_pose: tuple[float, float, float], camera_sdf: str, wheel_geometry: tuple[float, float]
+) -> str:
     """返回完整 <model name="rescue">；camera_sdf 原样嵌入 base link。"""
     x, y, yaw = (float(value) for value in start_pose)
-    blocks = [_base_link_xml(camera_sdf)]
-    blocks.extend(_wheel_link_xml(name, angle) for name, angle in zip(WHEEL_NAMES, WHEEL_ANGLES_RAD))
+    ring_radius, wheel_radius = wheel_geometry
+    blocks = [_base_link_xml(camera_sdf, wheel_radius)]
+    for name, angle in zip(WHEEL_NAMES, WHEEL_ANGLES_RAD):
+        blocks.append(_wheel_link_xml(name, angle, ring_radius, wheel_radius))
     blocks.append(_jaw_link_xml('jaw_left', 1.0))
     blocks.append(_jaw_link_xml('jaw_right', -1.0))
     blocks.extend(_wheel_joint_xml(name) for name in WHEEL_NAMES)

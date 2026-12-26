@@ -121,21 +121,8 @@ void testOmniVectorClampAndPriority()
   assert(std::fabs(out.velocity.vy_mps + 0.25) < 1e-4);
 }
 
-void testOmniKinematicsAndWatchdog()
+void testTelemetryWatchdog()
 {
-  const auto forward = ChassisSession::wheelVelocitiesRadS(0.38, 0.0, 0.0, 0.16, 0.038);
-  assert(std::fabs(forward[0]) < 1e-6);
-  assert(std::fabs(forward[1] - 8.660254) < 1e-6);
-  assert(std::fabs(forward[2] + 8.660254) < 1e-6);
-  const auto left = ChassisSession::wheelVelocitiesRadS(0.0, 0.38, 0.0, 0.16, 0.038);
-  assert(std::fabs(left[0] + 10.0) < 1e-6);
-  assert(std::fabs(left[1] - 5.0) < 1e-6);
-  assert(std::fabs(left[2] - 5.0) < 1e-6);
-  const auto w = ChassisSession::wheelVelocitiesRadS(0.0, 0.0, 1.0, 0.16, 0.04);
-  assert(std::fabs(w[0] - 4.0) < 1e-6);
-  assert(std::fabs(w[1] - 4.0) < 1e-6);
-  assert(std::fabs(w[2] - 4.0) < 1e-6);
-
   auto mock = std::make_unique<MockSerialPort>();
   auto * raw = mock.get();
   ChassisSession session(std::move(mock), SessionConfig{});
@@ -169,7 +156,7 @@ std::vector<std::uint8_t> gripperAckFrame(std::uint32_t req_id, std::uint8_t sta
 }
 
 std::vector<std::uint8_t> telemetryFrameWithStamp(
-  std::uint32_t stamp_ms, std::uint8_t gripper_state, std::uint8_t flags = 0U)
+  std::uint32_t stamp_ms, std::uint8_t gripper_state, std::uint8_t flags = ChassisProtocol::kFlagImuReady)
 {
   std::vector<std::uint8_t> payload(ChassisProtocol::kTelemetryLen, 0U);
   payload[0] = static_cast<std::uint8_t>(stamp_ms & 0xFFU);
@@ -183,9 +170,35 @@ std::vector<std::uint8_t> telemetryFrameWithStamp(
 
 std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
 {
-  std::vector<std::uint8_t> payload(28U, 0U);
-  payload[27] = gripper_state;
-  return SerialFrameCodec::encode(ChassisProtocol::kMsgTelemetry, payload);
+  return telemetryFrameWithStamp(0U, gripper_state);
+}
+
+void testWheelPairing()
+{
+  using namespace std::chrono_literals;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  const auto wheel = hexToBytes("A502121E39300000FFFF18FCFFFFB80B0000F401000090EEFEFF0000000039300000141F");
+  raw->pushRx(wheel);
+  session.step(t + 1ms, nullptr, nullptr);
+  assert(!session.linkOnline());
+  raw->pushRx(telemetryFrameWithStamp(12345, 0));
+  session.step(t + 2ms, nullptr, nullptr);
+  const auto & measured = session.latestTelemetry().wheels;
+  assert(measured && measured->command_seq == 65535);
+  assert(measured->angle_rad[0] == -1 && measured->angle_rad[2] == 0.5);
+  assert(measured->rate_rad_s[0] == -70 && measured->rate_rad_s[1] == 0);
+  raw->pushRx(wheel);
+  raw->pushRx(telemetryFrameWithStamp(12355, 0, 0));
+  session.step(t + 12ms, nullptr, nullptr);
+  assert(!session.latestTelemetry().wheels);
+  session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 13ms);
+  raw->pushRx(telemetryFrameWithStamp(12365, 0));
+  session.step(t + 22ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::None);
 }
 
 void testMissionCannotReleaseEstop()
@@ -199,6 +212,7 @@ void testMissionCannotReleaseEstop()
   omni_control_mission::OmniMissionStateMachine mission;
   omni_control_mission::MissionInput input;
   input.link_online = true;
+  input.imu_ready = true;
   input.raw_robot_pose = {0, 0, 0, true};
   const auto running = mission.step(input);
   const auto requested = static_cast<DriveMode>(running.desired_drive_mode);
@@ -850,8 +864,9 @@ int main()
   testIdleAckDoesNotCancelTimeout();
   testPlanarRampPreservesDirection();
   testGoldenVectors();
+  testWheelPairing();
   testOmniVectorClampAndPriority();
-  testOmniKinematicsAndWatchdog();
+  testTelemetryWatchdog();
   testLinkRequiresFreshTelemetry();
   testGripperMovingAckStopsRetryAndTelemetryPromotes();
   testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored();

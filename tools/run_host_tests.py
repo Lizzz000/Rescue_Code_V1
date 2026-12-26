@@ -487,6 +487,8 @@ def main() -> int:
         ast.parse(py_file.read_text(encoding='utf-8'), str(py_file))
     print('[OK] Python AST check passed')
 
+    _run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tools/chassis_calibration'], env)
+
     # 6. CLI, system config, console, and lifecycle tests
     _run([sys.executable, '../tools/protocol/serial_codec_cli.py', 'self-test'], env)
     _run([sys.executable, '../tools/protocol/mock_stm32_chassis.py', '--self-test'], env)

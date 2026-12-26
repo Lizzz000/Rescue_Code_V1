@@ -13,6 +13,7 @@ _CRC_NIBBLE = (
 )
 
 GOLDEN_VECTORS = {
+    'wheels': 'A502121E39300000FFFF18FCFFFFB80B0000F401000090EEFEFF0000000039300000141F',
     'velocity': 'A50201090100012C016AFFDC05DB01',
     'gripper': 'A50202092A000000020CFEDC052290',
     'telemetry': 'A502101C39300000DC05000012FDFFFF460CFA009CFFF401EF01C05D0CFE07025CCC',
@@ -65,6 +66,11 @@ def unpack_frame(raw_hex: str) -> dict:
                 'vx_mps': vx / 1000.0, 'vy_mps': vy / 1000.0, 'wz_rad_s': wz / 1000.0,
                 'gyro_z_rad_s': gz / 1000.0, 'battery_v': batt / 1000.0,
                 'gripper_pos_deg': pos / 10.0, 'flags': flags, 'gripper_state': gripper}
+    if msg_id == 0x12 and length == 30:
+        stamp, seq, *values = struct.unpack('<IH6i', payload)
+        return {'type': 'wheels', 'stamp_ms': stamp, 'command_seq': seq,
+                'angle_rad': [v / 1000 for v in values[:3]],
+                'rate_rad_s': [v / 1000 for v in values[3:]]}
     if msg_id == 0x11 and length == 7:
         req_id, status, pos = struct.unpack('<IBh', payload)
         return {'type': 'gripper_ack', 'req_id': req_id, 'status': status,
@@ -73,7 +79,7 @@ def unpack_frame(raw_hex: str) -> dict:
 
 
 def self_test() -> None:
-    """校验四组协议 v2 基准帧的编解码往返一致性。"""
+    """校验五组协议 v2 基准帧的编解码往返一致性。"""
     vel = pack_frame(0x01, struct.pack('<HBhhh', 1, 1, 300, -150, 1500)).hex().upper()
     assert vel == GOLDEN_VECTORS['velocity'], f'velocity mismatch: {vel}'
     grp = pack_frame(0x02, struct.pack('<IBhH', 42, 2, -500, 1500)).hex().upper()
@@ -84,10 +90,12 @@ def self_test() -> None:
     assert tlm == GOLDEN_VECTORS['telemetry'], f'telemetry mismatch: {tlm}'
     ack = pack_frame(0x11, struct.pack('<IBh', 42, 2, -500)).hex().upper()
     assert ack == GOLDEN_VECTORS['gripper_ack'], f'gripper_ack mismatch: {ack}'
+    wheels = struct.pack('<IH6i', 12345, 65535, -1000, 3000, 500, -70000, 0, 12345)
+    assert pack_frame(0x12, wheels).hex().upper() == GOLDEN_VECTORS['wheels']
     for name, vec in GOLDEN_VECTORS.items():
         decoded = unpack_frame(vec)
         assert decoded['type'] == name
-    print('serial_codec_cli self-test PASSED (4 golden vectors verified)')
+    print('serial_codec_cli self-test PASSED (5 golden vectors verified)')
 
 
 def main() -> None:

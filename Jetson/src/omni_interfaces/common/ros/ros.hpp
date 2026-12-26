@@ -269,19 +269,16 @@ int runLifecycleRole(int argc, char ** argv, bool managed = false)
       executor.add_node(node->get_node_base_interface());
       executor.spin();
     }
-    try {
-      if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
-        node->deactivate();
-      }
-    } catch (const rclcpp::exceptions::RCLError & error) {
-      if (!isShutdownContextError(error)) {throw;}
+    // SIGINT 会先使 ROS 上下文失效，此时由析构函数停车和释放资源，不能再发布状态转换。
+    if (rclcpp::ok() &&
+      node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE)
+    {
+      node->deactivate();
     }
-    try {
-      if (node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
-        node->cleanup();
-      }
-    } catch (const rclcpp::exceptions::RCLError & error) {
-      if (!isShutdownContextError(error)) {throw;}
+    if (rclcpp::ok() &&
+      node->get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
+    {
+      node->cleanup();
     }
   } catch (const ConfigurationError & error) {
     std::cerr << "configuration: " << error.what() << '\n';

@@ -13,7 +13,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serial_codec_cli import pack_frame, unpack_frame
 
-RADIUS_M = 0.160
 WATCHDOG_S = 0.250
 GRIPPER_TRAVEL_S = 0.250
 STRESS_PROFILE = {

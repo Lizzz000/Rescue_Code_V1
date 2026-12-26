@@ -103,7 +103,7 @@ void OmniMissionStateMachine::seekFirstSafeZone(const MissionInput & in, Mission
   // 进入己方搜索扇区后看到目标半区，就让视觉同时处理转向和平移。
   const bool direct = field && half.visible && std::fabs(error) <= cfg_.safe_search_half_angle_rad;
   if (safe_scan_dir_ == 0) {
-    if (in.imu_ready && !direct && std::fabs(error) > cfg_.nav_yaw_tol_rad) {
+    if (!direct && std::fabs(error) > cfg_.nav_yaw_tol_rad) {
       out.twist.wz = clampAbs(cfg_.nav_kp_yaw * error, max_rate);
       out.detail = "turn_to_safe_zone";
       return;
@@ -121,15 +121,10 @@ void OmniMissionStateMachine::seekFirstSafeZone(const MissionInput & in, Mission
     out.detail = "approach_whole";
   } else {
     // 左半区在面向己方时的左侧，右半区相反。未见色框时在两侧往复扫描。
-    if (in.imu_ready) {
-      if (error <= -cfg_.safe_search_half_angle_rad) {
-        safe_scan_dir_ = -1;
-      } else if (error >= cfg_.safe_search_half_angle_rad) {
-        safe_scan_dir_ = 1;
-      }
-    } else {
-      const double turn = wrapAngle(cfg_.safe_zone_pose.yaw_rad - cfg_.start_pose.yaw_rad);
-      safe_scan_dir_ = turn < 0.0 ? -1 : 1;
+    if (error <= -cfg_.safe_search_half_angle_rad) {
+      safe_scan_dir_ = -1;
+    } else if (error >= cfg_.safe_search_half_angle_rad) {
+      safe_scan_dir_ = 1;
     }
     out.twist.wz = safe_scan_dir_ * std::min(cfg_.scan_wz_rad_s, max_rate);
     out.detail = "seek_safe_zone";

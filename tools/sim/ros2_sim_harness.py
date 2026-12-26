@@ -1392,6 +1392,34 @@ def test_referee() -> None:
     expect(any(item['rule'] == 'R11' for item in per_trip.violations), 'configured per-trip limit not flagged')
 
 
+def wheel_geometry(params: dict) -> tuple[float, float]:
+    geometry = params['urdf_args']
+    return float(geometry['chassis_radius']), float(geometry['wheel_radius'])
+
+
+def test_wheel_geometry() -> None:
+    import xml.etree.ElementTree as ET
+    from gazebo_world import write_world
+
+    params = compiled_params('zone_1')
+    wheels = wheel_geometry(params)
+    expect(wheels == (0.115, 0.035), 'nominal wheel geometry changed')
+    world = ArenaWorld((0.0, 0.0, 0.0), True)
+    with tempfile.TemporaryDirectory() as directory:
+        scene = Path(directory) / 'wheels.sdf'
+        write_world(scene, world, params['mission_node'], wheels)
+        robot = ET.parse(scene).find("world/model[@name='rescue']")
+    body_radius = float(robot.findtext("link[@name='base']/collision/geometry/cylinder/radius"))
+    expect(body_radius == ROBOT_RADIUS_M, 'collision radius changed with wheel geometry')
+    for name, angle in (('rear', math.pi), ('front_right', -math.pi / 3), ('front_left', math.pi / 3)):
+        link = robot.find(f"link[@name='wheel_{name}_link']")
+        x, y, z = map(float, link.findtext('pose').split()[:3])
+        radius = float(link.findtext('collision/geometry/cylinder/radius'))
+        expect(abs(x - wheels[0] * math.cos(angle)) < 1e-6, f'{name} wheel x')
+        expect(abs(y - wheels[0] * math.sin(angle)) < 1e-6, f'{name} wheel y')
+        expect(z == radius == wheels[1], f'{name} wheel radius')
+
+
 def test_params_yaml() -> None:
     compiled = compiled_params('zone_1', serial_device='/tmp/rescue_omni_pty')
     mission = compiled['mission_node']
@@ -1612,6 +1640,7 @@ def run_self_test() -> None:
     test_slip_and_calibrator()
     test_camera_and_field()
     test_referee()
+    test_wheel_geometry()
     test_params_yaml()
     test_config_camera()
     test_violation_context()
@@ -1768,9 +1797,8 @@ def run_closed_loop(args) -> int:
             from gazebo_backend import GazeboBackend
             from gazebo_world import cargo_poses, write_world
             scene = work / 'rescue_field.sdf'
-            write_world(scene, world, mission_params if args.onnx else None)
-            driver = params['chassis_node']
-            wheels = (driver['chassis_radius_m'], driver['wheel_radius_m']) if args.onnx else None
+            wheels = wheel_geometry(params) if args.onnx else None
+            write_world(scene, world, mission_params if args.onnx else None, wheels)
             gazebo = GazeboBackend(scene, work, gui=args.gui, wheel_geometry=wheels,
                                     partition=env.get('GZ_PARTITION') if args.onnx else None)
             world.gazebo = gazebo

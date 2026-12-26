@@ -363,17 +363,6 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
       last_turn_yaw_ = raw.yaw_rad;
     }
     const double rate = cfg_.scan_wz_rad_s > 0.2 ? cfg_.scan_wz_rad_s : 0.2;
-    if (!calibrator_.anchored() && !in.imu_ready) {
-      out.publish_twist = true;
-      if ((in.now_s - phase_start_s_) * rate >= std::fabs(cfg_.roi_fail_turn_away_rad)) {
-        finishRecoveryToSearch(in.now_s);
-        out.detail = "roi_fail_search";
-      } else {
-        out.twist.wz = std::copysign(rate, cfg_.roi_fail_turn_away_rad);
-        out.detail = "roi_fail_turn";
-      }
-      return;
-    }
     const double err = cfg_.roi_fail_turn_away_rad - accum_turn_rad_;
     const double needed = std::fabs(cfg_.roi_fail_turn_away_rad) / rate + 0.4;
     const double limit = needed > 1.0 ? needed : 1.0;

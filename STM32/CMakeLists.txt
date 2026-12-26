@@ -17,6 +17,7 @@ set(MCU_FLAGS
 set(USER_SOURCES
     Src/main.c
     Src/jetson_uart.c
+    Src/chassis_imu.c
     application/motor_chassis.c
     Src/gpio.c
     Src/can.c

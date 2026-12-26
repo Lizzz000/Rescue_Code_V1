@@ -55,7 +55,8 @@ void ChassisSession::updateTwist(
   CommandSource source, const Twist2D & twist, Clock::time_point now)
 {
   // 断链期间的速度不能在首帧遥测恢复时重新生效。
-  if (!linkOnline() || latest_telemetry_.watchdog_latched || latest_telemetry_.motor_fault) {
+  if (!linkOnline() || !latest_telemetry_.imu_ready || latest_telemetry_.watchdog_latched ||
+    latest_telemetry_.motor_fault) {
     return;
   }
   if (source == CommandSource::Teleop && driveMode() == DriveMode::Auto &&
@@ -125,22 +126,6 @@ void ChassisSession::shutdownSafe()
   last_telemetry_rx_.reset();
 }
 
-std::array<double, 3> ChassisSession::wheelVelocitiesRadS(
-  double vx_mps, double vy_mps, double wz_rad_s,
-  double chassis_radius_m, double wheel_radius_m)
-{
-  if (wheel_radius_m <= 1e-5) {
-    return {0.0, 0.0, 0.0};
-  }
-  // 与 STM32 的 CAN ID 1、2、3 一致，正轮速沿车体逆时针切向。
-  constexpr double kSin60 = 0.8660254037844386;
-  const double tangential = chassis_radius_m * wz_rad_s;
-  const double rear = -vy_mps + tangential;
-  const double front_right = kSin60 * vx_mps + 0.5 * vy_mps + tangential;
-  const double front_left = -kSin60 * vx_mps + 0.5 * vy_mps + tangential;
-  return {rear / wheel_radius_m, front_right / wheel_radius_m, front_left / wheel_radius_m};
-}
-
 bool ChassisSession::sendBytes(const std::vector<std::uint8_t> & bytes)
 {
   if (!port_ || !port_->isOpen() || bytes.empty()) {
@@ -177,6 +162,7 @@ void ChassisSession::step(
       std::string err;
       if (port_->open(cfg_.device, cfg_.baudrate, err)) {
         parser_.resetBuffer();
+        pending_wheels_.reset();
         prev_watchdog_latched_ = false;
         unlock_burst_remaining_ = 0;
         last_unlock_attempt_ = {};
@@ -216,9 +202,18 @@ void ChassisSession::step(
     }
     for (const auto & frame : parser_.feed(rx_buf.data(), n)) {
       ++rx_frames_;
+      if (frame.msg_id == ChassisProtocol::kMsgWheels) {
+        pending_wheels_ = ChassisProtocol::decodeWheels(frame);
+        continue;
+      }
       if (frame.msg_id == ChassisProtocol::kMsgTelemetry) {
         Stm32Telemetry st;
         if (ChassisProtocol::decodeTelemetry(frame, st)) {
+          // 两帧可能跨串口读取周期。缺帧时不复用旧轮速。
+          if (pending_wheels_ && pending_wheels_->stamp_ms == st.stamp_ms && !st.motor_fault) {
+            st.wheels = pending_wheels_;
+          }
+          pending_wheels_.reset();
           if (std::fabs(st.yaw_rad) > 3.2) {
             st.yaw_rad = std::remainder(st.yaw_rad, 2.0 * kPi);
           }
@@ -256,7 +251,7 @@ void ChassisSession::step(
           }
           const bool allow_unlock = arbiter_.driveMode() == DriveMode::Auto ||
             arbiter_.driveMode() == DriveMode::TeleopOnly;
-          if (st.watchdog_latched || st.motor_fault) {
+          if (!st.imu_ready || st.watchdog_latched || st.motor_fault) {
             // 恢复时必须等新的控制指令，不能把故障前的速度继续送进下位机。
             arbiter_.clearCommands();
             stopGripperRetries();
@@ -314,7 +309,7 @@ void ChassisSession::step(
   if (arbiter_.driveMode() == DriveMode::Estop) {
     unlock_burst_remaining_ = 0;
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
-  } else if (!linkOnline()) {
+  } else if (!linkOnline() || !latest_telemetry_.imu_ready) {
     arbiter_.clearCommands();
     active_source_ = CommandSource::None;
     arb.velocity.mode = ChassisMode::Disable;

@@ -18,6 +18,9 @@ extern "C" {
 #define CHASSIS_MSG_TELEMETRY     0x10U
 #define CHASSIS_MSG_GRIPPER_ACK   0x11U
 
+#define CHASSIS_MSG_WHEELS        0x12U
+#define CHASSIS_WHEELS_LEN        30U
+
 /* Fixed payload lengths in bytes */
 #define CHASSIS_VELOCITY_CMD_LEN  9U
 #define CHASSIS_GRIPPER_CMD_LEN   9U
@@ -151,6 +154,22 @@ static inline uint32_t ChassisProtocol_GetU32(const uint8_t *src)
 static inline int32_t ChassisProtocol_GetI32(const uint8_t *src)
 {
     return (int32_t)ChassisProtocol_GetU32(src);
+}
+
+/* 与紧随其后的 0x10 共用时间戳。轮序为后、右前、左前。 */
+static inline size_t ChassisProtocol_EncodeWheels(
+    uint32_t stamp_ms, uint16_t seq, const int32_t angle_mrad[3],
+    const int32_t rate_mradps[3], uint8_t *out)
+{
+    uint8_t payload[CHASSIS_WHEELS_LEN];
+    ChassisProtocol_PutU32(payload, stamp_ms);
+    ChassisProtocol_PutU16(payload + 4, seq);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        ChassisProtocol_PutI32(payload + 6 + i * 4, angle_mrad[i]);
+        ChassisProtocol_PutI32(payload + 18 + i * 4, rate_mradps[i]);
+    }
+    return SerialFrame_Encode(CHASSIS_MSG_WHEELS, payload, sizeof(payload), out);
 }
 
 static inline bool ChassisProtocol_DecodeVelocityCmd(

@@ -635,7 +635,7 @@ def compile_node_params(
         'max_masks': int(det.get('max_masks', 32)),
         'publish_masks': bool(det.get('publish_masks', False)),
         'publish_field_results': _as_bool(det.get('publish_field_results', True), 'vision.detect.publish_field_results'),
-        'publish_raw': bool(det.get('publish_raw', False)),
+        'publish_raw': profile == 'calibration' or bool(det.get('publish_raw', False)),
         'publish_processed': bool(det.get('publish_processed', False)),
         'raw_max_fps': float(det.get('raw_max_fps', 100.0)),
         'camera_device': str(camera.get('device', '/dev/video0')),
@@ -654,6 +654,10 @@ def compile_node_params(
         'publish_status': bool(det.get('publish_status', True)),
         'frame_id': str(det.get('frame_id', 'camera_optical_frame')),
     }
+    if profile == 'calibration':
+        # 标定只消费地面图像，避免加载分割模型和发布无用的场地结果。
+        detect_params.update(task='field', active_task='field', publish_field_results=False,
+                             raw_max_fps=30.0, field_max_fps=1.0)
     if profile == 'autonomy':
         if detect_params['task'] != 'both':
             raise ConfigError('自动搬运需要 vision.detect.task: both')
@@ -685,8 +689,8 @@ def compile_node_params(
         raise ConfigError('chassis.min_linear_mps must be <= chassis.max_linear_mps')
     if max_wz_rad_s > 0.0 and min_wz_rad_s > max_wz_rad_s:
         raise ConfigError('chassis.min_wz_rad_s must be <= chassis.max_wz_rad_s')
-    chassis_radius_m = _as_number(chassis.get('chassis_radius_m', 0.160), 'chassis.chassis_radius_m')
-    wheel_radius_m = _as_number(chassis.get('wheel_radius_m', 0.038), 'chassis.wheel_radius_m')
+    chassis_radius_m = _as_number(chassis['chassis_radius_m'], 'chassis.chassis_radius_m')
+    wheel_radius_m = _as_number(chassis['wheel_radius_m'], 'chassis.wheel_radius_m')
     loop_hz = _as_number(chassis.get('loop_hz', 100.0), 'chassis.loop_hz')
     if chassis_radius_m <= 0.0 or wheel_radius_m <= 0.0 or loop_hz <= 0.0:
         raise ConfigError('chassis_radius_m, wheel_radius_m, and loop_hz must be > 0')
@@ -703,8 +707,6 @@ def compile_node_params(
             'publish_odom_tf': bool(chassis.get('publish_odom_tf', True)),
             'cmd_timeout_ms': cmd_timeout_ms,
             'teleop_timeout_ms': teleop_timeout_ms,
-            'chassis_radius_m': chassis_radius_m,
-            'wheel_radius_m': wheel_radius_m,
             'max_linear_mps': max_linear_mps,
             'max_wz_rad_s': max_wz_rad_s,
             'min_linear_mps': min_linear_mps,

@@ -6,13 +6,13 @@
   - `omni_perception`：GStreamer NVMM 零拷贝采集、TensorRT YOLO Seg、CUDA/OpenCV Lab 场地几何识别（`DetectNode`），以及融合 OC-SORT 跟踪与安全选块的 `TargetTrackerNode`（零 ROS 跳转）。
   - `omni_control`：14 状态全向自主搬运状态机（`MissionNode`，单通道 `/cmd_vel/autonomy` + 单调时钟）、串口 v2 通信与 3-DOF 矢量限幅速度仲裁（`ChassisNode`，`Estop > Teleop > Autonomy`）。
   - `omni_system`：唯一启动入口 `bringup.launch.py`（支持 `use_composable:=true` 将全部 4 个 C++ `LifecycleNode` 放入单进程容器）、`lifecycle_manager` 有序启停编排、参数化 URDF 及 Web 控制台。
-- **STM32 端（`STM32/`）** 通过串口 v2 接收 `0x01` 速度指令，驱动 CAN1 上的三台 DM-H3510，按电机反馈计算车体速度和里程计，通过 `0x10` 回传。当前 C 板固件只接入电机，未接入夹爪或 IMU。
+- **STM32 端（`STM32/`）** 通过串口 v2 接收 `0x01` 速度指令，驱动 CAN1 上的三台 DM-H3510，按电机反馈计算车体速度和里程计，通过 `0x10` 回传。BMI088 提供实测角速度，夹爪未接入。
 
 ### 三轮全向底盘
 
-车体系 +X 向前、+Y 向左，逆时针为正。CAN ID 1、2、3 依次对应后轮、右前轮、左前轮，安装方位角为 180°、−60°、60°。正轮速沿各轮的逆时针切向。设底盘半径为 R，轮半径为 r，轮速为 `(-sin(θ)·vx + cos(θ)·vy + R·wz) / r`，均使用米、秒和弧度。
+车体系 +X 向前、+Y 向左，逆时针为正。CAN ID 1、2、3 依次对应后轮、右前轮、左前轮，安装方位角为 180°、−60°、60°。正轮速沿各轮的逆时针切向。轮心半径 115 mm，名义轮半径 35 mm。每轮以独立的滚动方向 α、有效半径 r 和等效旋臂 L 计算轮速 `(cos(α)·vx + sin(α)·vy + L·wz) / r`。
 
-STM32 将三轮实测切向速度正解为车体速度，缺失反馈时清零上报速度并暂停里程积分。Jetson 从车体遥测还原可视化关节速度，关节名依次为 `wheel_rear_joint`、`wheel_front_right_joint`、`wheel_front_left_joint`。Gazebo 物理模型采用同一顺序。轮速里程计含打滑误差，无法单独判断车辆相对地面的真实位移。
+STM32 将三轮实测切向速度正解为车体速度，缺失反馈时清零上报速度并暂停平移积分。Jetson 从与车体遥测配对的 0x12 帧获取三轮实测速度和累计角，关节名依次为 `wheel_rear_joint`、`wheel_front_right_joint`、`wheel_front_left_joint`。Gazebo 物理模型采用同一顺序。轮速里程计含打滑误差，无法单独判断车辆相对地面的真实位移。
 
 ### 底盘指令的生命周期
 
@@ -38,7 +38,7 @@ flowchart LR
   MIS -->|"/cmd_vel/autonomy"| DRV["omni_control::ChassisNode (Lifecycle)"]
   CON["omni_system console_node (Web Teleop + JPEG)"] -->|"/cmd_vel/teleop (lease only)"| DRV
   LCM["omni_system lifecycle_manager"] -.->|"configure / activate / deactivate"| DRV & VIS & TRK & MIS
-  DRV <-->|"USB-to-Serial v2 921600bps"| STM["STM32 Pure Actuator"]
+  DRV <-->|"USB-to-Serial v2 921600bps"| STM["STM32 Chassis + IMU"]
   DRV -->|"/chassis/telemetry"| MIS
   DRV -->|"/chassis/telemetry"| CON
 ```
@@ -54,7 +54,7 @@ flowchart LR
 
 ## 3. 14 状态全向任务状态机（`OmniMissionStateMachine`）
 
-场地坐标以中心物块堆为原点。2027 场地尺寸、出发区和地理围栏见第 4 节。任务从本次串口连接的第一帧有效遥测开始。开局不建立场地坐标。车头朝向物块堆，车体以固定前进速度行驶指定时长。STM32 积分陀螺仪读数，任务层以出发时的航向为基准保持直行，撞散时累加相邻航向差。IMU 未就绪时按指令角速度与时间估算转角。首次抓取前在原地旋转搜索，原始轮速里程计和 IMU 继续上报。
+场地坐标以中心物块堆为原点。2027 场地尺寸、出发区和地理围栏见第 4 节。任务从本次串口连接的第一帧有效遥测开始。开局不建立场地坐标。车头朝向物块堆，车体以固定前进速度行驶指定时长。STM32 积分陀螺仪读数，任务层以出发时的航向为基准保持直行，撞散时累加相邻航向差。IMU 未就绪时禁止自动运动。首次抓取前在原地旋转搜索，原始轮速里程计和 IMU 继续上报。
 
 相机采集由 `vision/camera/gstreamer/gstreamer.cpp` 管理管线、首帧、取消和 EOS。`sample_pixels.cpp` 负责校验格式、映射像素和转换 BGR，分割直接用 NVMM 帧做 CUDA 预处理。只需要目标框或标签时不读回整帧 BGR。原图先限帧，预览与处理图按需求共享转色结果。控制台仅在浏览器拉图时订阅预览，超过 2 秒无人请求就释放订阅。AArch64 上，I420 色转合并定点移位与饱和窄化，回放上传每次处理 16 个 BGR 像素，行尾逐像素处理。
 
@@ -74,7 +74,7 @@ YOLO 分割由 `vision/yolo/yolo.cpp` 通过 CUDA Graph 提交推理，`candidat
 
 `rules/roi_verifier.hpp` 负责单帧判定。目标块（绿/黑/橙）必须同时在归一化像素窗口内，并满足相机投影到车体系后的物理夹区（前向 0.08–0.20 m、横向半宽 0.045 m）；蓝块和未知类仍按像素窗口中心或 25% 交叠判定。目标和场地的多帧确认也按新观测计票。
 
-首趟运送切到场地视觉。IMU 引导车头转向己方，进入搜索扇区后只要目标半区可见，就同时转向和平移。只看到整框时先向它靠近，看到目标半区立即切换。未见目标时在己方朝向左右各 45° 内扫描，IMU 未就绪时按出发区方向慢转。
+首趟运送切到场地视觉。IMU 引导车头转向己方，进入搜索扇区后只要目标半区可见，就同时转向和平移。只看到整框时先向它靠近，看到目标半区立即切换。未见目标时在己方朝向左右各 45° 内扫描。
 
 若外框拟合角点明显偏离本帧轮廓并向内收缩，直接拒绝该候选。远边两端点反投影到地面后给出偏航角。射线未落地或远边退化时丢弃该观测。`CameraProjection::dockOffset` 把实测中心和标定中心投影到地面，将标定向量旋转到当前车体系，再相减得到车心到停靠点的位移。平移速度按距离调节并沿同一方向限速。半区中心和朝向连续达标后才启用场地里程计，首次对准前不按超时盲推。
 

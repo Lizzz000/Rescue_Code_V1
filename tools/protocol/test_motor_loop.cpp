@@ -8,6 +8,7 @@
 #include "omni_control/driver/chassis_session.hpp"
 extern "C" {
 #include "motor_chassis.h"
+#include "chassis_imu.h"
 #include "jetson_uart.h"
 #include "dm_motor_ctrl.h"
 }
@@ -28,6 +29,9 @@ std::vector<uint8_t> rx;
 Stm32Telemetry telemetry;
 GripperAck ack;
 uint32_t now;
+bool imu_valid;
+int16_t gyro;
+std::optional<WheelFeedback> wheels;
 bool lost, busy, fail_can, pending;
 
 void tick()
@@ -49,6 +53,7 @@ void boot(bool wrong_mode = false)
 {
   motor_chassis_init();
   now = 0;
+  wheels.reset();
   telemetry = {};
   for (const auto rid : {RID_CMODE, RID_CMODE, RID_PMAX, RID_VMAX, RID_TMAX}) {
     tick();
@@ -114,6 +119,7 @@ void checkSpeed(const std::array<double, 3> & expected)
 void runLoaded()
 {
   boot();
+  gyro = 1500;
   const auto bytes = ChassisProtocol::encodeVelocity({1, ChassisMode::Enable, 0.3, -0.15, 1.5});
   rx.assign(bytes.begin(), bytes.begin() + 6);
   tick();
@@ -125,21 +131,27 @@ void runLoaded()
   tick();
   tick();
   checkSpeed({0, 0, 0});
-  const auto expected = ChassisSession::wheelVelocitiesRadS(0.3, -0.15, 1.5, 0.16, 0.038);
+  const std::array<double, 3> expected = {
+    322.5 / 35, (300 * std::sqrt(0.75) + 97.5) / 35, (-300 * std::sqrt(0.75) + 97.5) / 35};
   for (int t = 0; t < 101; ++t) {
     for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0.8 * expected[i]);}
     tick();
     if (!can_tx.empty()) {checkSpeed(expected);}
   }
-  assert(telemetry.stm32_enabled && !telemetry.motor_fault && !telemetry.imu_ready);
-  assert(telemetry.stamp_ms == 116 && telemetry.gyro_z_rad_s == 0.0);
+  assert(telemetry.stm32_enabled && !telemetry.motor_fault && telemetry.imu_ready);
+  assert(telemetry.stamp_ms == 116 && telemetry.gyro_z_rad_s == 1.5);
   assert(std::abs(telemetry.vx_mps - 0.24) < 0.004);
   assert(std::abs(telemetry.vy_mps + 0.12) < 0.004);
   assert(std::abs(telemetry.wz_rad_s - 1.2) < 0.02);
   assert(std::abs(telemetry.odom_x_m - 0.025) < 0.002);
   const double elapsed_s = (telemetry.stamp_ms - 19U) * 0.001;
-  assert(std::abs(telemetry.yaw_rad - 1.2 * elapsed_s) < 0.003);
+  assert(std::abs(telemetry.yaw_rad - 1.5 * (elapsed_s + 0.004)) < 0.003);
 
+  assert(wheels && wheels->stamp_ms == telemetry.stamp_ms && wheels->command_seq == 1);
+  for (unsigned i = 0; i < 3; ++i) {
+    assert(std::abs(wheels->rate_rad_s[i] - expected[i] * 0.8) < 0.07);
+    assert(std::abs(wheels->angle_rad[i] - wheels->rate_rad_s[i] * elapsed_s) < 0.02);
+  }
   rx = ChassisProtocol::encodeVelocity({2, ChassisMode::Enable, -0.6, 0, 0});
   rx.back() ^= 1;
   tick();
@@ -161,7 +173,7 @@ void testFaults()
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
   tick();
   tick();
-  checkSpeed(ChassisSession::wheelVelocitiesRadS(0.4, 0, 0, 0.16, 0.038));
+  checkSpeed({0, 400 * std::sqrt(0.75) / 35, -400 * std::sqrt(0.75) / 35});
   for (int t = 0; t < 42; ++t) {
     feedback(0, DM_STATE_ENABLE, 1);
     feedback(1, DM_STATE_ENABLE, 2);
@@ -220,13 +232,32 @@ void testLimitsAndStall()
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
   tick();
   tick();
-  checkSpeed({0, 1.36 / 0.038, -1.36 / 0.038});
+  checkSpeed({0, 1202.5 / 35, -1202.5 / 35});
   while (now < 26) {tick();}
   assert(telemetry.stm32_enabled && telemetry.odom_x_m == 0.0);
   feedback(1, DM_ERR_OVERLOAD, 0);
   tick();
   checkSpecial(0xfd);
   assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+}
+
+void testImuLoss()
+{
+  boot();
+  command(ChassisMode::Enable, 0.2);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  gyro = 400;
+  tick();
+  tick();
+  const double correction = -0.15 * 0.4 * 115 / 35;
+  const double speed = 200 * std::sqrt(0.75) / 35;
+  checkSpeed({correction, speed + correction, -speed + correction});
+  imu_valid = false;
+  tick();
+  checkSpecial(0xfd);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0);}
+  while (now < 26) {command(ChassisMode::Enable, 0.2);}
+  assert(!telemetry.imu_ready && !telemetry.stm32_enabled);
 }
 
 void testSerial()
@@ -251,6 +282,13 @@ void testSerial()
 }
 }  // namespace
 
+extern "C" void chassis_imu_init() {gyro = 0; imu_valid = true;}
+extern "C" bool chassis_imu_read(uint32_t, int16_t *rate)
+{
+  *rate = imu_valid ? gyro : 0;
+  return imu_valid;
+}
+
 extern "C" size_t jetson_uart_read(uint8_t *dst, size_t size)
 {
   if (lost) {lost = false; return JETSON_UART_RX_LOST;}
@@ -266,7 +304,10 @@ extern "C" bool jetson_uart_write(const uint8_t *src, size_t size)
   if (busy) {return false;}
   SerialFrameParser parser;
   for (const auto & frame : parser.feed(src, size)) {
-    if (!ChassisProtocol::decodeTelemetry(frame, telemetry)) {
+    if (frame.msg_id == ChassisProtocol::kMsgWheels) {
+      wheels = ChassisProtocol::decodeWheels(frame);
+      assert(wheels);
+    } else if (!ChassisProtocol::decodeTelemetry(frame, telemetry)) {
       assert(ChassisProtocol::decodeGripperAck(frame, ack));
     }
   }
@@ -299,5 +340,6 @@ int main()
   testLimitsAndStall();
   testArbitrationTimeout();
   testSerial();
+  testImuLoss();
   std::puts("test_motor_loop PASSED");
 }

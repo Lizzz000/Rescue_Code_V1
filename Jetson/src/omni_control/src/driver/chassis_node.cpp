@@ -43,8 +43,6 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
     }
     cfg.baudrate = static_cast<std::uint32_t>(baudrate);
     publish_odom_tf_ = rescue::declareRequired<bool>(*this, "publish_odom_tf");
-    chassis_radius_ = rescue::declareRequired<double>(*this, "chassis_radius_m");
-    wheel_radius_ = rescue::declareRequired<double>(*this, "wheel_radius_m");
     cfg.arbiter_limits.max_linear_mps = rescue::declareRequired<double>(*this, "max_linear_mps");
     cfg.arbiter_limits.max_wz_rad_s = rescue::declareRequired<double>(*this, "max_wz_rad_s");
     cfg.arbiter_limits.min_linear_mps = rescue::declareRequired<double>(*this, "min_linear_mps");
@@ -63,10 +61,8 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
     cfg.arbiter_limits.cmd_timeout = std::chrono::milliseconds(cmd_timeout_ms);
     loop_hz_ = rescue::declareRequired<double>(*this, "loop_hz");
 
-    // 校验几何、限速、防静摩擦、加加速度与超时参数范围
-    if (!std::isfinite(chassis_radius_) || chassis_radius_ <= 0.0 ||
-      !std::isfinite(wheel_radius_) || wheel_radius_ <= 0.0 ||
-      !std::isfinite(loop_hz_) || loop_hz_ <= 0.0 ||
+    // 校验限速、防静摩擦、加加速度与超时参数范围
+    if (!std::isfinite(loop_hz_) || loop_hz_ <= 0.0 ||
       !std::isfinite(cfg.arbiter_limits.max_linear_mps) || cfg.arbiter_limits.max_linear_mps < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.max_wz_rad_s) || cfg.arbiter_limits.max_wz_rad_s < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.min_linear_mps) || cfg.arbiter_limits.min_linear_mps < 0.0 ||
@@ -216,10 +212,6 @@ ChassisNode::CallbackReturn ChassisNode::on_deactivate(const rclcpp_lifecycle::S
   if (session_) {
     session_->shutdownSafe();
   }
-  wheel_pos_rad_ = {{0.0, 0.0, 0.0}};
-  last_wheel_vel_ = {{0.0, 0.0, 0.0}};
-  last_stamp_ms_ = 0U;
-  has_stamp_ = false;
   tick_count_ = 0U;
   RCLCPP_INFO(get_logger(), "chassis_node deactivated");
   return rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
@@ -258,10 +250,6 @@ void ChassisNode::releaseResources()
   imu_pub_.reset();
   joint_pub_.reset();
   telemetry_pub_.reset();
-  wheel_pos_rad_ = {{0.0, 0.0, 0.0}};
-  last_wheel_vel_ = {{0.0, 0.0, 0.0}};
-  last_stamp_ms_ = 0U;
-  has_stamp_ = false;
   tick_count_ = 0U;
 }
 
@@ -275,8 +263,7 @@ void ChassisNode::onControlTick()
   bool got_gripper_ack = false;
   session_->step(
     ChassisSession::Clock::now(),
-    [this, &latest_tick_tlm](const Stm32Telemetry & st) {
-      updateWheelOdometry(st);
+    [&latest_tick_tlm](const Stm32Telemetry & st) {
       latest_tick_tlm = st;
     },
     [&got_gripper_ack](const GripperAck &) {
@@ -291,23 +278,6 @@ void ChassisNode::onControlTick()
       publishSnapshot();
     }
   }
-}
-
-void ChassisNode::updateWheelOdometry(const Stm32Telemetry & st)
-{
-  last_wheel_vel_ = ChassisSession::wheelVelocitiesRadS(
-    st.vx_mps, st.vy_mps, st.wz_rad_s, chassis_radius_, wheel_radius_);
-  if (has_stamp_) {
-    const std::int32_t dt_ms = static_cast<std::int32_t>(st.stamp_ms - last_stamp_ms_);
-    if (dt_ms > 0 && dt_ms < 200) {
-      const double dt_s = static_cast<double>(dt_ms) * 1e-3;
-      for (std::size_t i = 0U; i < 3U; ++i) {
-        wheel_pos_rad_[i] += last_wheel_vel_[i] * dt_s;
-      }
-    }
-  }
-  last_stamp_ms_ = st.stamp_ms;
-  has_stamp_ = true;
 }
 
 void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
@@ -334,13 +304,13 @@ void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
     odom.pose.covariance[35] = 2e-3;
     odom.twist.twist.linear.x = st.vx_mps;
     odom.twist.twist.linear.y = st.vy_mps;
-    odom.twist.twist.angular.z = st.wz_rad_s;
+    odom.twist.twist.angular.z = st.gyro_z_rad_s;
     odom.twist.covariance[0] = 2e-3;
     odom.twist.covariance[7] = 2e-3;
     odom.twist.covariance[14] = 1e6;
     odom.twist.covariance[21] = 1e6;
     odom.twist.covariance[28] = 1e6;
-    odom.twist.covariance[35] = 4e-3;
+    odom.twist.covariance[35] = st.imu_ready ? 4e-3 : 1e6;
     odom_pub_->publish(odom);
   }
 
@@ -373,12 +343,12 @@ void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
     imu_pub_->publish(imu);
   }
 
-  if (joint_pub_ && joint_pub_->is_activated()) {
+  if (st.wheels && joint_pub_ && joint_pub_->is_activated()) {
     sensor_msgs::msg::JointState js;
     js.header.stamp = stamp;
     js.name = {"wheel_rear_joint", "wheel_front_right_joint", "wheel_front_left_joint"};
-    js.position = {wheel_pos_rad_[0], wheel_pos_rad_[1], wheel_pos_rad_[2]};
-    js.velocity = {last_wheel_vel_[0], last_wheel_vel_[1], last_wheel_vel_[2]};
+    js.position.assign(st.wheels->angle_rad.begin(), st.wheels->angle_rad.end());
+    js.velocity.assign(st.wheels->rate_rad_s.begin(), st.wheels->rate_rad_s.end());
     joint_pub_->publish(js);
   }
 
@@ -396,6 +366,10 @@ void ChassisNode::publishSnapshot()
   msg.header.stamp = now();
   msg.header.frame_id = "base_link";
   msg.stm32_stamp_ms = st.stamp_ms;
+  msg.wheels_valid = st.wheels.has_value();
+  if (st.wheels) {
+    msg.command_seq = st.wheels->command_seq;
+  }
   msg.odom_x_m = st.odom_x_m;
   msg.odom_y_m = st.odom_y_m;
   msg.yaw_rad = st.yaw_rad;

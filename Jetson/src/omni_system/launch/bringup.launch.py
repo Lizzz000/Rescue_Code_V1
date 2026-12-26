@@ -56,6 +56,8 @@ def _launch_setup(context, *args, **kwargs):
         compiled['mission_node']['auto_start'] = auto_start == 'true'
     route = LogInfo(
         msg=f"{route_summary(compiled)} | auto_start={compiled['mission_node']['auto_start']}")
+    if profile == 'calibration':
+        route = LogInfo(msg='底盘标定模式，仅启动底盘和相机。等待标定工具发送指令。')
     if preview:
         return [route]
 
@@ -156,7 +158,7 @@ def _launch_setup(context, *args, **kwargs):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('profile', default_value='autonomy',
-                              description='observe | teleop | autonomy'),
+                              description='observe | teleop | calibration | autonomy'),
         DeclareLaunchArgument('use_composable', default_value='false',
                               description='Run C++ lifecycle nodes in one intra-process container'),
         DeclareLaunchArgument('config', default_value=''),

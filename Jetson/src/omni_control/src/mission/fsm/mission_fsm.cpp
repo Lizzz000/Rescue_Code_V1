@@ -562,7 +562,9 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
     return out;
   }
 
-  const bool fault = in.watchdog_latched || in.motor_fault;
+  const bool fault = in.watchdog_latched || in.motor_fault || (online && !in.imu_ready);
+  const char * fault_detail = in.motor_fault ? "motor_fault" :
+    (in.watchdog_latched ? "watchdog_latched" : "imu_unavailable");
   if (state_ == MissionState::Idle && cfg_.auto_start && !auto_start_consumed_ &&
     online && !fault)
   {
@@ -576,7 +578,7 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
     if (fault) {
       out.desired_drive_mode = 0U;
       out.request_clear_watchdog = in.watchdog_latched;
-      out.detail = in.motor_fault ? "motor_fault" : "watchdog_latched";
+      out.detail = fault_detail;
     }
     return out;
   }
@@ -591,7 +593,7 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
     gripper_waiting_ = false;
     out.request_clear_watchdog = in.watchdog_latched;
     out.desired_drive_mode = 0U;
-    out.detail = !online ? "link_offline" : (in.motor_fault ? "motor_fault" : "watchdog_latched");
+    out.detail = !online ? "link_offline" : fault_detail;
     return out;
   }
   if (!departure_yaw_set_ && online) {
@@ -679,9 +681,7 @@ void OmniMissionStateMachine::transitToPile(const MissionInput & in, MissionOutp
   last_transit_s_ = in.now_s;
   if (initial_elapsed_s_ < cfg_.initial_duration_s) {
     out.twist.vx = cfg_.initial_speed_mps;
-    if (in.imu_ready) {
-      out.twist.wz = clampAbs(-cfg_.nav_kp_yaw * yaw_change, cfg_.nav_max_wz_rad_s);
-    }
+    out.twist.wz = clampAbs(-cfg_.nav_kp_yaw * yaw_change, cfg_.nav_max_wz_rad_s);
     out.detail = "transit_to_pile";
     return;
   }
@@ -715,16 +715,14 @@ void OmniMissionStateMachine::scatterPile(const MissionInput & in, MissionOutput
   const double rate = cfg_.scatter_spin_wz_rad_s;
   const double remaining = cfg_.scatter_spin_angle_rad -
     (rate < 0.0 ? -accum_turn_rad_ : accum_turn_rad_);
-  const bool spun = in.imu_ready ? remaining <= cfg_.nav_yaw_tol_rad :
-    elapsed * std::fabs(rate) >= cfg_.scatter_spin_angle_rad;
+  const bool spun = remaining <= cfg_.nav_yaw_tol_rad;
   out.publish_twist = true;
   if (spun || elapsed >= cfg_.scatter_timeout_s) {
     enterState(MissionState::SearchAndServoCargo, in.now_s);
     out.detail = spun ? "scatter_done" : "scatter_timeout";
   } else {
     out.twist.vx = cfg_.scatter_spin_vx_mps;
-    out.twist.wz = in.imu_ready ?
-      std::copysign(std::min(std::fabs(rate), cfg_.nav_kp_yaw * remaining), rate) : rate;
+    out.twist.wz = std::copysign(std::min(std::fabs(rate), cfg_.nav_kp_yaw * remaining), rate);
     out.detail = "scattering";
   }
 }
@@ -740,7 +738,7 @@ void OmniMissionStateMachine::recoverFault(const MissionInput & in, MissionOutpu
   if (in.watchdog_latched) {
     out.request_clear_watchdog = true;
     fault_healthy_since_s_ = -1.0;
-  } else if (online && !in.motor_fault) {
+  } else if (online && in.imu_ready && !in.motor_fault) {
     if (fault_healthy_since_s_ < 0.0) {
       fault_healthy_since_s_ = in.now_s;
     }

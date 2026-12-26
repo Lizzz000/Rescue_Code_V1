@@ -1,6 +1,6 @@
 # Rescue_omni STM32 电机层（大疆 C 板 + CAN1 + 达妙 DM-H3510）
 
-C 板通过 USART6 接收 Jetson 串口 v2 帧，用三轮逆解驱动 CAN1 电机。里程计和车体速度只来自三台电机的实际反馈。当前仅接电机，IMU 就绪位为 0，夹爪命令返回 REJECTED，不能单靠这版固件完成自动抓放。
+C 板通过 USART6 接收 Jetson 串口 v2 帧，用三轮逆解驱动 CAN1 电机。三轮反馈用于平移和轮速推算角速度，BMI088 用于航向积分和角速度闭环。夹爪命令返回 REJECTED，不能单靠这版固件完成自动抓放。
 
 ## 1. 目录结构（与大疆官方 C 板例程一致）
 
@@ -31,14 +31,16 @@ STM32/
 
 - 上电等待自检后，经 0x7FF 写入 RAM 中的 CTRL_MODE=3，依次读回模式和三项映射参数，不保存 Flash。配置失败保持失能并报告 MOTOR_FAULT。检查电机供电、ID 和固件后重新启动。
 - 控制拍 1 kHz，三轮速度帧 500 Hz。速度模式使用 0x201、0x202、0x203，负载为小端 float32 的 rad/s。三个电机均确认使能后才发送非零速度。失能期间每 10 ms 发起一次反馈查询。
-- 底盘半径 160 mm，轮半径 38 mm，按直驱计算。正方向为车头向前、左移和逆时针转动。轮速等比例限幅，轮缘速度上限为 1.36 m/s，同时受电机 VMAX 约束。沿用 Jetson 的加速度规划，不在下位机叠加另一套速度斜坡。
-- 超过 30 ms 无有效轮速反馈、驱动报警或总线发送失败时停止驱动。测量不全时暂停里程积分并清零上报速度。打滑时轮速里程仍可能偏大。
+- 轮心安装半径 115 mm，名义轮半径 35 mm，按直驱计算。正方向为车头向前、左移和逆时针转动。轮速等比例限幅，轮缘速度上限为 1.2025 m/s，同时受电机 VMAX 约束。沿用 Jetson 的加速度规划，不在下位机叠加另一套速度斜坡。
+- 超过 30 ms 无有效轮速反馈、驱动报警或总线发送失败时停止驱动。测量不全时暂停平移积分并清零上报速度。打滑时轮速里程仍可能偏大。
 
 ## 3. 串口与电机联调
 
 三针 USART6 使用 PG14 TX、PG9 RX 和 GND，串口收发交叉连接，921600 8N1。Jetson 默认设备为 /dev/ttyUSB0。命令、遥测、CRC 和单位详见[串口 v2](../docs/serial_protocol_v2.md)。TIM3 读取串口接收环并更新控制，USART6 中断收发，遥测 100 Hz。CAN1 使用 PD1 TX 和 PD0 RX。
 
-先将轮子架空，使用底盘调试入口逐项确认下表，保持其他两个速度分量为零。正负号指车轮对底盘产生的切向速度。若实际接线方向不同，在 motor_chassis.c 的 wheel_sign 按轮修改，发送和反馈共用同一组符号。修改机械尺寸后同步更新 robot.yaml 与固件常量。
+C 板水平安装，+Z 朝上。上电保持静止，陀螺仪连续采满 512 个静止样本才允许使能。左转时检查 gyro_z_rad_s 为正。掉线或样本过期时停止驱动。角速度比例增益 CHASSIS_YAW_RATE_KP 初值 0.15，需从低速空载开始核验，再观察持物时的偏航、振荡和停止距离。
+
+先将轮子架空，使用底盘调试入口逐项确认下表，保持其他两个速度分量为零。正负号指车轮对底盘产生的切向速度。若实际接线方向不同，在 motor_chassis.c 的 wheel_sign 按轮修改，发送和反馈共用同一组符号。名义尺寸由 robot.yaml 和固件同步维护。分轮实测值只存入 [chassis_calibration.h](Interface/chassis_calibration.h)，见[联合标定流程](../Jetson/tools/chassis_calibration/README.md)。
 
 | 车体指令 | 后轮 | 右前轮 | 左前轮 |
 | --- | --- | --- | --- |
@@ -49,6 +51,9 @@ STM32/
 核对主动急停时三轮目标为零、失能时退出速度环。停止发速度命令超过 250 ms 后，看门狗锁存。解除需要连续三帧 Disable。车轮静止时检查里程不增长，手动拨动时核对遥测方向。未接夹爪时，自动任务的启动夹爪确认不会通过。
 
 ### 官方资料
+
+- [C 板 BMI088 引脚表，第 20 页](https://rm-static.djicdn.com/tem/35228/RoboMaster%20Development%20Board%20Type%20C%20User%20Manual.pdf#page=20)
+- [Bosch BMI088 寄存器与量程](https://www.bosch-sensortec.com/media/boschsensortec/downloads/datasheets/bst-bmi088-ds001.pdf)
 
 - [DJI C 板手册第 19 页](https://rm-static.djicdn.com/tem/35228/RoboMaster%20Development%20Board%20Type%20C%20User%20Manual.pdf#page=19)
 - [达妙 DM-H3510 产品页](https://www.dmbot.cn/index.php?c=show&id=117)
