@@ -6,13 +6,14 @@ C 板通过 USART6 接收 Jetson 串口 v2 帧，用三轮逆解驱动 CAN1 电�
 
 ```text
 STM32/
-├── Interface/                # C99 协议、三轮运动学与里程积分
+├── Interface/                # C99 协议、三轮运动学、分轮标定与 BMI088 零偏解码
 ├── Inc/                      # main.h / can.h / tim.h / gpio.h / stm32f4xx_*
-├── Src/                      # main.c / jetson_uart.c / can.c / tim.c / gpio.c
+├── Src/                      # main.c / can.c / tim.c / gpio.c / stm32f4xx_*
 ├── Startup/                  # startup_stm32f407xx.s
 ├── Drivers/                  # 自包含 CMSIS + STM32F4xx_HAL_Driver (V1.28.3)
-├── bsp/boards/               # struct_typedef.h / bsp_can.h / bsp_can.c
-├── application/              # motor_chassis.c / dm_motor_drv.c / dm_motor_ctrl.c
+├── bsp/boards/               # struct_typedef.h / bsp_can / bsp_usart / bsp_adc / bsp_led
+├── components/devices/       # BMI088driver.c/.h（SPI1 + PC5 EXTI 陀螺仪驱动）
+├── application/              # chassis_task / detect_task / dm_motor_drv / dm_motor_ctrl
 ├── cmake/                    # arm-none-eabi-gcc 工具链
 ├── CMakeLists.txt
 ├── CMakePresets.json
@@ -40,7 +41,7 @@ STM32/
 
 C 板水平安装，+Z 朝上。上电保持静止，陀螺仪连续采满 512 个静止样本才允许使能。左转时检查 gyro_z_rad_s 为正。掉线或样本过期时停止驱动。角速度比例增益 CHASSIS_YAW_RATE_KP 初值 0.15，需从低速空载开始核验，再观察持物时的偏航、振荡和停止距离。
 
-先将轮子架空，使用底盘调试入口逐项确认下表，保持其他两个速度分量为零。正负号指车轮对底盘产生的切向速度。若实际接线方向不同，在 motor_chassis.c 的 wheel_sign 按轮修改，发送和反馈共用同一组符号。名义尺寸由 robot.yaml 和固件同步维护。分轮实测值只存入 [chassis_calibration.h](Interface/chassis_calibration.h)，见[联合标定流程](../Jetson/tools/chassis_calibration/README.md)。
+先将轮子架空，使用底盘调试入口逐项确认下表，保持其他两个速度分量为零。正负号指车轮对底盘产生的切向速度。若实际接线方向不同，在 chassis_task.c 的 wheel_sign 按轮修改，发送和反馈共用同一组符号。名义尺寸由 robot.yaml 和固件同步维护。分轮实测值只存入 [chassis_calibration.h](Interface/chassis_calibration.h)，见[联合标定流程](../Jetson/tools/chassis_calibration/README.md)。
 
 | 车体指令 | 后轮 | 右前轮 | 左前轮 |
 | --- | --- | --- | --- |

@@ -13,12 +13,9 @@ set(MCU_FLAGS
     -mthumb
 )
 
-# DJI RoboMaster Type-C official directory layout + Damiao v1.1 motor layer
+# DJI RoboMaster Type-C official directory layout + Damiao DM-H3510 motor layer
 set(USER_SOURCES
     Src/main.c
-    Src/jetson_uart.c
-    Src/chassis_imu.c
-    application/motor_chassis.c
     Src/gpio.c
     Src/can.c
     Src/tim.c
@@ -27,8 +24,14 @@ set(USER_SOURCES
     Src/system_stm32f4xx.c
     Src/syscalls.c
     bsp/boards/bsp_can.c
+    bsp/boards/bsp_usart.c
+    bsp/boards/bsp_adc.c
+    bsp/boards/bsp_led.c
+    components/devices/BMI088driver.c
     application/dm_motor_drv.c
     application/dm_motor_ctrl.c
+    application/detect_task.c
+    application/chassis_task.c
 )
 
 set(HAL_SOURCES
@@ -62,6 +65,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     Inc
     Interface
     bsp/boards
+    components/devices
     application
     Drivers/STM32F4xx_HAL_Driver/Inc
     Drivers/STM32F4xx_HAL_Driver/Inc/Legacy

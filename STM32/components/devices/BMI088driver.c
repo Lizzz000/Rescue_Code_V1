@@ -1,4 +1,4 @@
-#include "chassis_imu.h"
+#include "BMI088driver.h"
 #include "main.h"
 
 /* BMI088 陀螺仪，±500 °/s，1 kHz 采样，116 Hz 带宽。 */
@@ -9,6 +9,7 @@
 #define GYRO_INT_CTRL 0x15U
 #define GYRO_INT_IO 0x16U
 #define GYRO_INT_MAP 0x18U
+
 /* EXTI 优先级低于 TIM3。写完另一槽后再切换，控制中断可随时抢占。 */
 static volatile GyroSample samples[2];
 static volatile unsigned active;
@@ -79,7 +80,7 @@ static bool configure(uint8_t reg, uint8_t value, uint8_t mask)
     return transfer(data, sizeof(data)) && (data[1] & mask) == value;
 }
 
-void chassis_imu_init(void)
+void BMI088_gyro_init(void)
 {
     init_pins();
     /* 仅上电、TIM3 启动前等待传感器复位。 */
@@ -113,7 +114,7 @@ void EXTI9_5_IRQHandler(void)
     active = next;
 }
 
-bool chassis_imu_read(uint32_t now_ms, int16_t *yaw_mradps)
+bool BMI088_gyro_read(uint32_t now_ms, int16_t *yaw_mradps)
 {
     const GyroSample sample = samples[active];
     const bool fresh = sample.ready && now_ms - sample.stamp_ms < GYRO_STALE_MS;

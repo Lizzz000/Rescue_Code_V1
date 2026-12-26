@@ -4,8 +4,8 @@
 #include "gpio.h"
 
 #include "bsp_can.h"
-#include "motor_chassis.h"
-#include "jetson_uart.h"
+#include "bsp_usart.h"
+#include "chassis_task.h"
 
 void SystemClock_Config(void);
 
@@ -13,7 +13,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM3)
     {
-        motor_chassis_tick(HAL_GetTick());
+        chassis_task_tick(HAL_GetTick());
     }
 }
 
@@ -29,9 +29,9 @@ int main(void)
     /* Wait for DM-H3510 power-up self-check */
     HAL_Delay(500);
 
-    motor_chassis_init();
+    chassis_task_init();
     bsp_can_init();
-    jetson_uart_init();
+    bsp_usart_init();
     if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
     {
         Error_Handler();

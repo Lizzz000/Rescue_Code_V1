@@ -3,7 +3,7 @@
 物理层：USB 转串口（CH340 / CP2102N / FT232），**`921600 bps, 8N1`**。Linux POSIX 串口端禁用 `HUPCL` 并开启 `ASYNC_LOW_LATENCY`，配合 `99-omni-chassis.rules` 将 FTDI `latency_timer` 设为 `1`。
 C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[chassis_protocol.h](../STM32/Interface/chassis_protocol.h)、[chassis_core.h](../STM32/Interface/chassis_core.h)。
 
-[C 板电机固件](../STM32/application/motor_chassis.c) 通过 USART6 收发。0x10 每 10 ms 发送，电机故障发生时提前上报。车体速度由三轮反馈计算，航向由 BMI088 积分。电池和夹爪测量字段为 0，0x02 请求以 0x11 返回 REJECTED。
+[C 板电机固件](../STM32/application/chassis_task.c) 通过 USART6 收发。0x10 每 10 ms 发送，电机故障发生时提前上报。车体速度由三轮反馈计算，航向由 BMI088 积分，电池电压由 C 板 ADC3_IN8 采样上报。夹爪测量字段为 0，0x02 请求以 0x11 返回 REJECTED。
 
 ## 1. 帧格式
 

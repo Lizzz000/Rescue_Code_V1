@@ -7,9 +7,12 @@
 #include <vector>
 #include "omni_control/driver/chassis_session.hpp"
 extern "C" {
-#include "motor_chassis.h"
-#include "chassis_imu.h"
-#include "jetson_uart.h"
+#include "chassis_task.h"
+#include "BMI088driver.h"
+#include "bsp_adc.h"
+#include "bsp_led.h"
+#include "bsp_usart.h"
+#include "detect_task.h"
 #include "dm_motor_ctrl.h"
 }
 
@@ -32,13 +35,15 @@ GripperAck ack;
 uint32_t now;
 bool imu_valid;
 int16_t gyro;
+uint16_t battery_mv_stub = 24600U;
+uint32_t last_led_color = 0U;
 std::optional<WheelFeedback> wheels;
 bool lost, busy, fail_can, pending;
 
 void tick()
 {
   can_tx.clear();
-  motor_chassis_tick(++now);
+  chassis_task_tick(++now);
   assert(can_tx.size() <= 3);
 }
 
@@ -52,7 +57,7 @@ void feedback(int index, int state, double rad_s)
 
 void boot(bool wrong_mode = false)
 {
-  motor_chassis_init();
+  chassis_task_init();
   now = 0;
   wheels.reset();
   telemetry = {};
@@ -141,6 +146,9 @@ void runLoaded()
   }
   assert(telemetry.stm32_enabled && !telemetry.motor_fault && telemetry.imu_ready);
   assert(telemetry.stamp_ms == 116 && telemetry.gyro_z_rad_s == 1.5);
+  assert(std::abs(telemetry.battery_v - 24.6) < 0.01);
+  assert(!toe_is_error(CHASSIS_MOTOR1_TOE) && !toe_is_error(BOARD_GYRO_TOE));
+  assert(last_led_color == 0x8000FF00U);
   assert(std::abs(telemetry.vx_mps - 0.24) < 0.004);
   assert(std::abs(telemetry.vy_mps + 0.12) < 0.004);
   assert(std::abs(telemetry.wz_rad_s - 1.2) < 0.02);
@@ -318,7 +326,7 @@ void testSessionMotorFaultAndCanPollFailure()
   const auto t0 = ChassisSession::Clock::now();
   session.step(t0, nullptr, nullptr);  // open loopback port
 
-  // 1. Cross-module loop: Jetson ChassisSession <-> STM32 motor_chassis_tick
+  // 1. Cross-module loop: Jetson ChassisSession <-> STM32 chassis_task_tick
   for (int t = 1; t <= 10; ++t) {
     for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0);}
     tick();
@@ -381,16 +389,20 @@ void testSessionMotorFaultAndCanPollFailure()
 }
 }  // namespace
 
-extern "C" void chassis_imu_init() {gyro = 0; imu_valid = true;}
-extern "C" bool chassis_imu_read(uint32_t, int16_t *rate)
+extern "C" void bsp_adc_init(void) {}
+extern "C" uint16_t bsp_adc_read_battery_mv(void) {return battery_mv_stub;}
+extern "C" void bsp_led_init(void) {last_led_color = 0U;}
+extern "C" void aRGB_led_show(uint32_t aRGB) {last_led_color = aRGB;}
+extern "C" void BMI088_gyro_init(void) {gyro = 0; imu_valid = true;}
+extern "C" bool BMI088_gyro_read(uint32_t, int16_t *rate)
 {
   *rate = imu_valid ? gyro : 0;
   return imu_valid;
 }
 
-extern "C" size_t jetson_uart_read(uint8_t *dst, size_t size)
+extern "C" size_t bsp_usart_read(uint8_t *dst, size_t size)
 {
-  if (lost) {lost = false; return JETSON_UART_RX_LOST;}
+  if (lost) {lost = false; return BSP_USART_RX_LOST;}
   assert(rx.size() <= size);
   auto len = rx.size();
   if (len) {std::memcpy(dst, rx.data(), len);}
@@ -398,7 +410,7 @@ extern "C" size_t jetson_uart_read(uint8_t *dst, size_t size)
   return len;
 }
 
-extern "C" bool jetson_uart_write(const uint8_t *src, size_t size)
+extern "C" bool bsp_usart_write(const uint8_t *src, size_t size)
 {
   if (busy) {return false;}
   uart_tx_raw.insert(uart_tx_raw.end(), src, src + size);

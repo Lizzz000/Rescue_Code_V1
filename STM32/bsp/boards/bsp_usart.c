@@ -1,4 +1,4 @@
-#include "jetson_uart.h"
+#include "bsp_usart.h"
 #include "main.h"
 
 #include <string.h>
@@ -16,7 +16,7 @@ static uint8_t tx_data[256];
 static size_t tx_size;
 static size_t tx_index;
 
-void jetson_uart_init(void)
+void bsp_usart_init(void)
 {
     GPIO_InitTypeDef pins = {0};
     __HAL_RCC_GPIOG_CLK_ENABLE();
@@ -40,7 +40,7 @@ void jetson_uart_init(void)
     USART6->CR1 = USART_CR1_UE | USART_CR1_RE | USART_CR1_TE | USART_CR1_RXNEIE;
 }
 
-size_t jetson_uart_read(uint8_t *dst, size_t capacity)
+size_t bsp_usart_read(uint8_t *dst, size_t capacity)
 {
     uint8_t tail = rx_tail;
     const uint8_t head = rx_head;
@@ -55,12 +55,12 @@ size_t jetson_uart_read(uint8_t *dst, size_t capacity)
         /* 中断在丢帧标记清除前不再写入，避免跨越错误拼接控制指令。 */
         rx_tail = rx_head;
         rx_lost = false;
-        return JETSON_UART_RX_LOST;
+        return BSP_USART_RX_LOST;
     }
     return count;
 }
 
-bool jetson_uart_write(const uint8_t *src, size_t size)
+bool bsp_usart_write(const uint8_t *src, size_t size)
 {
     if (size == 0U || size > sizeof(tx_data) || (USART6->CR1 & USART_CR1_TXEIE) != 0U)
     {

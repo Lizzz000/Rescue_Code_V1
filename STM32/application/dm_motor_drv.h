@@ -18,10 +18,14 @@ extern "C" {
 #define KD_MIN     0.0f
 #define KD_MAX     5.0f
 
-/* DM-H3510 official default mapping limits (damiao.cpp limit_param[DMH3510]) */
-#define DM_H3510_PMAX  12.5f
-#define DM_H3510_VMAX  280.0f
-#define DM_H3510_TMAX  1.0f
+/* DM-H3510 official mapping limits & datasheet V2.1 specifications */
+#define DM_H3510_PMAX            12.5f
+#define DM_H3510_VMAX            280.0f
+#define DM_H3510_TMAX            1.0f
+#define DM_H3510_RATED_RPM       500.0f
+#define DM_H3510_MAX_RPM         1700.0f
+#define DM_H3510_MAX_MOS_TEMP_C  120.0f
+#define DM_H3510_MAX_COIL_TEMP_C 100.0f
 
 typedef enum
 {

@@ -250,12 +250,12 @@ def main() -> int:
 
         # Jetson 编解码器与 C 板生产代码互通，只有串口与 CAN 外设用桩替换。
         motor_objects = []
-        for name in ('dm_motor_drv', 'dm_motor_ctrl', 'motor_chassis'):
+        for name in ('dm_motor_drv', 'dm_motor_ctrl', 'detect_task', 'chassis_task'):
             obj = tmp_dir / f'{name}.o'
             _run([
                 gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
-                '-I', '../STM32/bsp/boards', '-I', '../STM32/application',
-                '-I', '../STM32/Interface', '-I', '../STM32/Inc',
+                '-I', '../STM32/bsp/boards', '-I', '../STM32/components/devices',
+                '-I', '../STM32/application', '-I', '../STM32/Interface', '-I', '../STM32/Inc',
                 '-c', f'../STM32/application/{name}.c', '-o', str(obj),
             ], env)
             motor_objects.append(str(obj))
@@ -263,7 +263,7 @@ def main() -> int:
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
             '-I', 'src/omni_control/include', '-I', 'src', '-I', '../STM32/bsp/boards',
-            '-I', '../STM32/application', '-I', '../STM32/Inc',
+            '-I', '../STM32/components/devices', '-I', '../STM32/application', '-I', '../STM32/Inc',
             '../tools/protocol/test_motor_loop.cpp', *motor_objects,
             'src/omni_control/src/driver/control/velocity_arbiter.cpp',
             'src/omni_control/src/driver/chassis_session.cpp',
