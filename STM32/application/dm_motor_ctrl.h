@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define DM_MOTOR_OFFLINE_MS  150U
+#define DM_MOTOR_OFFLINE_MS  30U
 
 extern motor_t motor[num];
 
@@ -41,7 +41,6 @@ void dm_motor_set_psi(motor_num idx, float pos, float vel, float cur);
 
 /* RX/online hooks (host-testable) */
 void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_tick);
-void dm_motor_timer_1khz_callback(void);
 void dm_motor_poll_online(uint32_t now_tick);
 
 #ifdef __cplusplus

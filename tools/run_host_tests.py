@@ -248,6 +248,29 @@ def main() -> int:
         ], env)
         _run([str(dm_exe)], env)
 
+        # Jetson 编解码器与 C 板生产代码互通，只有串口与 CAN 外设用桩替换。
+        motor_objects = []
+        for name in ('dm_motor_drv', 'dm_motor_ctrl', 'motor_chassis'):
+            obj = tmp_dir / f'{name}.o'
+            _run([
+                gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
+                '-I', '../STM32/bsp/boards', '-I', '../STM32/application',
+                '-I', '../STM32/Interface', '-I', '../STM32/Inc',
+                '-c', f'../STM32/application/{name}.c', '-o', str(obj),
+            ], env)
+            motor_objects.append(str(obj))
+        motor_loop = tmp_dir / 'test_motor_loop.exe'
+        _run([
+            gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
+            '-I', 'src/omni_control/include', '-I', 'src', '-I', '../STM32/bsp/boards',
+            '-I', '../STM32/application', '-I', '../STM32/Inc',
+            '../tools/protocol/test_motor_loop.cpp', *motor_objects,
+            'src/omni_control/src/driver/control/velocity_arbiter.cpp',
+            'src/omni_control/src/driver/chassis_session.cpp',
+            '-o', str(motor_loop),
+        ], env)
+        _run([str(motor_loop)], env)
+
         # 3. omni_control driver host tests
         mission_sources = [
             'src/omni_control/src/mission/rules/cargo_policy.cpp',

@@ -19,6 +19,7 @@ from gz.msgs10.pose_v_pb2 import Pose_V
 from gz.msgs10.double_pb2 import Double
 from gz.msgs10.twist_pb2 import Twist
 from gz.transport13 import Node, NodeOptions
+from gazebo_robot import WHEEL_ANGLES_RAD, WHEEL_NAMES
 
 WORLD_NAME = 'rescue_field'
 MODEL_NAME = 'rescue'
@@ -73,9 +74,10 @@ class GazeboBackend:
             if not self.node.subscribe(Pose_V, POSE_TOPIC, self._on_pose):
                 raise RuntimeError(f'无法订阅 {POSE_TOPIC}')
             if wheel_geometry:
+                wheel_topics = [f'wheel/{name}' for name in WHEEL_NAMES]
                 self.commands = {
                     '/rescue/' + key: self.node.advertise('/rescue/' + key, Double)
-                    for key in ('wheel/front', 'wheel/left', 'wheel/right', 'jaw/left', 'jaw/right')
+                    for key in (*wheel_topics, 'jaw/left', 'jaw/right')
                 }
             else:
                 self.commands = {CMD_TOPIC: self.node.advertise(CMD_TOPIC, Twist)}
@@ -175,8 +177,7 @@ class GazeboBackend:
         # 位移由 Gazebo 计算，本方法只下发本拍速度并回读缓存位姿。
         if self.wheel_geometry:
             radius, wheel = self.wheel_geometry
-            for i, name in enumerate(('front', 'left', 'right')):
-                theta = i * math.tau / 3
+            for name, theta in zip(WHEEL_NAMES, WHEEL_ANGLES_RAD):
                 speed = (-math.sin(theta)*vx + math.cos(theta)*vy + radius*wz) / wheel
                 self.commands['/rescue/wheel/' + name].publish(Double(data=speed))
             jaw = Double(data=max(0.0, min(0.05, -gripper_deg * 0.001)))

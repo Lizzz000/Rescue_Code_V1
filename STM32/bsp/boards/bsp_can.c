@@ -1,17 +1,18 @@
 #include "bsp_can.h"
+#include <string.h>
 
 void can_filter_init(void)
 {
     CAN_FilterTypeDef can_filter_st;
 
     can_filter_st.FilterActivation = ENABLE;
-    can_filter_st.FilterMode = CAN_FILTERMODE_IDMASK;
-    can_filter_st.FilterScale = CAN_FILTERSCALE_32BIT;
-    can_filter_st.FilterIdHigh = 0x0000;
-    can_filter_st.FilterIdLow = 0x0000;
-    can_filter_st.FilterMaskIdHigh = 0x0000;
-    can_filter_st.FilterMaskIdLow = 0x0000;
-    can_filter_st.FilterBank = 0;
+    /* 只收三个标准反馈 ID，第四个槽重复最后一项。 */
+    can_filter_st.FilterMode = CAN_FILTERMODE_IDLIST;
+    can_filter_st.FilterScale = CAN_FILTERSCALE_16BIT;
+    can_filter_st.FilterIdHigh = 0x11U << 5;
+    can_filter_st.FilterIdLow = 0x12U << 5;
+    can_filter_st.FilterMaskIdHigh = 0x13U << 5;
+    can_filter_st.FilterMaskIdLow = 0x13U << 5;
     can_filter_st.FilterFIFOAssignment = CAN_RX_FIFO0;
     can_filter_st.SlaveStartFilterBank = 14;
 
@@ -34,21 +35,25 @@ void bsp_can_init(void)
     can_filter_init();
 }
 
+uint8_t bsp_can_abort_pending(void)
+{
+    /* 本总线只由 TIM3 发送。一批三轮命令和回包应在 1 ms 内完成。 */
+    const uint32_t all = CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2;
+    if (!HAL_CAN_IsTxMessagePending(&hcan1, all)) {return 0U;}
+    HAL_CAN_AbortTxRequest(&hcan1, all);
+    return 1U;
+}
+
 uint8_t canx_send_data(hcan_t *hcan, uint16_t id, uint8_t *data, uint32_t len)
 {
     CAN_TxHeaderTypeDef tx_header;
     uint32_t send_mail_box = 0U;
-    uint32_t timeout = 2000U;
 
     if ((hcan == NULL) || (data == NULL) || (len > 8U))
     {
         return 1U;
     }
 
-    while ((HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0U) && (timeout > 0U))
-    {
-        timeout--;
-    }
     if (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0U)
     {
         return 1U;
@@ -61,7 +66,10 @@ uint8_t canx_send_data(hcan_t *hcan, uint16_t id, uint8_t *data, uint32_t len)
     tx_header.DLC = len;
     tx_header.TransmitGlobalTime = DISABLE;
 
-    if (HAL_CAN_AddTxMessage(hcan, &tx_header, data, &send_mail_box) != HAL_OK)
+    /* F4 HAL 不论 DLC 都读满两个 32 位寄存器。速度帧只有 4 字节。 */
+    uint8_t payload[8] = {0};
+    memcpy(payload, data, len);
+    if (HAL_CAN_AddTxMessage(hcan, &tx_header, payload, &send_mail_box) != HAL_OK)
     {
         return 1U;
     }
@@ -77,7 +85,8 @@ uint8_t canx_receive(hcan_t *hcan, uint16_t *rec_id, uint8_t *buf)
         return 0U;
     }
 
-    if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_header, buf) == HAL_OK)
+    if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_header, buf) == HAL_OK &&
+        rx_header.IDE == CAN_ID_STD && rx_header.RTR == CAN_RTR_DATA)
     {
         *rec_id = (uint16_t)rx_header.StdId;
         return (uint8_t)rx_header.DLC;

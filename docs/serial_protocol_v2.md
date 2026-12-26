@@ -1,7 +1,9 @@
 # STM32 串口通信协议 v2（三轮全向）
 
 物理层：USB 转串口（CH340 / CP2102N / FT232），**`921600 bps, 8N1`**。Linux POSIX 串口端禁用 `HUPCL` 并开启 `ASYNC_LOW_LATENCY`，配合 `99-omni-chassis.rules` 将 FTDI `latency_timer` 设为 `1`。
-C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[chassis_protocol.h](../STM32/Interface/chassis_protocol.h)、[chassis_hal_hooks.h](../STM32/Interface/chassis_hal_hooks.h)。
+C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[chassis_protocol.h](../STM32/Interface/chassis_protocol.h)、[chassis_core.h](../STM32/Interface/chassis_core.h)。
+
+[C 板电机固件](../STM32/application/motor_chassis.c) 通过 USART6 收发。0x10 每 10 ms 发送，电机故障发生时提前上报。车体速度和里程由后轮、右前轮、左前轮反馈计算。当前不接 IMU、电池采样或夹爪，相关测量字段为 0，IMU_READY 清零，0x02 请求以 0x11 返回 REJECTED。
 
 ## 1. 帧格式
 

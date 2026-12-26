@@ -376,7 +376,7 @@ void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
   if (joint_pub_ && joint_pub_->is_activated()) {
     sensor_msgs::msg::JointState js;
     js.header.stamp = stamp;
-    js.name = {"wheel_front_joint", "wheel_left_joint", "wheel_right_joint"};
+    js.name = {"wheel_rear_joint", "wheel_front_right_joint", "wheel_front_left_joint"};
     js.position = {wheel_pos_rad_[0], wheel_pos_rad_[1], wheel_pos_rad_[2]};
     js.velocity = {last_wheel_vel_[0], last_wheel_vel_[1], last_wheel_vel_[2]};
     joint_pub_->publish(js);

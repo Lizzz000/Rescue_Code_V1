@@ -138,18 +138,18 @@ float uint_to_float(int x_int, float x_min, float x_max, int bits)
     return ((float)clamped) * span / ((float)max_int) + offset;
 }
 
-void enable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
+uint8_t enable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
 {
     uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC};
     uint16_t id = (uint16_t)(motor_id + mode_id);
-    canx_send_data(hcan, id, data, 8);
+    return canx_send_data(hcan, id, data, 8);
 }
 
-void disable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
+uint8_t disable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
 {
     uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD};
     uint16_t id = (uint16_t)(motor_id + mode_id);
-    canx_send_data(hcan, id, data, 8);
+    return canx_send_data(hcan, id, data, 8);
 }
 
 void save_pos_zero(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
@@ -204,14 +204,14 @@ void pos_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel)
     canx_send_data(hcan, id, data, 8);
 }
 
-void spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel)
+uint8_t spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel)
 {
     uint16_t id = (uint16_t)(motor_id + SPD_MODE);
     uint8_t data[4];
 
     memcpy(&data[0], &vel, 4U);
 
-    canx_send_data(hcan, id, data, 4);
+    return canx_send_data(hcan, id, data, 4);
 }
 
 void psi_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel, float cur)

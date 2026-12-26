@@ -36,9 +36,9 @@
     omega x r = (0, -w*r, 0)，轮缘向局部 -Y，车体被推向局部 +Y。
     ChassisSession::wheelVelocitiesRadS 的正轮速是 v_i / r，
     v_i = -sin(theta)*vx + cos(theta)*vy + R*wz。
-    前轮正 v_i 对应车体 +vy（局部 +Y），与这个关节正方向一致。
+    后轮、右前轮、左前轮的安装角依次为 180°、-60°、60°。
   -->
-  <link name="wheel_front_link">
+  <link name="wheel_rear_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
       <geometry>
@@ -46,14 +46,14 @@
       </geometry>
     </visual>
   </link>
-  <joint name="wheel_front_joint" type="continuous">
+  <joint name="wheel_rear_joint" type="continuous">
     <parent link="base_link"/>
-    <child link="wheel_front_link"/>
-    <origin xyz="${chassis_radius} 0.0 0.0" rpy="0 0 0"/>
+    <child link="wheel_rear_link"/>
+    <origin xyz="${-chassis_radius} 0.0 0.0" rpy="0 0 3.14159265"/>
     <axis xyz="-1 0 0"/>
   </joint>
 
-  <link name="wheel_left_link">
+  <link name="wheel_front_right_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
       <geometry>
@@ -61,14 +61,14 @@
       </geometry>
     </visual>
   </link>
-  <joint name="wheel_left_joint" type="continuous">
+  <joint name="wheel_front_right_joint" type="continuous">
     <parent link="base_link"/>
-    <child link="wheel_left_link"/>
-    <origin xyz="${-0.5 * chassis_radius} ${0.8660254 * chassis_radius} 0.0" rpy="0 0 2.0943951"/>
+    <child link="wheel_front_right_link"/>
+    <origin xyz="${0.5 * chassis_radius} ${-0.8660254 * chassis_radius} 0.0" rpy="0 0 -1.04719755"/>
     <axis xyz="-1 0 0"/>
   </joint>
 
-  <link name="wheel_right_link">
+  <link name="wheel_front_left_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 1.5707963 0"/>
       <geometry>
@@ -76,10 +76,10 @@
       </geometry>
     </visual>
   </link>
-  <joint name="wheel_right_joint" type="continuous">
+  <joint name="wheel_front_left_joint" type="continuous">
     <parent link="base_link"/>
-    <child link="wheel_right_link"/>
-    <origin xyz="${-0.5 * chassis_radius} ${-0.8660254 * chassis_radius} 0.0" rpy="0 0 -2.0943951"/>
+    <child link="wheel_front_left_link"/>
+    <origin xyz="${0.5 * chassis_radius} ${0.8660254 * chassis_radius} 0.0" rpy="0 0 1.04719755"/>
     <axis xyz="-1 0 0"/>
   </joint>
 

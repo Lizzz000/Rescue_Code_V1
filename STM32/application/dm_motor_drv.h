@@ -215,13 +215,13 @@ void dm_motor_clear_err(hcan_t *hcan, motor_t *motor);
 void dm_motor_save_zero(hcan_t *hcan, motor_t *motor);
 void dm_motor_fbdata(motor_t *motor, uint8_t *rx_data);
 
-void enable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
-void disable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
+uint8_t enable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
+uint8_t disable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
 
 void mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
               float pos, float vel, float kp, float kd, float tor);
 void pos_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel);
-void spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel);
+uint8_t spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel);
 void psi_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel, float cur);
 
 void save_pos_zero(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);

@@ -197,15 +197,19 @@ static void test_kinematics_odometry_and_watchdog(void)
     ChassisVelocityCmd cmd;
 
     ChassisCore_InverseKinematics(0.0f, 1000.0f, 0.0f, 160.0f, wheels);
-    assert(fabsf(wheels[0] - 1000.0f) < 1.0e-3f);
-    assert(fabsf(wheels[1] + 500.0f) < 1.0e-3f);
-    assert(fabsf(wheels[2] + 500.0f) < 1.0e-3f);
+    /* 按 CAN 1/2/3 固定轮序检查，防止正逆解同时写反却能相互抵消。 */
+    assert(fabsf(wheels[0] + 1000.0f) < 1.0e-3f);
+    assert(fabsf(wheels[1] - 500.0f) < 1.0e-3f);
+    assert(fabsf(wheels[2] - 500.0f) < 1.0e-3f);
     ChassisCore_ForwardKinematics(wheels, 160.0f, &vx, &vy, &wz);
     assert(fabsf(vx) < 1.0e-2f);
     assert(fabsf(vy - 1000.0f) < 1.0e-2f);
     assert(fabsf(wz) < 1.0e-2f);
 
     ChassisCore_InverseKinematics(1000.0f, 0.0f, 500.0f, 160.0f, wheels);
+    assert(fabsf(wheels[0] - 80.0f) < 1.0e-3f);
+    assert(fabsf(wheels[1] - 946.0254f) < 1.0e-3f);
+    assert(fabsf(wheels[2] + 786.0254f) < 1.0e-3f);
     ChassisCore_ForwardKinematics(wheels, 160.0f, &vx, &vy, &wz);
     assert(fabsf(vx - 1000.0f) < 1.0e-2f);
     assert(fabsf(vy) < 1.0e-2f);
@@ -250,6 +254,30 @@ static void test_kinematics_odometry_and_watchdog(void)
         ChassisCore_OnRxBytes(&st, raw, raw_len, 300U);
     }
     assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) == 0U);
+}
+
+static void test_missing_feedback_stops_odometry(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd cmd = {0};
+    ChassisTelemetryFrame telemetry;
+    const float measured[3] = {-140.0f, 180.0f, 80.0f};
+    ChassisCore_Init(&st, 160.0f);
+    cmd.mode = CHASSIS_MODE_ENABLE;
+    cmd.vx_mmps = 450;
+    ChassisCore_ApplyVelocity(&st, &cmd, 100U);
+    ChassisCore_Tick1kHz(&st, 100U, measured, false, 0);
+    const float x = st.x_mm;
+    const float y = st.y_mm;
+    const float yaw = st.yaw_rad;
+    assert(x > 0.0f && y > 0.0f && yaw > 0.0f);
+    ChassisCore_Tick1kHz(&st, 130U, NULL, false, 0);
+    ChassisCore_RefreshTelemetry(&st, 130U, &telemetry);
+    assert(st.x_mm == x && st.y_mm == y && st.yaw_rad == yaw);
+    assert(telemetry.vx_mmps == 0 && telemetry.vy_mmps == 0 && telemetry.wz_mradps == 0);
+    /* 恢复时仅积分新的一拍，不能补算失联时间。 */
+    ChassisCore_Tick1kHz(&st, 131U, measured, false, 0);
+    assert(fabsf(st.yaw_rad - 2.0f * yaw) < 1.0e-6f);
 }
 
 static void test_yaw_wrap_and_gripper_lifecycle(void)
@@ -672,6 +700,7 @@ int main(void)
     test_golden_roundtrip();
     test_half_sticky_and_crc_resync();
     test_kinematics_odometry_and_watchdog();
+    test_missing_feedback_stops_odometry();
     test_yaw_wrap_and_gripper_lifecycle();
     test_gripper_retry();
     test_estop_watchdog_gripper_interlock();

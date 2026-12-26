@@ -302,7 +302,7 @@ static inline void ChassisCore_ConsumeTx(ChassisCoreState *st, size_t sent_bytes
     st->tx_len -= sent_bytes;
 }
 
-/* 前轮 0°、左后 120°、右后 240°。角速度单位是 mrad/s，半径单位是 mm。 */
+/* 车体 +X 向前、+Y 向左。轮序为后 180°、右前 -60°、左前 60°，正轮速沿逆时针切向。 */
 static inline void ChassisCore_InverseKinematics(
     float vx_mmps, float vy_mmps, float wz_mradps, float radius_mm, float out_wheel_mmps[3])
 {
@@ -311,38 +311,35 @@ static inline void ChassisCore_InverseKinematics(
     {
         return;
     }
-    out_wheel_mmps[0] = vy_mmps + tangential;
-    out_wheel_mmps[1] = (-0.8660254037844386f * vx_mmps) - (0.5f * vy_mmps) + tangential;
-    out_wheel_mmps[2] = (0.8660254037844386f * vx_mmps) - (0.5f * vy_mmps) + tangential;
+    out_wheel_mmps[0] = -vy_mmps + tangential;
+    out_wheel_mmps[1] = (0.8660254037844386f * vx_mmps) + (0.5f * vy_mmps) + tangential;
+    out_wheel_mmps[2] = (-0.8660254037844386f * vx_mmps) + (0.5f * vy_mmps) + tangential;
 }
 
 static inline void ChassisCore_ForwardKinematics(
     const float wheel_mmps[3], float radius_mm,
     float *vx_mmps, float *vy_mmps, float *wz_mradps)
 {
-    float front = 0.0f;
-    float left = 0.0f;
-    float right = 0.0f;
     if (wheel_mmps == NULL)
     {
         return;
     }
-    front = wheel_mmps[0];
-    left = wheel_mmps[1];
-    right = wheel_mmps[2];
+    const float rear = wheel_mmps[0];
+    const float right = wheel_mmps[1];
+    const float left = wheel_mmps[2];
     if (vx_mmps != NULL)
     {
         *vx_mmps = (right - left) / 1.7320508075688772f;
     }
     if (vy_mmps != NULL)
     {
-        *vy_mmps = ((2.0f * front) - left - right) / 3.0f;
+        *vy_mmps = (right + left - 2.0f * rear) / 3.0f;
     }
     if (wz_mradps != NULL)
     {
         if (radius_mm > 1.0e-3f)
         {
-            *wz_mradps = ((front + left + right) / (3.0f * radius_mm)) * 1000.0f;
+            *wz_mradps = ((rear + right + left) / (3.0f * radius_mm)) * 1000.0f;
         }
         else
         {
@@ -385,13 +382,18 @@ static inline void ChassisCore_IntegrateOdometry(
     float mid = 0.0f;
     float cosine = 0.0f;
     float sine = 0.0f;
-    if ((st == NULL) || (wheel_mmps == NULL) || !isfinite(dt_s) ||
+    if ((st == NULL) || !isfinite(dt_s) ||
         !(dt_s > 0.0f && dt_s <= 0.5f))
     {
         return;
     }
-    if (!isfinite(wheel_mmps[0]) || !isfinite(wheel_mmps[1]) || !isfinite(wheel_mmps[2]))
+    /* 轮速缺失时冻结位姿，避免将目标速度或上一拍速度当作反馈。 */
+    if ((wheel_mmps == NULL) || !isfinite(wheel_mmps[0]) ||
+        !isfinite(wheel_mmps[1]) || !isfinite(wheel_mmps[2]))
     {
+        st->meas_vx_mmps = 0.0f;
+        st->meas_vy_mmps = 0.0f;
+        st->meas_wz_mradps = 0.0f;
         return;
     }
     ChassisCore_ForwardKinematics(wheel_mmps, st->radius_mm, &vx, &vy, &wz);
@@ -671,7 +673,6 @@ static inline void ChassisCore_Tick1kHz(
     ChassisCoreState *st, uint32_t now_ms,
     const float wheel_mmps_meas[3], bool imu_ready, int16_t gyro_z_mradps)
 {
-    const float *wheels = NULL;
     float dt_s = 0.001f;
     bool integrate = true;
     if (st == NULL)
@@ -704,8 +705,7 @@ static inline void ChassisCore_Tick1kHz(
     }
     if (integrate)
     {
-        wheels = (wheel_mmps_meas != NULL) ? wheel_mmps_meas : st->cmd_wheel_mmps;
-        ChassisCore_IntegrateOdometry(st, wheels, imu_ready, gyro_z_mradps, dt_s);
+        ChassisCore_IntegrateOdometry(st, wheel_mmps_meas, imu_ready, gyro_z_mradps, dt_s);
     }
     if ((st->flags & CHASSIS_FLAG_MOTOR_FAULT) != 0U)
     {

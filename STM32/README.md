@@ -1,18 +1,18 @@
 # Rescue_omni STM32 电机层（大疆 C 板 + CAN1 + 达妙 DM-H3510）
 
-严格参考 **大疆 RoboMaster 开发板 C 型官方例程（`14.CAN`）** 的目录与 `CAN1` 架构，以及 **达妙官方 STM32 v1.1 裸机例程（`dm_ctrl(f4) v1.1` / `dm_ctrl(h7 fdcan) v1.1`）** 的驱动与控制接口，仅实现 **DM-H3510 纯电机层**（`Interface/` 保留给上位机契约，不作修改）。
+C 板通过 USART6 接收 Jetson 串口 v2 帧，用三轮逆解驱动 CAN1 电机。里程计和车体速度只来自三台电机的实际反馈。当前仅接电机，IMU 就绪位为 0，夹爪命令返回 REJECTED，不能单靠这版固件完成自动抓放。
 
 ## 1. 目录结构（与大疆官方 C 板例程一致）
 
 ```text
 STM32/
-├── Interface/                # [只读契约] 与 Jetson 对齐的 C99 协议头
+├── Interface/                # C99 协议、三轮运动学与里程积分
 ├── Inc/                      # main.h / can.h / tim.h / gpio.h / stm32f4xx_*
-├── Src/                      # main.c / can.c / tim.c / gpio.c / stm32f4xx_*
+├── Src/                      # main.c / jetson_uart.c / can.c / tim.c / gpio.c
 ├── Startup/                  # startup_stm32f407xx.s
 ├── Drivers/                  # 自包含 CMSIS + STM32F4xx_HAL_Driver (V1.28.3)
 ├── bsp/boards/               # struct_typedef.h / bsp_can.h / bsp_can.c
-├── application/              # dm_motor_drv.h/.c / dm_motor_ctrl.h/.c
+├── application/              # motor_chassis.c / dm_motor_drv.c / dm_motor_ctrl.c
 ├── cmake/                    # arm-none-eabi-gcc 工具链
 ├── CMakeLists.txt
 ├── CMakePresets.json
@@ -21,21 +21,41 @@ STM32/
 
 ## 2. 电机 ID 映射（`CAN1`: `PD0/PD1`, `1 Mbps`）
 
-| 枚举 | 物理位置 | `CAN_ID` | `MST_ID` | 默认模式 | 默认映射极值（`PMAX / VMAX / TMAX`） |
+| 枚举 | 物理位置 | `CAN_ID` | `MST_ID` | 运行模式 | 默认映射极值（`PMAX / VMAX / TMAX`） |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Motor1` (`MOTOR_REAR`) | 后轮 | `0x01` | `0x11` | `mit_mode` | `12.5 rad / 280.0 rad/s / 1.0 N·m` |
-| `Motor2` (`MOTOR_FRONT_RIGHT`) | 右前轮 | `0x02` | `0x12` | `mit_mode` | `12.5 rad / 280.0 rad/s / 1.0 N·m` |
-| `Motor3` (`MOTOR_FRONT_LEFT`) | 左前轮 | `0x03` | `0x13` | `mit_mode` | `12.5 rad / 280.0 rad/s / 1.0 N·m` |
+| `Motor1` (`MOTOR_REAR`) | 后轮 | `0x01` | `0x11` | `spd_mode` | `12.5 rad / 280.0 rad/s / 1.0 N·m` |
+| `Motor2` (`MOTOR_FRONT_RIGHT`) | 右前轮 | `0x02` | `0x12` | `spd_mode` | `12.5 rad / 280.0 rad/s / 1.0 N·m` |
+| `Motor3` (`MOTOR_FRONT_LEFT`) | 左前轮 | `0x03` | `0x13` | `spd_mode` | `12.5 rad / 280.0 rad/s / 1.0 N·m` |
 
-- 同时兼容出厂默认 `MST_ID = 0x00`（按 `rx_data[0] & 0x0F` 回退匹配）。
-- 完整支持达妙官方 4 种控制模式（`MIT 0x000` / `POS_VEL 0x100` / `SPD 0x200` / `PSI 0x300`）、使能/失能/零点/清错命令及 `0x7FF` 寄存器读写保存。
-- `TIM3` 定时 `1 kHz` 调用 `dm_motor_timer_1khz_callback()`（→ `dm_motor_ctrl_send_all(&hcan1)`），上电默认零速目标，仅在 RAM 中切换 MIT 模式并读取 `PMAX / VMAX / TMAX / CTRL_MODE`（不在启动时调用 `save_motor_data` 擦写 Flash）。
-- 相比达妙旧版 F4 例程修复了 3 处底层问题：
-  1. `bsp_can.c` 使用局部 `uint32_t send_mail_box`（修复将 `CAN_TX_MAILBOX0` 强转为指针的 Bug）；
-  2. `float_to_uint` / `uint_to_float` 增加 `NaN` 检查、区间钳位与四舍五入；
-  3. `read_motor_data / write_motor_data / save_motor_data` 统一按 `id & 0xFF`、`((id >> 8) & 0x07)` 编码，并在 `can1_rx_callback` 中严格区分寄存器应答帧与常规反馈帧。
+使用达妙调试助手预先设置上述电机 ID、反馈 ID 和 1 Mbps 经典 CAN。三台电机使用指令应答反馈，关闭周期主动上报。只接收表内反馈 ID 且检查数据内的电机编号，不接受共享的 0x00。电机侧的通信超时停机需按实际固件设置并验证，CAN 物理断开时 C 板无法再下发制动帧。
 
-## 3. 编译与验证
+- 上电等待自检后，经 0x7FF 写入 RAM 中的 CTRL_MODE=3，依次读回模式和三项映射参数，不保存 Flash。配置失败保持失能并报告 MOTOR_FAULT。检查电机供电、ID 和固件后重新启动。
+- 控制拍 1 kHz，三轮速度帧 500 Hz。速度模式使用 0x201、0x202、0x203，负载为小端 float32 的 rad/s。三个电机均确认使能后才发送非零速度。失能期间每 10 ms 发起一次反馈查询。
+- 底盘半径 160 mm，轮半径 38 mm，按直驱计算。正方向为车头向前、左移和逆时针转动。轮速等比例限幅，轮缘速度上限为 1.36 m/s，同时受电机 VMAX 约束。沿用 Jetson 的加速度规划，不在下位机叠加另一套速度斜坡。
+- 超过 30 ms 无有效轮速反馈、驱动报警或总线发送失败时停止驱动。测量不全时暂停里程积分并清零上报速度。打滑时轮速里程仍可能偏大。
+
+## 3. 串口与电机联调
+
+三针 USART6 使用 PG14 TX、PG9 RX 和 GND，串口收发交叉连接，921600 8N1。Jetson 默认设备为 /dev/ttyUSB0。命令、遥测、CRC 和单位详见[串口 v2](../docs/serial_protocol_v2.md)。TIM3 读取串口接收环并更新控制，USART6 中断收发，遥测 100 Hz。CAN1 使用 PD1 TX 和 PD0 RX。
+
+先将轮子架空，使用底盘调试入口逐项确认下表，保持其他两个速度分量为零。正负号指车轮对底盘产生的切向速度。若实际接线方向不同，在 motor_chassis.c 的 wheel_sign 按轮修改，发送和反馈共用同一组符号。修改机械尺寸后同步更新 robot.yaml 与固件常量。
+
+| 车体指令 | 后轮 | 右前轮 | 左前轮 |
+| --- | --- | --- | --- |
+| +vx | 0 | + | − |
+| +vy | − | + | + |
+| +wz | + | + | + |
+
+核对主动急停时三轮目标为零、失能时退出速度环。停止发速度命令超过 250 ms 后，看门狗锁存。解除需要连续三帧 Disable。车轮静止时检查里程不增长，手动拨动时核对遥测方向。未接夹爪时，自动任务的启动夹爪确认不会通过。
+
+### 官方资料
+
+- [DJI C 板手册第 19 页](https://rm-static.djicdn.com/tem/35228/RoboMaster%20Development%20Board%20Type%20C%20User%20Manual.pdf#page=19)
+- [达妙 DM-H3510 产品页](https://www.dmbot.cn/index.php?c=show&id=117)
+- [达妙 F4 v1.1 例程](https://github.com/dmBots/motor-control-routine/blob/ae6c1031056908d3d8059f003bd015a9d6b21894/stm32%E4%BE%8B%E7%A8%8B/dm_ctrl%28f4%29%20v1.1%20%E8%A3%B8%E6%9C%BA/User/dm_motor_drv.c)
+- [达妙 DMH3510 映射参数表](https://github.com/dmBots/motor-control-routine/blob/ae6c1031056908d3d8059f003bd015a9d6b21894/ROS1%20%E4%BE%8B%E7%A8%8B/u2can/src/dm_hw/src/damiao.cpp)
+
+## 4. 编译与验证
 
 ```powershell
 # 交叉编译 STM32 Debug / Release
@@ -45,7 +65,8 @@ cmake --build --preset stm32-debug
 cmake --preset stm32-release
 cmake --build --preset stm32-release
 
-# 宿主机 C99 回归测试（仓库根目录）
+# 返回仓库根目录运行完整宿主机回归
+Set-Location ..
 python tools/run_host_tests.py
 ```
 

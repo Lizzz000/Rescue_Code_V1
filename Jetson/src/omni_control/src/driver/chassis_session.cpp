@@ -132,14 +132,13 @@ std::array<double, 3> ChassisSession::wheelVelocitiesRadS(
   if (wheel_radius_m <= 1e-5) {
     return {0.0, 0.0, 0.0};
   }
-  // Wheels at 0 deg (front), 120 deg (left), 240 deg (right); tangent directions:
-  // v_i = -sin(theta_i)*vx + cos(theta_i)*vy + R*wz
-  constexpr double kSin120 = 0.8660254037844386;
-  constexpr double kCos120 = -0.5;
-  const double v_front = vy_mps + chassis_radius_m * wz_rad_s;
-  const double v_left = -kSin120 * vx_mps + kCos120 * vy_mps + chassis_radius_m * wz_rad_s;
-  const double v_right = kSin120 * vx_mps + kCos120 * vy_mps + chassis_radius_m * wz_rad_s;
-  return {v_front / wheel_radius_m, v_left / wheel_radius_m, v_right / wheel_radius_m};
+  // 与 STM32 的 CAN ID 1、2、3 一致，正轮速沿车体逆时针切向。
+  constexpr double kSin60 = 0.8660254037844386;
+  const double tangential = chassis_radius_m * wz_rad_s;
+  const double rear = -vy_mps + tangential;
+  const double front_right = kSin60 * vx_mps + 0.5 * vy_mps + tangential;
+  const double front_left = -kSin60 * vx_mps + 0.5 * vy_mps + tangential;
+  return {rear / wheel_radius_m, front_right / wheel_radius_m, front_left / wheel_radius_m};
 }
 
 bool ChassisSession::sendBytes(const std::vector<std::uint8_t> & bytes)

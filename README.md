@@ -1,12 +1,12 @@
 # Rescue_omni（三轮全向救援机器人）
 
-面向三轮 120° 全向底盘（`vx, vy, wz`）的独立工程，基于 **ROS 2 Jazzy + `rclcpp_lifecycle` 生命周期编排**，分为文档、Jetson 上位机、STM32 下位机接口与离线工具四部分：
+面向三轮 120° 全向底盘（`vx, vy, wz`）的独立工程，基于 **ROS 2 Jazzy + `rclcpp_lifecycle` 生命周期编排**，分为文档、Jetson 上位机、STM32 下位机与离线工具四部分：
 
 | 目录 | 说明 |
 | --- | --- |
 | [`docs/`](docs/system_architecture.md) | 系统架构图、14 状态机设计、[串口 v2 协议](docs/serial_protocol_v2.md) 与 [部署调参指南](docs/deployment_and_tuning.md) |
 | [`Jetson/`](Jetson/README.md) | ROS 2 Jazzy `colcon` 工作区（5 个功能包）与 `models/` 模型目录 |
-| [`STM32/`](STM32/README.md) | 大疆 C 板 (`STM32F407IGH6`) + CAN1 + 3 台达妙 DM-H3510 纯电机层与 C99 契约（`Interface/`） |
+| [`STM32/`](STM32/README.md) | 大疆 C 板 (`STM32F407IGH6`) + CAN1 + 3 台达妙 DM-H3510，含串口 v2、三轮运动学和实测轮速里程计，未接 IMU 和夹爪 |
 | [`tools/`](tools/README.md) | 无硬件宿主机测试、串口 v2 工具（`protocol/`）与 2027 场地仿真（`sim/`） |
 
 ## 快速开始

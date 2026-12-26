@@ -4,8 +4,8 @@
 #include "gpio.h"
 
 #include "bsp_can.h"
-#include "dm_motor_drv.h"
-#include "dm_motor_ctrl.h"
+#include "motor_chassis.h"
+#include "jetson_uart.h"
 
 void SystemClock_Config(void);
 
@@ -13,14 +13,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM3)
     {
-        dm_motor_timer_1khz_callback();
+        motor_chassis_tick(HAL_GetTick());
     }
 }
 
 int main(void)
 {
-    uint8_t i;
-
     HAL_Init();
     SystemClock_Config();
 
@@ -31,31 +29,16 @@ int main(void)
     /* Wait for DM-H3510 power-up self-check */
     HAL_Delay(500);
 
+    motor_chassis_init();
     bsp_can_init();
-    dm_motor_init();
-
-    /* Switch all 3 motors to MIT mode in RAM (do NOT call save_motor_data on boot) */
-    for (i = 0U; i < num; ++i)
+    jetson_uart_init();
+    if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
     {
-        write_motor_data(motor[i].id, RID_CMODE, (uint8_t)mit_mode, 0U, 0U, 0U);
-        HAL_Delay(2);
-        read_motor_data(motor[i].id, RID_PMAX);
-        HAL_Delay(2);
-        read_motor_data(motor[i].id, RID_VMAX);
-        HAL_Delay(2);
-        read_motor_data(motor[i].id, RID_TMAX);
-        HAL_Delay(2);
-        read_motor_data(motor[i].id, RID_CMODE);
-        HAL_Delay(2);
+        Error_Handler();
     }
-
-    dm_motor_enable_all(&hcan1);
-    HAL_Delay(10);
-    HAL_TIM_Base_Start_IT(&htim3);
-
     while (1)
     {
-        dm_motor_poll_online(HAL_GetTick());
+        __WFI();
     }
 }
 

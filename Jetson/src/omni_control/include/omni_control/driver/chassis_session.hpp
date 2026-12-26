@@ -71,7 +71,7 @@ public:
   bool linkOnline() const { return port_ && port_->isOpen() && last_telemetry_rx_.has_value(); }
   const Stm32Telemetry & latestTelemetry() const noexcept { return latest_telemetry_; }
 
-  /// 三轮 120° 全向逆运动学：返回 [前, 左, 右] 轮角速度 (rad/s)。
+  /// 三轮 120° 全向逆运动学：返回 [后, 右前, 左前] 轮角速度 (rad/s)。
   static std::array<double, 3> wheelVelocitiesRadS(
     double vx_mps, double vy_mps, double wz_rad_s,
     double chassis_radius_m, double wheel_radius_m);

@@ -216,9 +216,12 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     dm_motor_poll_online(DM_MOTOR_OFFLINE_MS + 10U);
     assert(motor[Motor2].para.online == 0U);
 
-    /* Fallback MST_ID 0x00 matching Motor3 low ID */
+    /* A default master ID or mismatched embedded ID cannot refresh another wheel. */
     fb[0] = (uint8_t)((DM_STATE_ENABLE << 4) | 0x03U);
     mock_inject_rx(0x00U, fb, 8U);
+    mock_inject_rx(0x11U, fb, 8U);
+    assert(motor[Motor1].para.rx_cnt == 0U && motor[Motor3].para.rx_cnt == 0U);
+    mock_inject_rx(0x13U, fb, 8U);
     assert(motor[Motor3].para.rx_cnt == 1U);
     assert(motor[Motor3].para.online == 1U);
 

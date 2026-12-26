@@ -332,22 +332,18 @@ void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_t
             {
                 receive_motor_data(m, rx_data);
                 m->tmp.pending_reg_cmd = 0U;
-                m->para.last_rx_tick = now_tick;
-                m->para.online = 1U;
                 return;
             }
             if ((rx_data[2] == 0xAAU) && (rx_data[3] == 0x01U))
             {
                 receive_motor_data(m, rx_data);
                 m->tmp.pending_reg_cmd = 0U;
-                m->para.last_rx_tick = now_tick;
-                m->para.online = 1U;
                 return;
             }
         }
     }
 
-    if (dlc < 8U)
+    if (dlc != 8U || (rx_data[0] & 0x0FU) != m->id)
     {
         return;
     }
@@ -356,11 +352,6 @@ void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_t
     m->para.rx_cnt++;
     m->para.last_rx_tick = now_tick;
     m->para.online = 1U;
-}
-
-void dm_motor_timer_1khz_callback(void)
-{
-    dm_motor_ctrl_send_all(&hcan1);
 }
 
 void dm_motor_poll_online(uint32_t now_tick)
@@ -393,29 +384,12 @@ void can1_rx_callback(void)
         return;
     }
 
-    switch (rec_id)
+    for (i = 0U; i < num; ++i)
     {
-        case 0x11:
-            dm_motor_rx_frame(&motor[Motor1], rx_data, dlc, now_tick);
-            break;
-        case 0x12:
-            dm_motor_rx_frame(&motor[Motor2], rx_data, dlc, now_tick);
-            break;
-        case 0x13:
-            dm_motor_rx_frame(&motor[Motor3], rx_data, dlc, now_tick);
-            break;
-        case 0x00:
-            /* Fallback for factory default MST_ID = 0x00 */
-            for (i = 0U; i < num; ++i)
-            {
-                if ((rx_data[0] & 0x0FU) == (motor[i].id & 0x0FU))
-                {
-                    dm_motor_rx_frame(&motor[i], rx_data, dlc, now_tick);
-                    break;
-                }
-            }
-            break;
-        default:
-            break;
+        if (rec_id == motor[i].mst_id)
+        {
+            dm_motor_rx_frame(&motor[i], rx_data, dlc, now_tick);
+            return;
+        }
     }
 }

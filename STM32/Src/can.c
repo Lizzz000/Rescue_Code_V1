@@ -19,7 +19,7 @@ void MX_CAN1_Init(void)
     hcan1.Init.TimeTriggeredMode = DISABLE;
     hcan1.Init.AutoBusOff = ENABLE;
     hcan1.Init.AutoWakeUp = DISABLE;
-    hcan1.Init.AutoRetransmission = ENABLE;
+    hcan1.Init.AutoRetransmission = ENABLE;  /* 仲裁输给电机反馈时，允许本拍内重新竞争总线。 */
     hcan1.Init.ReceiveFifoLocked = DISABLE;
     hcan1.Init.TransmitFifoPriority = ENABLE;
     if (HAL_CAN_Init(&hcan1) != HAL_OK)
@@ -48,7 +48,8 @@ void HAL_CAN_MspInit(CAN_HandleTypeDef *canHandle)
         GPIO_InitStruct.Alternate = GPIO_AF9_CAN1;
         HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
-        HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 1, 0);
+        /* 与 TIM3 同级，控制拍读取三轮数据时不会被 CAN 回调改写。 */
+        HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 2, 0);
         HAL_NVIC_EnableIRQ(CAN1_RX0_IRQn);
     }
 }

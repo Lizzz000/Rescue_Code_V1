@@ -16,6 +16,8 @@ set(MCU_FLAGS
 # DJI RoboMaster Type-C official directory layout + Damiao v1.1 motor layer
 set(USER_SOURCES
     Src/main.c
+    Src/jetson_uart.c
+    application/motor_chassis.c
     Src/gpio.c
     Src/can.c
     Src/tim.c
@@ -57,6 +59,7 @@ add_executable(${PROJECT_NAME}
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     Inc
+    Interface
     bsp/boards
     application
     Drivers/STM32F4xx_HAL_Driver/Inc
@@ -81,7 +84,7 @@ target_compile_options(${PROJECT_NAME} PRIVATE
 )
 
 set_source_files_properties(${USER_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-parameter"
+    COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-Wno-unused-parameter"
 )
 
 target_link_options(${PROJECT_NAME} PRIVATE

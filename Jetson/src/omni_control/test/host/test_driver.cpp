@@ -123,6 +123,14 @@ void testOmniVectorClampAndPriority()
 
 void testOmniKinematicsAndWatchdog()
 {
+  const auto forward = ChassisSession::wheelVelocitiesRadS(0.38, 0.0, 0.0, 0.16, 0.038);
+  assert(std::fabs(forward[0]) < 1e-6);
+  assert(std::fabs(forward[1] - 8.660254) < 1e-6);
+  assert(std::fabs(forward[2] + 8.660254) < 1e-6);
+  const auto left = ChassisSession::wheelVelocitiesRadS(0.0, 0.38, 0.0, 0.16, 0.038);
+  assert(std::fabs(left[0] + 10.0) < 1e-6);
+  assert(std::fabs(left[1] - 5.0) < 1e-6);
+  assert(std::fabs(left[2] - 5.0) < 1e-6);
   const auto w = ChassisSession::wheelVelocitiesRadS(0.0, 0.0, 1.0, 0.16, 0.04);
   assert(std::fabs(w[0] - 4.0) < 1e-6);
   assert(std::fabs(w[1] - 4.0) < 1e-6);

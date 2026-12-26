@@ -1,0 +1,303 @@
+// Jetson v2 字节流 -> C 板控制拍 -> 达妙 CAN -> 实测轮速 -> Jetson 遥测。
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include "omni_control/driver/chassis_session.hpp"
+extern "C" {
+#include "motor_chassis.h"
+#include "jetson_uart.h"
+#include "dm_motor_ctrl.h"
+}
+
+using namespace omni_control_driver;
+hcan_t hcan1{};
+
+namespace
+{
+struct Frame
+{
+  uint16_t id;
+  uint32_t len;
+  uint8_t data[8];
+};
+std::vector<Frame> can_tx;
+std::vector<uint8_t> rx;
+Stm32Telemetry telemetry;
+GripperAck ack;
+uint32_t now;
+bool lost, busy, fail_can, pending;
+
+void tick()
+{
+  can_tx.clear();
+  motor_chassis_tick(++now);
+  assert(can_tx.size() <= 3);
+}
+
+void feedback(int index, int state, double rad_s)
+{
+  const int raw = static_cast<int>(std::lround((rad_s + 280.0) * 4095.0 / 560.0));
+  uint8_t bytes[8] = {static_cast<uint8_t>((state << 4) | (index + 1)), 128, 0,
+    static_cast<uint8_t>(raw >> 4), static_cast<uint8_t>((raw & 15) << 4), 0, 32, 35};
+  dm_motor_rx_frame(&motor[index], bytes, 8, now);
+}
+
+void boot(bool wrong_mode = false)
+{
+  motor_chassis_init();
+  now = 0;
+  telemetry = {};
+  for (const auto rid : {RID_CMODE, RID_CMODE, RID_PMAX, RID_VMAX, RID_TMAX}) {
+    tick();
+    assert(can_tx.size() == 3);
+    for (int i = 0; i < 3; ++i) {
+      auto frame = can_tx[i];
+      assert(frame.id == 0x7ff && frame.data[0] == i + 1 && frame.data[3] == rid);
+      if (now == 1) {
+        assert(frame.len == 8 && frame.data[2] == 0x55 && frame.data[4] == 3);
+      } else {
+        assert(frame.len == 4 && frame.data[2] == 0x33);
+        if (rid == RID_CMODE) {
+          frame.data[4] = wrong_mode && i == 1 ? 1 : 3;
+        } else {
+          float value = rid == RID_PMAX ? 12.5f : (rid == RID_VMAX ? 280.0f : 1.0f);
+          std::memcpy(frame.data + 4, &value, 4);
+        }
+      }
+      dm_motor_rx_frame(&motor[i], frame.data, 8, now);
+      assert(!motor[i].para.online);
+    }
+  }
+  tick();  // 配置完成后立即查询反馈
+  if (wrong_mode) {
+    while (now < 15) {tick();}
+    assert(telemetry.motor_fault && can_tx.empty());
+    return;
+  }
+  assert(can_tx.size() == 3);
+  for (int i = 0; i < 3; ++i) {
+    assert(can_tx[i].id == 0x7ff && can_tx[i].data[2] == 0xcc);
+    feedback(i, DM_STATE_DISABLE, 0);
+  }
+  while (now < 15) {tick();}
+}
+
+void command(ChassisMode mode, double x = 0, double y = 0, double w = 0)
+{
+  rx = ChassisProtocol::encodeVelocity({static_cast<uint16_t>(now), mode, x, y, w});
+  tick();
+}
+
+void checkSpecial(uint8_t code)
+{
+  assert(can_tx.size() == 3);
+  for (int i = 0; i < 3; ++i) {
+    assert(can_tx[i].id == 0x201 + i && can_tx[i].len == 8);
+    assert(can_tx[i].data[7] == code);
+  }
+}
+
+void checkSpeed(const std::array<double, 3> & expected)
+{
+  assert(can_tx.size() == 3);
+  for (int i = 0; i < 3; ++i) {
+    assert(can_tx[i].id == 0x201 + i && can_tx[i].len == 4);
+    float speed;
+    std::memcpy(&speed, can_tx[i].data, 4);
+    assert(std::abs(speed - expected[i]) < 1e-4);
+  }
+}
+
+void runLoaded()
+{
+  boot();
+  const auto bytes = ChassisProtocol::encodeVelocity({1, ChassisMode::Enable, 0.3, -0.15, 1.5});
+  rx.assign(bytes.begin(), bytes.begin() + 6);
+  tick();
+  assert(can_tx.size() == 3 && can_tx.front().id == 0x7ff);
+  rx.assign(bytes.begin() + 6, bytes.end());
+  tick();
+  checkSpecial(0xfc);
+  for (int i = 0; i < 2; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  checkSpeed({0, 0, 0});
+  const auto expected = ChassisSession::wheelVelocitiesRadS(0.3, -0.15, 1.5, 0.16, 0.038);
+  for (int t = 0; t < 101; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0.8 * expected[i]);}
+    tick();
+    if (!can_tx.empty()) {checkSpeed(expected);}
+  }
+  assert(telemetry.stm32_enabled && !telemetry.motor_fault && !telemetry.imu_ready);
+  assert(telemetry.stamp_ms == 116 && telemetry.gyro_z_rad_s == 0.0);
+  assert(std::abs(telemetry.vx_mps - 0.24) < 0.004);
+  assert(std::abs(telemetry.vy_mps + 0.12) < 0.004);
+  assert(std::abs(telemetry.wz_rad_s - 1.2) < 0.02);
+  assert(std::abs(telemetry.odom_x_m - 0.025) < 0.002);
+  const double elapsed_s = (telemetry.stamp_ms - 19U) * 0.001;
+  assert(std::abs(telemetry.yaw_rad - 1.2 * elapsed_s) < 0.003);
+
+  rx = ChassisProtocol::encodeVelocity({2, ChassisMode::Enable, -0.6, 0, 0});
+  rx.back() ^= 1;
+  tick();
+  checkSpeed(expected);
+  command(ChassisMode::EstopBrake, 0.5);
+  tick();
+  checkSpeed({0, 0, 0});
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+}
+
+void testFaults()
+{
+  boot(true);
+  command(ChassisMode::Enable, 0.4);
+  assert(can_tx.empty());
+  boot();
+  command(ChassisMode::Enable, 0.4);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  checkSpeed(ChassisSession::wheelVelocitiesRadS(0.4, 0, 0, 0.16, 0.038));
+  for (int t = 0; t < 42; ++t) {
+    feedback(0, DM_STATE_ENABLE, 1);
+    feedback(1, DM_STATE_ENABLE, 2);
+    tick();
+  }
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+  assert(telemetry.vx_mps == 0 && telemetry.wz_rad_s == 0);
+  const auto frozen = telemetry.yaw_rad;
+  for (int t = 0; t < 10; ++t) {tick();}
+  assert(telemetry.yaw_rad == frozen);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0);}
+  tick();
+  assert(can_tx.empty());
+  command(ChassisMode::Enable, 0.2);
+  checkSpecial(0xfc);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  fail_can = true;
+  tick();
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+  fail_can = false;
+  tick();
+  checkSpecial(0xfd);
+}
+
+void testWatchdog()
+{
+  boot();
+  command(ChassisMode::Enable, 0.4);
+  for (int t = 1; t <= 262; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+    tick();
+    if (t == 251) {checkSpecial(0xfd);}
+  }
+  assert(telemetry.watchdog_latched && !telemetry.stm32_enabled);
+  assert(telemetry.odom_x_m == 0 && telemetry.yaw_rad == 0);
+}
+
+void testArbitrationTimeout()
+{
+  boot();
+  command(ChassisMode::Enable, 0.4);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  pending = true;
+  tick();
+  checkSpecial(0xfd);
+  assert(!pending && telemetry.motor_fault && !telemetry.stm32_enabled);
+}
+
+void testLimitsAndStall()
+{
+  boot();
+  command(ChassisMode::Enable, 3.8, 0.0, 0.0);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  checkSpeed({0, 1.36 / 0.038, -1.36 / 0.038});
+  while (now < 26) {tick();}
+  assert(telemetry.stm32_enabled && telemetry.odom_x_m == 0.0);
+  feedback(1, DM_ERR_OVERLOAD, 0);
+  tick();
+  checkSpecial(0xfd);
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+}
+
+void testSerial()
+{
+  boot();
+  const auto bytes = ChassisProtocol::encodeVelocity({3, ChassisMode::Enable, 0.5});
+  rx.assign(bytes.begin(), bytes.begin() + 7);
+  tick();
+  lost = true;
+  tick();
+  rx.assign(bytes.begin() + 7, bytes.end());
+  tick();
+  assert(can_tx.empty());
+  busy = true;
+  rx = ChassisProtocol::encodeGripper({7, GripperAction::Close, -50.0, 1500});
+  tick();
+  assert(ack.req_id == 0);
+  busy = false;
+  tick();
+  assert(ack.req_id == 7 && ack.status == GripperState::Rejected);
+  assert(telemetry.stamp_ms == 16);
+}
+}  // namespace
+
+extern "C" size_t jetson_uart_read(uint8_t *dst, size_t size)
+{
+  if (lost) {lost = false; return JETSON_UART_RX_LOST;}
+  assert(rx.size() <= size);
+  auto len = rx.size();
+  if (len) {std::memcpy(dst, rx.data(), len);}
+  rx.clear();
+  return len;
+}
+
+extern "C" bool jetson_uart_write(const uint8_t *src, size_t size)
+{
+  if (busy) {return false;}
+  SerialFrameParser parser;
+  for (const auto & frame : parser.feed(src, size)) {
+    if (!ChassisProtocol::decodeTelemetry(frame, telemetry)) {
+      assert(ChassisProtocol::decodeGripperAck(frame, ack));
+    }
+  }
+  return true;
+}
+
+extern "C" uint8_t canx_send_data(hcan_t *, uint16_t id, uint8_t *data, uint32_t len)
+{
+  Frame frame{id, len, {}};
+  assert(len <= 8);
+  std::memcpy(frame.data, data, len);
+  can_tx.push_back(frame);
+  return fail_can ? 1 : 0;
+}
+
+extern "C" uint8_t bsp_can_abort_pending()
+{
+  const auto value = pending;
+  pending = false;
+  return value;
+}
+
+extern "C" uint8_t canx_receive(hcan_t *, uint16_t *, uint8_t *) {return 0;}
+
+int main()
+{
+  runLoaded();
+  testFaults();
+  testWatchdog();
+  testLimitsAndStall();
+  testArbitrationTimeout();
+  testSerial();
+  std::puts("test_motor_loop PASSED");
+}

@@ -6,7 +6,13 @@
   - `omni_perception`：GStreamer NVMM 零拷贝采集、TensorRT YOLO Seg、CUDA/OpenCV Lab 场地几何识别（`DetectNode`），以及融合 OC-SORT 跟踪与安全选块的 `TargetTrackerNode`（零 ROS 跳转）。
   - `omni_control`：14 状态全向自主搬运状态机（`MissionNode`，单通道 `/cmd_vel/autonomy` + 单调时钟）、串口 v2 通信与 3-DOF 矢量限幅速度仲裁（`ChassisNode`，`Estop > Teleop > Autonomy`）。
   - `omni_system`：唯一启动入口 `bringup.launch.py`（支持 `use_composable:=true` 将全部 4 个 C++ `LifecycleNode` 放入单进程容器）、`lifecycle_manager` 有序启停编排、参数化 URDF 及 Web 控制台。
-- **STM32 端（`STM32/`）**：纯底盘执行器 + 传感器网关——解析 `0x01`/`0x02` 指令、三轮 120° 全向运动学闭环、夹爪执行、250 ms 看门狗保护，以及 100 Hz 上报 `0x10` 遥测与 `0x11` 夹爪回执。
+- **STM32 端（`STM32/`）** 通过串口 v2 接收 `0x01` 速度指令，驱动 CAN1 上的三台 DM-H3510，按电机反馈计算车体速度和里程计，通过 `0x10` 回传。当前 C 板固件只接入电机，未接入夹爪或 IMU。
+
+### 三轮全向底盘
+
+车体系 +X 向前、+Y 向左，逆时针为正。CAN ID 1、2、3 依次对应后轮、右前轮、左前轮，安装方位角为 180°、−60°、60°。正轮速沿各轮的逆时针切向。设底盘半径为 R，轮半径为 r，轮速为 `(-sin(θ)·vx + cos(θ)·vy + R·wz) / r`，均使用米、秒和弧度。
+
+STM32 将三轮实测切向速度正解为车体速度，缺失反馈时清零上报速度并暂停里程积分。Jetson 从车体遥测还原可视化关节速度，关节名依次为 `wheel_rear_joint`、`wheel_front_right_joint`、`wheel_front_left_joint`。Gazebo 物理模型采用同一顺序。轮速里程计含打滑误差，无法单独判断车辆相对地面的真实位移。
 
 ### 底盘指令的生命周期
 

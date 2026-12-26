@@ -14,8 +14,8 @@ WHEEL_RADIUS_M = 0.038
 WHEEL_WIDTH_M = 0.026
 WHEEL_RING_RADIUS_M = 0.160
 WHEEL_MASS_KG = 0.10
-WHEEL_ANGLES_RAD = (0.0, 2.0 * math.pi / 3.0, -2.0 * math.pi / 3.0)
-WHEEL_NAMES = ('front', 'left', 'right')
+WHEEL_ANGLES_RAD = (math.pi, -math.pi / 3.0, math.pi / 3.0)
+WHEEL_NAMES = ('rear', 'front_right', 'front_left')
 
 # DART 的 SDF <ode> 摩擦参数：mu 沿 fdir1（轮轴）低，mu2 垂直（切向）高。
 # 碰撞圆柱绕 Y 转 90° 后碰撞局部 +Z 对齐轮轴；fdir1 用 0 0 1。
@@ -23,8 +23,7 @@ WHEEL_FRICTION_AXIAL = 0.02
 WHEEL_FRICTION_TANGENTIAL = 0.90
 
 # ---- 夹爪 ----
-# 指中心与总长对应 x=0.164..0.270；下夹板从 x=0.180 开始，在前轮外缘前方 7 mm，
-# 后桥在轮顶上方接回 x=0.164，避免夹口与前轮干涉。
+# 指中心与总长对应 x=0.164..0.270，下夹板从 x=0.180 开始。
 JAW_MASS_KG = 0.050
 JAW_OPEN_INNER_GAP_M = 0.150
 JAW_CLOSED_INNER_GAP_M = 0.050
