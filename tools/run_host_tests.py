@@ -222,11 +222,14 @@ def main() -> int:
             '-fsyntax-only', '../STM32/Interface/chassis_core.h',
         ], env)
 
-        # 2. C99 golden-vector round trip, kinematics, and watchdog
+        # 2. C99 golden-vector round trip, kinematics, watchdog, and 6-axis Quaternion INS
         c99_exe = tmp_dir / 'test_stm32_c99_protocol.exe'
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
             '-I', '../STM32/Interface',
+            '-I', '../STM32/components/devices',
+            '-I', '../STM32/components/algorithm',
+            '../STM32/components/algorithm/quaternion_ins.c',
             '../tools/protocol/test_stm32_c99_protocol.c',
             '-o', str(c99_exe),
             '-lm',
@@ -255,6 +258,7 @@ def main() -> int:
             _run([
                 gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
                 '-I', '../STM32/bsp/boards', '-I', '../STM32/components/devices',
+                '-I', '../STM32/components/algorithm',
                 '-I', '../STM32/application', '-I', '../STM32/Interface', '-I', '../STM32/Inc',
                 '-c', f'../STM32/application/{name}.c', '-o', str(obj),
             ], env)
@@ -263,7 +267,8 @@ def main() -> int:
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
             '-I', 'src/omni_control/include', '-I', 'src', '-I', '../STM32/bsp/boards',
-            '-I', '../STM32/components/devices', '-I', '../STM32/application', '-I', '../STM32/Inc',
+            '-I', '../STM32/components/devices', '-I', '../STM32/components/algorithm',
+            '-I', '../STM32/application', '-I', '../STM32/Inc',
             '../tools/protocol/test_motor_loop.cpp', *motor_objects,
             'src/omni_control/src/driver/control/velocity_arbiter.cpp',
             'src/omni_control/src/driver/chassis_session.cpp',

@@ -6,6 +6,8 @@
 
 #include "chassis_core.h"
 #include "bmi088_gyro.h"
+#include "BMI088reg.h"
+#include "quaternion_ins.h"
 
 static const float nominal[3][3] = {
     {35, -90, 115}, {35, 30, 115}, {35, 150, 115}
@@ -801,6 +803,66 @@ static void test_precision_and_safety_hardening(void)
         assert(Gyro_TempCtrlStep(&tc, 25.0f, 0.01f) == (uint16_t)GYRO_TEMP_PWM_MAX);
         assert(Gyro_TempCtrlStep(&tc, 45.0f, 0.01f) == 0U);
         assert(tc.iout >= 0.0f && tc.iout <= GYRO_TEMP_IOUT_MAX);
+    }
+
+    /* 7d. 6-axis Quaternion INS: 3-axis bias, tilted-board gravity-aligned yaw rate & accel shock gating */
+    {
+        QuaternionInsState ins;
+        QuaternionINS_Init(&ins);
+        const float tilt = 15.0f * (CHASSIS_CORE_PI / 180.0f);
+        const float g = 9.80665f;
+        const int16_t ax_raw = (int16_t)lroundf((-g * sinf(tilt)) / BMI088_ACCEL_6G_SEN);
+        const int16_t ay_raw = 0;
+        const int16_t az_raw = (int16_t)lroundf((g * cosf(tilt)) / BMI088_ACCEL_6G_SEN);
+        uint8_t abuf[8] = {0U, 0U,
+            (uint8_t)(ax_raw & 0xFF), (uint8_t)((uint16_t)ax_raw >> 8U),
+            (uint8_t)(ay_raw & 0xFF), (uint8_t)((uint16_t)ay_raw >> 8U),
+            (uint8_t)(az_raw & 0xFF), (uint8_t)((uint16_t)az_raw >> 8U)};
+        /* Static bias: gx=+12, gy=-8, gz=+20 LSB */
+        const int16_t bx = 12, by = -8, bz = 20;
+        uint8_t gbuf[9] = {0U, BMI088_GYRO_CHIP_ID_VALUE, 0U,
+            (uint8_t)(bx & 0xFF), (uint8_t)((uint16_t)bx >> 8U),
+            (uint8_t)(by & 0xFF), (uint8_t)((uint16_t)by >> 8U),
+            (uint8_t)(bz & 0xFF), (uint8_t)((uint16_t)bz >> 8U)};
+
+        InsSample s;
+        for (uint32_t t = 1U; t <= INS_BIAS_SAMPLES; ++t)
+        {
+            s = QuaternionINS_Update(&ins, t, 0.001f, gbuf, abuf, 40.0f);
+            assert(s.ready == (t == INS_BIAS_SAMPLES));
+        }
+        assert(fabsf(s.pitch_rad - tilt) < 0.01f);
+        assert(fabsf(s.roll_rad) < 0.01f);
+        assert(abs(s.yaw_rate_mradps) <= 1);
+
+        /* Rotate around Earth vertical +Z at 1.0 rad/s while pitched 15 deg:
+           body gyro = [-sin(tilt), 0, cos(tilt)] * 1.0 rad/s + bias */
+        const int16_t gx_rot = (int16_t)(bx + (int16_t)lroundf(-sinf(tilt) / BMI088_GYRO_500_SEN));
+        const int16_t gy_rot = by;
+        const int16_t gz_rot = (int16_t)(bz + (int16_t)lroundf(cosf(tilt) / BMI088_GYRO_500_SEN));
+        gbuf[3] = (uint8_t)(gx_rot & 0xFF); gbuf[4] = (uint8_t)((uint16_t)gx_rot >> 8U);
+        gbuf[5] = (uint8_t)(gy_rot & 0xFF); gbuf[6] = (uint8_t)((uint16_t)gy_rot >> 8U);
+        gbuf[7] = (uint8_t)(gz_rot & 0xFF); gbuf[8] = (uint8_t)((uint16_t)gz_rot >> 8U);
+        for (uint32_t t = INS_BIAS_SAMPLES + 1U; t <= INS_BIAS_SAMPLES + 500U; ++t)
+        {
+            s = QuaternionINS_Update(&ins, t, 0.001f, gbuf, abuf, 40.0f);
+        }
+        assert(s.ready);
+        /* Gravity-projected Earth yaw rate must be ~1000 mrad/s (not cos(15 deg)*1000 = 966) */
+        assert(abs(s.yaw_rate_mradps - 1000) <= 5);
+        assert(fabsf(s.yaw_rad - 0.50f) < 0.01f);
+
+        /* 2g lateral shock must be gated out and not pull roll */
+        const float roll_before = s.roll_rad;
+        const int16_t shock_y = (int16_t)lroundf(20.0f / BMI088_ACCEL_6G_SEN);
+        abuf[4] = (uint8_t)(shock_y & 0xFF); abuf[5] = (uint8_t)((uint16_t)shock_y >> 8U);
+        gbuf[3] = (uint8_t)(bx & 0xFF); gbuf[4] = (uint8_t)((uint16_t)bx >> 8U);
+        gbuf[7] = (uint8_t)(bz & 0xFF); gbuf[8] = (uint8_t)((uint16_t)bz >> 8U);
+        for (uint32_t t = INS_BIAS_SAMPLES + 501U; t <= INS_BIAS_SAMPLES + 550U; ++t)
+        {
+            s = QuaternionINS_Update(&ins, t, 0.001f, gbuf, abuf, 40.0f);
+        }
+        assert(fabsf(s.roll_rad - roll_before) < 0.02f);
     }
 
     /* 8. Minimum wheel speed floor lifts proportionally without distorting ratios */

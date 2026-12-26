@@ -1,27 +1,17 @@
 #include "BMI088driver.h"
+#include "BMI088reg.h"
+#include "bmi088_gyro.h"
+#include "bsp_dwt.h"
 #include "bsp_imu_pwm.h"
 #include "main.h"
 
-/* BMI088 陀螺仪（±500 °/s，1 kHz，116 Hz 带宽）与 40 °C 恒温控制。 */
-#include "bmi088_gyro.h"
-#define GYRO_RANGE       0x0FU
-#define GYRO_BANDWIDTH   0x10U
-#define GYRO_SOFT_RESET  0x14U
-#define GYRO_INT_CTRL    0x15U
-#define GYRO_INT_IO      0x16U
-#define GYRO_INT_MAP     0x18U
-
-#define ACC_CHIP_ID      0x1EU
-#define ACC_TEMP_MSB     0x22U
-#define ACC_PWR_CONF     0x7CU
-#define ACC_PWR_CTRL     0x7DU
-#define ACC_SOFT_RESET   0x7EU
-
 /* EXTI 优先级低于 TIM3。写完另一槽后再切换，控制中断可随时抢占。 */
-static volatile GyroSample samples[2];
+static volatile InsSample samples[2];
 static volatile unsigned active;
-static GyroBias bias;
+static QuaternionInsState ins_state;
 static GyroTempCtrl temp_ctrl;
+static uint32_t ins_dwt_cnt;
+static float last_temp_c = 25.0f;
 static bool accel_ready;
 static unsigned temp_div;
 
@@ -32,7 +22,7 @@ static void init_pins(void)
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_SPI1_CLK_ENABLE();
 
-    /* SPI1 共用总线，PA4 始终释放加速度计，PB0 只选择陀螺仪。 */
+    /* SPI1 共用总线：PA4 片选加速度计，PB0 片选陀螺仪。 */
     GPIOA->BSRR = GPIO_PIN_4;
     GPIOB->BSRR = GPIO_PIN_0;
     GPIO_InitTypeDef pins = {0};
@@ -50,7 +40,7 @@ static void init_pins(void)
     HAL_GPIO_Init(GPIOA, &pins);
     pins.Mode = GPIO_MODE_IT_RISING;
     pins.Pull = GPIO_PULLDOWN;
-    pins.Pin = GPIO_PIN_5;
+    pins.Pin = GPIO_PIN_5; /* INT3_GYRO */
     HAL_GPIO_Init(GPIOC, &pins);
 
     /* APB2 84 MHz / 16 = 5.25 MHz，SPI 模式 3。 */
@@ -80,9 +70,19 @@ static bool transfer_cs(GPIO_TypeDef *port, uint16_t pin, uint8_t *bytes, unsign
     return true;
 }
 
-static bool transfer(uint8_t *bytes, unsigned length)
+static bool gyro_transfer(uint8_t *bytes, unsigned length)
 {
     return transfer_cs(GPIOB, GPIO_PIN_0, bytes, length);
+}
+
+static bool gyro_configure(uint8_t reg, uint8_t value, uint8_t mask)
+{
+    uint8_t data[2] = {reg, value};
+    if (!gyro_transfer(data, sizeof(data))) {return false;}
+    HAL_Delay(1U);
+    data[0] = (uint8_t)(reg | 0x80U);
+    data[1] = 0U;
+    return gyro_transfer(data, sizeof(data)) && (data[1] & mask) == value;
 }
 
 static bool accel_write_reg(uint8_t reg, uint8_t value)
@@ -100,32 +100,37 @@ static bool accel_read_reg(uint8_t reg, uint8_t *value)
     return true;
 }
 
-static bool init_accel_temp(void)
+static bool accel_configure(uint8_t reg, uint8_t value)
 {
-    uint8_t id = 0U;
-    /* 首次拉低 PA4 令加速度计从 I2C 切入 SPI 模式，复位后需再次切换。 */
-    (void)accel_read_reg(0x00U, &id);
+    uint8_t readback = 0U;
+    if (!accel_write_reg(reg, value)) {return false;}
     HAL_Delay(1U);
-    if (!accel_write_reg(ACC_SOFT_RESET, 0xB6U)) {return false;}
-    HAL_Delay(50U);
-    (void)accel_read_reg(0x00U, &id);
-    HAL_Delay(1U);
-    if (!accel_read_reg(0x00U, &id) || id != ACC_CHIP_ID) {return false;}
-    if (!accel_write_reg(ACC_PWR_CONF, 0x00U)) {return false;}
-    HAL_Delay(1U);
-    if (!accel_write_reg(ACC_PWR_CTRL, 0x04U)) {return false;}
-    HAL_Delay(5U);
-    return true;
+    return accel_read_reg(reg, &readback) && readback == value;
 }
 
-static bool configure(uint8_t reg, uint8_t value, uint8_t mask)
+static bool init_accel(void)
 {
-    uint8_t data[] = {reg, value};
-    if (!transfer(data, sizeof(data))) {return false;}
+    uint8_t id = 0U;
+    /* 首次拉低 PA4 令加速度计从 I2C 切入 SPI 模式，软复位后需再次切换。 */
+    (void)accel_read_reg(BMI088_ACC_CHIP_ID, &id);
     HAL_Delay(1U);
-    data[0] = reg | 0x80U;
-    data[1] = 0U;
-    return transfer(data, sizeof(data)) && (data[1] & mask) == value;
+    if (!accel_write_reg(BMI088_ACC_SOFTRESET, BMI088_ACC_SOFTRESET_VALUE)) {return false;}
+    HAL_Delay(50U);
+    (void)accel_read_reg(BMI088_ACC_CHIP_ID, &id);
+    HAL_Delay(1U);
+    if (!accel_read_reg(BMI088_ACC_CHIP_ID, &id) || id != BMI088_ACC_CHIP_ID_VALUE)
+    {
+        return false;
+    }
+    if (!accel_configure(BMI088_ACC_PWR_CONF, BMI088_ACC_PWR_ACTIVE_MODE) ||
+        !accel_configure(BMI088_ACC_PWR_CTRL, BMI088_ACC_ENABLE_ACC_ON) ||
+        !accel_configure(BMI088_ACC_CONF, BMI088_ACC_NORMAL | BMI088_ACC_800_HZ | BMI088_ACC_CONF_MUST_SET) ||
+        !accel_configure(BMI088_ACC_RANGE, BMI088_ACC_RANGE_6G))
+    {
+        return false;
+    }
+    HAL_Delay(5U);
+    return true;
 }
 
 void BMI088_gyro_init(void)
@@ -133,23 +138,30 @@ void BMI088_gyro_init(void)
     init_pins();
     bsp_imu_pwm_init();
     imu_pwm_set(0U);
+    QuaternionINS_Init(&ins_state);
     temp_ctrl.iout = 0.0f;
     temp_div = 0U;
-    accel_ready = init_accel_temp();
+    last_temp_c = 25.0f;
+    accel_ready = init_accel();
 
-    /* 仅上电、TIM3 启动前等待传感器复位。 */
-    uint8_t id[] = {0x80U, 0U};
-    uint8_t reset[] = {GYRO_SOFT_RESET, 0xB6U};
-    if (!transfer(id, sizeof(id)) || id[1] != GYRO_ID || !transfer(reset, sizeof(reset))) {return;}
-    HAL_Delay(35U);
-    if (!configure(GYRO_RANGE, 0x02U, 0xFFU) ||
-        !configure(GYRO_BANDWIDTH, 0x02U, 0x7FU) || /* 位 7 固定读为 1 */
-        !configure(GYRO_INT_IO, 0x01U, 0x0FU) ||  /* INT3 推挽、高有效 */
-        !configure(GYRO_INT_MAP, 0x01U, 0xFFU) ||
-        !configure(GYRO_INT_CTRL, 0x80U, 0xFFU))
+    /* 仅上电、TIM3 启动前等待陀螺仪复位。 */
+    uint8_t id[2] = {(uint8_t)(BMI088_GYRO_CHIP_ID | 0x80U), 0U};
+    uint8_t reset[2] = {BMI088_GYRO_SOFTRESET, BMI088_GYRO_SOFTRESET_VALUE};
+    if (!gyro_transfer(id, sizeof(id)) || id[1] != BMI088_GYRO_CHIP_ID_VALUE ||
+        !gyro_transfer(reset, sizeof(reset)))
     {
         return;
     }
+    HAL_Delay(35U);
+    if (!gyro_configure(BMI088_GYRO_RANGE, BMI088_GYRO_500, 0xFFU) ||
+        !gyro_configure(BMI088_GYRO_BANDWIDTH, BMI088_GYRO_1000_116_HZ, 0x7FU) ||
+        !gyro_configure(BMI088_GYRO_INT3_IO_CONF, BMI088_GYRO_INT3_PP_HIGH, 0x0FU) ||
+        !gyro_configure(BMI088_GYRO_INT3_IO_MAP, BMI088_GYRO_DRDY_IO_INT3, 0xFFU) ||
+        !gyro_configure(BMI088_GYRO_CTRL, BMI088_DRDY_ON, 0xFFU))
+    {
+        return;
+    }
+    ins_dwt_cnt = DWT_GetCycles();
     __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_5);
     HAL_NVIC_SetPriority(EXTI9_5_IRQn, 3U, 0U);
     HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
@@ -159,35 +171,53 @@ void EXTI9_5_IRQHandler(void)
 {
     if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_5) == 0U) {return;}
     __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_5);
+
     const unsigned next = active ^ 1U;
     const uint32_t stamp = HAL_GetTick();
-    uint8_t data[9] = {0x80U};
-    const bool ok = transfer(data, sizeof(data));
-    samples[next] = Gyro_Decode(&bias, stamp, ok ? data : NULL);
-    __DMB();
-    active = next;
+    const float dt_s = DWT_GetDeltaT(&ins_dwt_cnt);
+
+    uint8_t gbuf[9] = {(uint8_t)(BMI088_GYRO_CHIP_ID | 0x80U)};
+    const bool g_ok = gyro_transfer(gbuf, sizeof(gbuf));
+
+    uint8_t abuf[8] = {(uint8_t)(BMI088_ACCEL_XOUT_L | 0x80U)};
+    const bool a_ok = accel_ready && transfer_cs(GPIOA, GPIO_PIN_4, abuf, sizeof(abuf));
 
     /* 100 Hz 恒温闭环，在 EXTI 中独占 SPI1 读温度，避免与控制中断争用总线。 */
     if (accel_ready && (++temp_div >= 10U))
     {
         temp_div = 0U;
-        uint8_t tbuf[4] = {(uint8_t)(ACC_TEMP_MSB | 0x80U), 0U, 0U, 0U};
+        uint8_t tbuf[4] = {(uint8_t)(BMI088_TEMP_M | 0x80U), 0U, 0U, 0U};
         if (transfer_cs(GPIOA, GPIO_PIN_4, tbuf, sizeof(tbuf)))
         {
-            const float temp_c = Gyro_DecodeTempC(tbuf[2], tbuf[3]);
-            imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, temp_c, 0.01f));
+            last_temp_c = Gyro_DecodeTempC(tbuf[2], tbuf[3]);
+            imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, last_temp_c, 0.01f));
         }
         else
         {
             imu_pwm_set(0U);
         }
     }
+
+    samples[next] = QuaternionINS_Update(
+        &ins_state, stamp, dt_s, g_ok ? gbuf : NULL, a_ok ? abuf : NULL, last_temp_c);
+    __DMB();
+    active = next;
+}
+
+bool BMI088_ins_read(uint32_t now_ms, InsSample *out)
+{
+    if (!out) {return false;}
+    const InsSample sample = samples[active];
+    const bool fresh = sample.ready && (now_ms - sample.stamp_ms < INS_STALE_MS);
+    *out = sample;
+    out->ready = fresh;
+    return fresh;
 }
 
 bool BMI088_gyro_read(uint32_t now_ms, int16_t *yaw_mradps)
 {
-    const GyroSample sample = samples[active];
-    const bool fresh = sample.ready && now_ms - sample.stamp_ms < GYRO_STALE_MS;
-    *yaw_mradps = fresh ? sample.rate_mradps : 0;
+    InsSample sample;
+    const bool fresh = BMI088_ins_read(now_ms, &sample);
+    *yaw_mradps = fresh ? sample.yaw_rate_mradps : 0;
     return fresh;
 }

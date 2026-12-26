@@ -30,6 +30,7 @@ set(USER_SOURCES
     bsp/boards/bsp_imu_pwm.c
     bsp/boards/bsp_led.c
     components/devices/BMI088driver.c
+    components/algorithm/quaternion_ins.c
     application/dm_motor_drv.c
     application/dm_motor_ctrl.c
     application/detect_task.c
@@ -68,6 +69,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     Interface
     bsp/boards
     components/devices
+    components/algorithm
     application
     Drivers/STM32F4xx_HAL_Driver/Inc
     Drivers/STM32F4xx_HAL_Driver/Inc/Legacy
