@@ -309,7 +309,7 @@ void ChassisSession::step(
   if (arbiter_.driveMode() == DriveMode::Estop) {
     unlock_burst_remaining_ = 0;
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
-  } else if (!linkOnline() || !latest_telemetry_.imu_ready) {
+  } else if (!linkOnline() || !latest_telemetry_.imu_ready || latest_telemetry_.motor_fault) {
     arbiter_.clearCommands();
     active_source_ = CommandSource::None;
     arb.velocity.mode = ChassisMode::Disable;

@@ -408,6 +408,7 @@ void testFaultClearsVelocity()
     session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 2ms);
     raw->pushRx(telemetryFrameWithStamp(10U, 0, fault));
     session.step(t + 10ms, nullptr, nullptr);
+    assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
     // 已发出的上位机命令可能在故障期间才到达，不能在解除后恢复。
     session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 15ms);
     assert(session.requestGripper(GripperAction::Close, -50, 1500, t + 15ms) == 0U);

@@ -777,6 +777,19 @@ static void test_precision_and_safety_hardening(void)
     ChassisCore_ResetOdometry(&st);
     assert(st.x_mm == 0.0f && st.y_mm == 0.0f && st.yaw_rad == 0.0f);
 
+    /* 7b. Same-millisecond tick (diff == 0) must still update IMU ready flag & gyro rate */
+    ChassisCore_SetMotorFault(&st, false);
+    vcmd.mode = CHASSIS_MODE_ENABLE;
+    vcmd.vx_mmps = 200;
+    vcmd.vy_mmps = 0;
+    vcmd.wz_mradps = 0;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 30U);
+    ChassisCore_Tick1kHz(&st, 30U, wheels, true, 500);
+    assert((st.flags & CHASSIS_FLAG_IMU_READY) != 0U && st.gyro_z_mradps == 500);
+    ChassisCore_Tick1kHz(&st, 30U, wheels, false, 0);
+    assert((st.flags & CHASSIS_FLAG_IMU_READY) == 0U && st.gyro_z_mradps == 0);
+    assert(fabsf(st.cmd_wheel_mmps[0]) < 1e-4f);
+
     /* 8. Minimum wheel speed floor lifts proportionally without distorting ratios */
     {
         float slow_wheels[3] = {15.0f, -10.0f, 5.0f};

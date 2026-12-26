@@ -125,6 +125,10 @@ static bool measured_wheels(float wheels[num], bool *enabled)
     {
         const motor_fbpara_t *fb = &motor[i].para;
         if (!fb->online || fb->state > DM_STATE_ENABLE) {return false;}
+    }
+    for (unsigned i = 0; i < num; ++i)
+    {
+        const motor_fbpara_t *fb = &motor[i].para;
         if (fb->state != DM_STATE_ENABLE) {*enabled = false;}
         /* 12 位对称量化的两个中间码都代表静止，避免停靠时积累虚假偏航。 */
         const float vel = (fb->v_int == 2047 || fb->v_int == 2048) ? 0.0f : fb->vel;
@@ -202,7 +206,7 @@ static void apply_drive(uint32_t now, bool healthy, bool enabled)
                 {
                     drive.send_failed |= disable_motor_mode(&hcan1, motor[i].id, SPD_MODE) != 0U;
                 }
-                else {read_motor_ctrl_fbdata(motor[i].id);}
+                else {drive.send_failed |= read_motor_ctrl_fbdata(motor[i].id) != 0U;}
             }
         }
         else {return;}

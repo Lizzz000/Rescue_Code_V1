@@ -26,6 +26,7 @@ struct Frame
 };
 std::vector<Frame> can_tx;
 std::vector<uint8_t> rx;
+std::vector<uint8_t> uart_tx_raw;
 Stm32Telemetry telemetry;
 GripperAck ack;
 uint32_t now;
@@ -280,6 +281,104 @@ void testSerial()
   assert(ack.req_id == 7 && ack.status == GripperState::Rejected);
   assert(telemetry.stamp_ms == 16);
 }
+
+class LoopbackPort : public SerialPort
+{
+public:
+  bool open(const std::string &, std::uint32_t, std::string &) override {open_ = true; return true;}
+  void close() override {open_ = false;}
+  bool isOpen() const noexcept override {return open_;}
+  IoResult readSome(std::uint8_t * dst, std::size_t cap, std::size_t & out, std::string &) override
+  {
+    if (uart_tx_raw.empty()) {out = 0U; return IoResult::WouldBlock;}
+    out = std::min(cap, uart_tx_raw.size());
+    std::memcpy(dst, uart_tx_raw.data(), out);
+    uart_tx_raw.erase(uart_tx_raw.begin(), uart_tx_raw.begin() + static_cast<std::ptrdiff_t>(out));
+    return IoResult::Ok;
+  }
+  IoResult writeAll(const std::uint8_t * data, std::size_t len, std::string &) override
+  {
+    last_tx.assign(data, data + len);
+    rx.insert(rx.end(), data, data + len);
+    return IoResult::Ok;
+  }
+  bool open_{false};
+  std::vector<std::uint8_t> last_tx;
+};
+
+void testSessionMotorFaultAndCanPollFailure()
+{
+  using namespace std::chrono_literals;
+  boot();
+  uart_tx_raw.clear();
+
+  auto port = std::make_unique<LoopbackPort>();
+  auto * wire = port.get();
+  ChassisSession session(std::move(port), SessionConfig{});
+  const auto t0 = ChassisSession::Clock::now();
+  session.step(t0, nullptr, nullptr);  // open loopback port
+
+  // 1. Cross-module loop: Jetson ChassisSession <-> STM32 motor_chassis_tick
+  for (int t = 1; t <= 10; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0);}
+    tick();
+  }
+  session.step(t0 + 10ms, nullptr, nullptr);
+  assert(session.linkOnline() && session.latestTelemetry().imu_ready);
+
+  session.updateTwist(CommandSource::Autonomy, {0.3, 0.0, 0.0}, t0 + 11ms);
+  session.step(t0 + 20ms, nullptr, nullptr);
+  assert(wire->last_tx.size() >= 7 &&
+    wire->last_tx[6] == static_cast<std::uint8_t>(ChassisMode::Enable));
+
+  // Let STM32 enable motors and run with feedback
+  tick();
+  checkSpecial(0xfc);
+  for (int t = 1; t <= 20; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, i == 0 ? 0.0 : (i == 1 ? 5.0 : -5.0));}
+    tick();
+  }
+  assert(wheels.has_value());
+  const auto angles_before_fault = wheels->angle_rad;
+
+  // 2. Motor 2 enters DM_ERR_OVERLOAD while motors 0 & 1 report speed:
+  //    STM32 must fault immediately without skewing motors 0 & 1 angles,
+  //    and ChassisSession must switch downlink to ChassisMode::Disable.
+  feedback(0, DM_STATE_ENABLE, 10.0);
+  feedback(1, DM_STATE_ENABLE, 10.0);
+  feedback(2, DM_ERR_OVERLOAD, 0.0);
+  tick();
+  checkSpecial(0xfd);
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+
+  session.step(t0 + 40ms, nullptr, nullptr);
+  assert(session.latestTelemetry().motor_fault);
+  assert(wire->last_tx.size() >= 7 &&
+    wire->last_tx[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
+
+  // Recover all 3 motors in DISABLED state and verify wheel 0 & 1 angles were not skewed by the fault tick
+  for (int t = 1; t <= 10; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0.0);}
+    tick();
+  }
+  assert(!telemetry.motor_fault && wheels.has_value());
+  assert(std::abs(wheels->angle_rad[0] - angles_before_fault[0]) < 0.02);
+  assert(std::abs(wheels->angle_rad[1] - angles_before_fault[1]) < 0.02);
+
+  // 3. CAN TX failure on 0xCC feedback poll while DISABLED must immediately raise motor_fault
+  for (int t = 0; t < 15; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0.0);}
+    fail_can = true;
+    tick();
+    if (!can_tx.empty() && can_tx.front().id == 0x7ff && can_tx.front().data[2] == 0xcc) {
+      assert(telemetry.motor_fault);
+      fail_can = false;
+      return;
+    }
+  }
+  fail_can = false;
+  assert(false && "expected 0xCC feedback poll during DISABLED");
+}
 }  // namespace
 
 extern "C" void chassis_imu_init() {gyro = 0; imu_valid = true;}
@@ -302,6 +401,7 @@ extern "C" size_t jetson_uart_read(uint8_t *dst, size_t size)
 extern "C" bool jetson_uart_write(const uint8_t *src, size_t size)
 {
   if (busy) {return false;}
+  uart_tx_raw.insert(uart_tx_raw.end(), src, src + size);
   SerialFrameParser parser;
   for (const auto & frame : parser.feed(src, size)) {
     if (frame.msg_id == ChassisProtocol::kMsgWheels) {
@@ -341,5 +441,6 @@ int main()
   testArbitrationTimeout();
   testSerial();
   testImuLoss();
+  testSessionMotorFaultAndCanPollFailure();
   std::puts("test_motor_loop PASSED");
 }

@@ -692,6 +692,16 @@ static inline void ChassisCore_Tick1kHz(
     {
         ChassisCore_IntegrateOdometry(st, wheel_mmps_meas, imu_ready, gyro_z_mradps, dt_s);
     }
+    else if (imu_ready)
+    {
+        st->gyro_z_mradps = gyro_z_mradps;
+        st->flags |= CHASSIS_FLAG_IMU_READY;
+    }
+    else
+    {
+        st->gyro_z_mradps = 0;
+        st->flags &= (uint8_t)~CHASSIS_FLAG_IMU_READY;
+    }
     if ((st->flags & CHASSIS_FLAG_MOTOR_FAULT) != 0U)
     {
         ChassisCore_ZeroCommand(st);

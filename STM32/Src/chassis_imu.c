@@ -109,6 +109,7 @@ void EXTI9_5_IRQHandler(void)
     uint8_t data[9] = {0x80U};
     const bool ok = transfer(data, sizeof(data));
     samples[next] = Gyro_Decode(&bias, stamp, ok ? data : NULL);
+    __DMB();
     active = next;
 }
 
