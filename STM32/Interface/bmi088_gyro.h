@@ -63,4 +63,55 @@ static inline GyroSample Gyro_Decode(GyroBias *bias, uint32_t now_ms, const uint
     return sample;
 }
 
+/* BMI088 加速度计内置温度寄存器 (0x22/0x23) 11 位补码解码，对齐 INS 例程。 */
+#define GYRO_TEMP_TARGET_C     40.0f
+#define GYRO_TEMP_KP           1000.0f
+#define GYRO_TEMP_KI           20.0f
+#define GYRO_TEMP_IOUT_MAX     300.0f
+#define GYRO_TEMP_PWM_MAX      2000.0f
+
+typedef struct
+{
+    float iout;
+} GyroTempCtrl;
+
+static inline float Gyro_DecodeTempC(uint8_t temp_msb, uint8_t temp_lsb)
+{
+    int16_t raw = (int16_t)(((uint16_t)temp_msb << 3U) | ((uint16_t)temp_lsb >> 5U));
+    if (raw > 1023)
+    {
+        raw -= 2048;
+    }
+    return (float)raw * 0.125f + 23.0f;
+}
+
+/* 恒温 PI 控制器，输出限幅到 [0, GYRO_TEMP_PWM_MAX]（TIM10 ARR=4999）。 */
+static inline uint16_t Gyro_TempCtrlStep(GyroTempCtrl *ctrl, float temp_c, float dt_s)
+{
+    if (!ctrl || !(dt_s > 0.0f))
+    {
+        return 0U;
+    }
+    const float err = GYRO_TEMP_TARGET_C - temp_c;
+    ctrl->iout += GYRO_TEMP_KI * err * dt_s;
+    if (ctrl->iout > GYRO_TEMP_IOUT_MAX)
+    {
+        ctrl->iout = GYRO_TEMP_IOUT_MAX;
+    }
+    else if (ctrl->iout < 0.0f)
+    {
+        ctrl->iout = 0.0f;
+    }
+    float out = GYRO_TEMP_KP * err + ctrl->iout;
+    if (out <= 0.0f)
+    {
+        return 0U;
+    }
+    if (out > GYRO_TEMP_PWM_MAX)
+    {
+        out = GYRO_TEMP_PWM_MAX;
+    }
+    return (uint16_t)(out + 0.5f);
+}
+
 #endif

@@ -26,6 +26,8 @@ set(USER_SOURCES
     bsp/boards/bsp_can.c
     bsp/boards/bsp_usart.c
     bsp/boards/bsp_adc.c
+    bsp/boards/bsp_dwt.c
+    bsp/boards/bsp_imu_pwm.c
     bsp/boards/bsp_led.c
     components/devices/BMI088driver.c
     application/dm_motor_drv.c

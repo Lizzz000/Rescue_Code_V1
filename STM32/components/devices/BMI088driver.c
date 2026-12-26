@@ -1,19 +1,29 @@
 #include "BMI088driver.h"
+#include "bsp_imu_pwm.h"
 #include "main.h"
 
-/* BMI088 陀螺仪，±500 °/s，1 kHz 采样，116 Hz 带宽。 */
+/* BMI088 陀螺仪（±500 °/s，1 kHz，116 Hz 带宽）与 40 °C 恒温控制。 */
 #include "bmi088_gyro.h"
-#define GYRO_RANGE 0x0FU
-#define GYRO_BANDWIDTH 0x10U
-#define GYRO_SOFT_RESET 0x14U
-#define GYRO_INT_CTRL 0x15U
-#define GYRO_INT_IO 0x16U
-#define GYRO_INT_MAP 0x18U
+#define GYRO_RANGE       0x0FU
+#define GYRO_BANDWIDTH   0x10U
+#define GYRO_SOFT_RESET  0x14U
+#define GYRO_INT_CTRL    0x15U
+#define GYRO_INT_IO      0x16U
+#define GYRO_INT_MAP     0x18U
+
+#define ACC_CHIP_ID      0x1EU
+#define ACC_TEMP_MSB     0x22U
+#define ACC_PWR_CONF     0x7CU
+#define ACC_PWR_CTRL     0x7DU
+#define ACC_SOFT_RESET   0x7EU
 
 /* EXTI 优先级低于 TIM3。写完另一槽后再切换，控制中断可随时抢占。 */
 static volatile GyroSample samples[2];
 static volatile unsigned active;
 static GyroBias bias;
+static GyroTempCtrl temp_ctrl;
+static bool accel_ready;
+static unsigned temp_div;
 
 static void init_pins(void)
 {
@@ -48,9 +58,9 @@ static void init_pins(void)
                 SPI_CR1_CPHA | SPI_CR1_BR_1 | SPI_CR1_BR_0 | SPI_CR1_SPE;
 }
 
-static bool transfer(uint8_t *bytes, unsigned length)
+static bool transfer_cs(GPIO_TypeDef *port, uint16_t pin, uint8_t *bytes, unsigned length)
 {
-    GPIOB->BSRR = (uint32_t)GPIO_PIN_0 << 16;
+    port->BSRR = (uint32_t)pin << 16;
     for (unsigned i = 0; i < length; ++i)
     {
         /* 每次完整接收后才发下一字节。硬件异常时也不能滞留在中断里。 */
@@ -60,13 +70,51 @@ static bool transfer(uint8_t *bytes, unsigned length)
         {
             if (--budget == 0U)
             {
-                GPIOB->BSRR = GPIO_PIN_0;
+                port->BSRR = pin;
                 return false;
             }
         }
         bytes[i] = (uint8_t)SPI1->DR;
     }
-    GPIOB->BSRR = GPIO_PIN_0;
+    port->BSRR = pin;
+    return true;
+}
+
+static bool transfer(uint8_t *bytes, unsigned length)
+{
+    return transfer_cs(GPIOB, GPIO_PIN_0, bytes, length);
+}
+
+static bool accel_write_reg(uint8_t reg, uint8_t value)
+{
+    uint8_t data[2] = {reg, value};
+    return transfer_cs(GPIOA, GPIO_PIN_4, data, sizeof(data));
+}
+
+static bool accel_read_reg(uint8_t reg, uint8_t *value)
+{
+    /* BMI088 加速度计 SPI 读协议：地址后有 1 个占位字节。 */
+    uint8_t data[3] = {(uint8_t)(reg | 0x80U), 0U, 0U};
+    if (!transfer_cs(GPIOA, GPIO_PIN_4, data, sizeof(data))) {return false;}
+    *value = data[2];
+    return true;
+}
+
+static bool init_accel_temp(void)
+{
+    uint8_t id = 0U;
+    /* 首次拉低 PA4 令加速度计从 I2C 切入 SPI 模式，复位后需再次切换。 */
+    (void)accel_read_reg(0x00U, &id);
+    HAL_Delay(1U);
+    if (!accel_write_reg(ACC_SOFT_RESET, 0xB6U)) {return false;}
+    HAL_Delay(50U);
+    (void)accel_read_reg(0x00U, &id);
+    HAL_Delay(1U);
+    if (!accel_read_reg(0x00U, &id) || id != ACC_CHIP_ID) {return false;}
+    if (!accel_write_reg(ACC_PWR_CONF, 0x00U)) {return false;}
+    HAL_Delay(1U);
+    if (!accel_write_reg(ACC_PWR_CTRL, 0x04U)) {return false;}
+    HAL_Delay(5U);
     return true;
 }
 
@@ -83,6 +131,12 @@ static bool configure(uint8_t reg, uint8_t value, uint8_t mask)
 void BMI088_gyro_init(void)
 {
     init_pins();
+    bsp_imu_pwm_init();
+    imu_pwm_set(0U);
+    temp_ctrl.iout = 0.0f;
+    temp_div = 0U;
+    accel_ready = init_accel_temp();
+
     /* 仅上电、TIM3 启动前等待传感器复位。 */
     uint8_t id[] = {0x80U, 0U};
     uint8_t reset[] = {GYRO_SOFT_RESET, 0xB6U};
@@ -112,6 +166,22 @@ void EXTI9_5_IRQHandler(void)
     samples[next] = Gyro_Decode(&bias, stamp, ok ? data : NULL);
     __DMB();
     active = next;
+
+    /* 100 Hz 恒温闭环，在 EXTI 中独占 SPI1 读温度，避免与控制中断争用总线。 */
+    if (accel_ready && (++temp_div >= 10U))
+    {
+        temp_div = 0U;
+        uint8_t tbuf[4] = {(uint8_t)(ACC_TEMP_MSB | 0x80U), 0U, 0U, 0U};
+        if (transfer_cs(GPIOA, GPIO_PIN_4, tbuf, sizeof(tbuf)))
+        {
+            const float temp_c = Gyro_DecodeTempC(tbuf[2], tbuf[3]);
+            imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, temp_c, 0.01f));
+        }
+        else
+        {
+            imu_pwm_set(0U);
+        }
+    }
 }
 
 bool BMI088_gyro_read(uint32_t now_ms, int16_t *yaw_mradps)

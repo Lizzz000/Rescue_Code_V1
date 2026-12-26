@@ -790,6 +790,19 @@ static void test_precision_and_safety_hardening(void)
     assert((st.flags & CHASSIS_FLAG_IMU_READY) == 0U && st.gyro_z_mradps == 0);
     assert(fabsf(st.cmd_wheel_mmps[0]) < 1e-4f);
 
+    /* 7c. BMI088 temperature decode (11-bit signed) & 40 C PI heater controller */
+    {
+        GyroTempCtrl tc = {0.0f};
+        assert(fabsf(Gyro_DecodeTempC(0x00U, 0x00U) - 23.0f) < 1e-4f);
+        /* +136 LSB = +17.0 C -> 40.0 C */
+        assert(fabsf(Gyro_DecodeTempC(0x11U, 0x00U) - 40.0f) < 1e-4f);
+        /* -8 LSB (0x7F8 -> msb=0xFF, lsb=0x00) = -1.0 C -> 22.0 C */
+        assert(fabsf(Gyro_DecodeTempC(0xFFU, 0x00U) - 22.0f) < 1e-4f);
+        assert(Gyro_TempCtrlStep(&tc, 25.0f, 0.01f) == (uint16_t)GYRO_TEMP_PWM_MAX);
+        assert(Gyro_TempCtrlStep(&tc, 45.0f, 0.01f) == 0U);
+        assert(tc.iout >= 0.0f && tc.iout <= GYRO_TEMP_IOUT_MAX);
+    }
+
     /* 8. Minimum wheel speed floor lifts proportionally without distorting ratios */
     {
         float slow_wheels[3] = {15.0f, -10.0f, 5.0f};

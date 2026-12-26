@@ -11,8 +11,8 @@ STM32/
 ├── Src/                      # main.c / can.c / tim.c / gpio.c / stm32f4xx_*
 ├── Startup/                  # startup_stm32f407xx.s
 ├── Drivers/                  # 自包含 CMSIS + STM32F4xx_HAL_Driver (V1.28.3)
-├── bsp/boards/               # struct_typedef.h / bsp_can / bsp_usart / bsp_adc / bsp_led
-├── components/devices/       # BMI088driver.c/.h（SPI1 + PC5 EXTI 陀螺仪驱动）
+├── bsp/boards/               # struct_typedef.h / bsp_can / bsp_usart / bsp_adc / bsp_dwt / bsp_imu_pwm / bsp_led
+├── components/devices/       # BMI088driver.c/.h（SPI1 + PC5 EXTI 陀螺仪 + TIM10 40°C 恒温）
 ├── application/              # chassis_task / detect_task / dm_motor_drv / dm_motor_ctrl
 ├── cmake/                    # arm-none-eabi-gcc 工具链
 ├── CMakeLists.txt

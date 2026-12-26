@@ -4,6 +4,7 @@
 #include "gpio.h"
 
 #include "bsp_can.h"
+#include "bsp_dwt.h"
 #include "bsp_usart.h"
 #include "chassis_task.h"
 
@@ -21,6 +22,7 @@ int main(void)
 {
     HAL_Init();
     SystemClock_Config();
+    DWT_Init(168U);
 
     MX_GPIO_Init();
     MX_CAN1_Init();
