@@ -21,13 +21,20 @@ target_link_libraries(vision_camera PUBLIC vision_nvmm)
 
 vision_static_library(vision_field
   vision/field/field.cpp
+  vision/field/field_search.cpp
+  vision/field/field_tracking.cpp
   vision/field/color.cpp
   vision/field/debug.cpp
   vision/field/opencv/morphology.cpp
-  vision/field/opencv/geometry.cpp
+  vision/field/opencv/line_fit.cpp
+  vision/field/opencv/outer_quad.cpp
+  vision/field/opencv/inner_quad.cpp
   vision/field/opencv/halves.cpp
   vision/field/opencv/score.cpp
-  vision/field/opencv/split.cpp)
+  vision/field/opencv/split_measure.cpp
+  vision/field/opencv/split_profile.cpp
+  vision/field/opencv/split_lines.cpp
+  vision/field/opencv/split_far_wall.cpp)
 vision_core_target(vision_field)
 target_include_directories(vision_field PUBLIC ${omni_interfaces_INCLUDE_DIRS})
 target_link_libraries(vision_field PUBLIC ${OpenCV_LIBS})
@@ -42,7 +49,9 @@ target_link_libraries(vision_detection_session PUBLIC
 
 add_library(vision_nodes OBJECT
   vision/node/detect_node.cpp
-  vision/node/seg_ros.cpp)
+  vision/node/detect_params.cpp
+  vision/node/detect_publish.cpp
+  vision/node/seg_ros_convert.cpp)
 vision_ros_target(vision_nodes)
 set_property(TARGET vision_nodes PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(vision_nodes PUBLIC vision_detection_session)

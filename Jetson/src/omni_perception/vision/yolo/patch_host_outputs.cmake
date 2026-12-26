@@ -1,4 +1,4 @@
-# 固定归档展开后的应用层补丁：仅保留静态引擎的 NVMM 输入和 CUDA Graph 推理。
+# 固定归档展开后的应用层补丁：静态引擎使用 NVMM 输入，GPU 捕获推理图，DLA 直接提交。
 # 完整函数匹配及幂等检查拒绝未知上游。
 function(_vision_replace_exact variable original revised description)
   set(_text "${${variable}}")
@@ -140,8 +140,9 @@ set(_original [=[
 _vision_replace_exact(_session_text "${_original}" "    // vision: no CPU blob input\n" "inferCpuBlob")
 _vision_replace_exact(_session_text "    // Legacy CPU-blob path (kept for classification & fallback)\n"
   "    // vision: NVMM only\n" "CPU blob path")
-_vision_replace_exact(_session_text "    bool graphCaptured_{false};\n"
-  "    // vision: graphExec_ is ready when construction succeeds\n" "graph capture flag")
+_vision_replace_exact(_session_text "        warmUp(warmupRuns);\n        captureInferenceGraph();\n"
+  "        warmUp(warmupRuns);\n        if (dlaCore < 0) {\n            captureInferenceGraph();\n            graphCaptured_ = true;\n        }\n"
+  "GPU graph capture only")
 
 # 实际推理使用独立的 runtime，和预验收使用相同的核心范围检查。
 set(_dla_init [=[

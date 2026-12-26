@@ -1,4 +1,7 @@
 import math
+import runpy
+from types import SimpleNamespace
+from unittest.mock import patch
 import re
 import sys
 import tempfile
@@ -10,17 +13,22 @@ sys.path.insert(0, str(ROOT))
 
 from omni_system.config_loader import (
     ConfigError,
+    resolve_zone,
+    format_launch_preflight,
+    route_summary,
     load_yaml,
     compile_node_params,
     load_and_validate,
     validate_baudrate,
 )
-from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PROFILES
+from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PROFILES, profile_roles
 
 
 def _extract_required_keys(cpp_path: Path) -> set[str]:
     text = cpp_path.read_text(encoding='utf-8')
-    return set(re.findall(r'declareRequired<[^>]+>\(\s*\*this,\s*"([^"]+)"', text))
+    keys = set(re.findall(r'declareRequired<[^>]+>\(\s*(?:\*this|node),\s*"([^"]+)"', text))
+    keys.update(re.findall(r'checkedDouble\(\s*"([^"]+)"', text))
+    return keys
 
 
 def _extract_field_keys(field_hpp: Path) -> set[str]:
@@ -29,6 +37,10 @@ def _extract_field_keys(field_hpp: Path) -> set[str]:
 
 
 def test_system_config() -> None:
+    assert 'console' not in profile_roles('autonomy')
+    assert 'console' in profile_roles('autonomy', 'true')
+    assert 'console' in profile_roles('teleop')
+    assert 'console' not in profile_roles('teleop', 'false')
     assert set(PROFILES) == {'observe', 'teleop', 'autonomy', 'calibration'}
     assert PROFILES['calibration'] == ('driver', 'vision')
     assert set(COMPOSABLE_PLUGINS) == {'driver', 'vision', 'tracker', 'mission'}
@@ -107,8 +119,12 @@ def test_system_config() -> None:
 
     expected_detect = _extract_required_keys(
         SRC / 'omni_perception' / 'vision' / 'node' / 'detect_node.cpp')
+    expected_detect |= _extract_required_keys(SRC / 'omni_perception/vision/node/detect_params.cpp')
     expected_detect |= _extract_field_keys(
         SRC / 'omni_perception' / 'vision' / 'field' / 'field.hpp')
+    expected_detect.update({'camera_fx_px', 'camera_fy_px', 'camera_cx_px', 'camera_cy_px',
+                            'camera_z_m', 'camera_pitch_rad'})
+    assert expected_detect == set(params['detect_node']), expected_detect ^ set(params['detect_node'])
     missing_detect = expected_detect - set(params['detect_node'])
     assert not missing_detect, f'Missing detect_node params: {sorted(missing_detect)}'
 
@@ -131,6 +147,8 @@ def test_system_config() -> None:
 
     expected_mission = _extract_required_keys(
         SRC / 'omni_control' / 'src' / 'mission' / 'node' / 'mission_node.cpp')
+    expected_mission |= _extract_required_keys(
+        SRC / 'omni_control/src/mission/node/mission_params.cpp')
     expected_mission |= projection_keys
     mission_keys = set(params['mission_node'])
     missing_mission = expected_mission - mission_keys
@@ -397,6 +415,62 @@ def test_lifecycle_timeouts() -> None:
         cfg['lifecycle'][key] = defaults[key]
 
 
+def test_override_and_zone_validation() -> None:
+    base = ROOT / 'config' / 'robot.yaml'
+    with tempfile.TemporaryDirectory() as folder:
+        override = Path(folder) / 'local.yaml'
+        override.write_text(
+            'match: {active_departure_zone: zone_3}\n'
+            'vision: {detect: {publish_raw: true}}\n'
+            'arena: {departure_zones: {zone_3: {initial_speed_mps: 0.6, initial_duration_s: 3.1}}}\n',
+            encoding='utf-8')
+        cfg = load_and_validate(base, override_path=override)
+        selection = resolve_zone(cfg)
+        assert selection.canonical_id == 'zone_3' and selection.duration_source == 'zone_override'
+        assert selection.speed_source == 'zone_override'
+        params = compile_node_params(cfg)
+        assert params['detect_node']['publish_raw']
+        assert params['mission_node']['initial_speed_mps'] == 0.6
+        assert params['mission_node']['initial_duration_s'] == 3.1
+        params = compile_node_params(cfg, departure_zone_override='1', safe_zone_override='blue')
+        selection = resolve_zone(cfg, '1', 'blue')
+        assert selection.safe_zone_overridden
+        assert 'zone_1 (left_red)' in format_launch_preflight(params, selection)
+        assert 'WARN: safe_zone 覆盖 red->blue' in format_launch_preflight(params, selection)
+        assert 'WARN: safe_zone 覆盖 red->blue' in route_summary(params)
+
+    cases = [
+        ('match.departure_zone', 'zone_1'), ('drop.release_advance', 0.1),
+        ('arena.departure_zones.zone_1.initial_speed', 0.2),
+        ('arena.departure_zones.zone_1.start_xy_m', [-13.5, 1.35]),
+        ('arena.departure_zones.zone_2.start_xy_m', [0, 0]),
+        ('arena.safe_zones.red.safe_zone_standoff_xy_yaw_deg', [0.8, 0, 180]),
+        ('arena.safe_zones.blue.left_half_lateral_offset_m', -0.1),
+        ('arena.departure_zones.zone_4.initial_speed_mps', 1.0),
+        ('arena.departure_zones.zone_3.initial_duration_s', 16.0),
+        ('serial.teleop_timeout_ms', 0), ('serial.cmd_timeout_ms', 1.5),
+        ('gripper.cmd_timeout_ms', 70000), ('console.web_port', 0), ('console.web_port', 70000),
+        ('shared.candidate_class_points', []), ('vision.field.purple_L_range', [1]),
+    ]
+    for key in ('use_aspect_check', 'use_blue_interior'):
+        cases.append((f'vision.field.{key}', 'false'))
+    for key in ('publish_masks', 'publish_raw', 'publish_processed', 'publish_timing', 'publish_status'):
+        cases.append((f'vision.detect.{key}', 'false'))
+    cases.extend([('chassis.publish_odom_tf', 'false'), ('tracking.track.use_byte', 'false')])
+    for path, value in cases:
+        cfg = load_and_validate(base)
+        group = cfg
+        for name in path.split('.')[:-1]:
+            group = group[name]
+        group[path.split('.')[-1]] = value
+        try:
+            compile_node_params(cfg)
+        except ConfigError as exc:
+            assert path in str(exc), str(exc)
+        else:
+            raise AssertionError(f'accepted {path}={value!r}')
+
+
 def test_integer_roi_and_class_validation() -> None:
     def assert_rejected(mutate, expected_fragment: str) -> None:
         cfg = load_and_validate(ROOT / 'config' / 'robot.yaml', ROOT / 'config' / 'schema.json')
@@ -462,11 +536,106 @@ def test_integer_roi_and_class_validation() -> None:
     assert_rejected(lambda c: c['shared'].__setitem__('candidate_class_points', []), 'empty list')
 
 
+def test_bringup_dry_run() -> None:
+    class LaunchConfiguration:
+        def __init__(self, name):
+            self.name = name
+
+        def perform(self, context):
+            return context.get(self.name, '')
+
+    def package_share(name):
+        return str(ROOT if name == 'omni_system' else SRC / 'omni_perception')
+
+    def action(*args, **kwargs):
+        return SimpleNamespace(**kwargs)
+
+    modules = {
+        'ament_index_python.packages': SimpleNamespace(
+            get_package_share_directory=package_share, PackageNotFoundError=LookupError),
+        'launch': SimpleNamespace(LaunchDescription=action),
+        'launch.actions': SimpleNamespace(DeclareLaunchArgument=action, LogInfo=action, OpaqueFunction=action),
+        'launch.substitutions': SimpleNamespace(
+            Command=action, LaunchConfiguration=LaunchConfiguration),
+        'launch_ros.actions': SimpleNamespace(ComposableNodeContainer=action, Node=action),
+        'launch_ros.descriptions': SimpleNamespace(ComposableNode=action),
+        'launch_ros.parameter_descriptions': SimpleNamespace(ParameterValue=action),
+    }
+    with patch.dict(sys.modules, modules):
+        setup = runpy.run_path(str(ROOT / 'launch' / 'bringup.launch.py'))['_launch_setup']
+    args = dict(profile='autonomy', use_composable='false', preview='true', enable_console='auto')
+    with tempfile.TemporaryDirectory() as tmp:
+        override = Path(tmp) / 'override.yaml'
+        override.write_text('match: {active_departure_zone: zone_2}', encoding='utf-8')
+        route, = setup(dict(args, override=str(override)))
+        assert 'zone_2' in route.msg and 'omni_perception' in route.msg
+        calibration, = setup(dict(args, profile='calibration'))
+        assert '标定模式' in calibration.msg and '出发区' not in calibration.msg and '缺失' not in calibration.msg
+    for value in ('true', 'false', 'auto'):
+        actions = setup(dict(args, enable_console=value, preview='false'))
+        names = {getattr(item, 'name', None) for item in actions}
+        assert ('system_console_node' in names) == (value == 'true')
+        assert 'mission_node' in names
+    try:
+        setup(dict(args, use_composable='ture'))
+    except RuntimeError as error:
+        assert 'use_composable' in str(error)
+    else:
+        raise AssertionError('invalid use_composable accepted')
+
+
+def test_node_boundaries() -> None:
+    path = ROOT / 'config' / 'robot.yaml'
+    for section, key, value in (
+        ('camera', 'pipeline', None), ('serial', 'device', None), ('vision.detect', 'task', None),
+        ('vision', 'conf_threshold_seg', 1.1), ('vision.detect', 'nms_threshold', -0.1),
+        ('vision.detect', 'mask_scale', 0), ('vision.detect', 'dla_core', -2),
+        ('vision.field', 'proc_width', 10), ('vision.field', 'bev_px_per_m', float('nan')),
+        ('tracking.track', 'min_hits', 999), ('tracking.track', 'iou_threshold', 0),
+        ('gripper.roi', 'min_confidence', 1.1), ('drop', 'whole_target_xy', [0, 1.1]),
+        ('arena', 'pile_scatter_xy_m', [10, 0]),
+        ('arena.safe_zones.red', 'safe_zone_standoff_xy_yaw_deg', [-0.8, 0, 0]),
+        ('arena.safe_zones.blue', 'right_half_lateral_offset_m', -10),
+    ):
+        cfg = load_and_validate(path)
+        target = cfg
+        for part in section.split('.'):
+            target = target[part]
+        target[key] = value
+        try:
+            compile_node_params(cfg)
+        except ConfigError:
+            continue
+        raise AssertionError(f'{section}.{key} accepted invalid value')
+    cfg = load_and_validate(path)
+    cfg['arena']['avoid_opponent_safe_zone'] = False
+    assert '对方禁区 关闭' in format_launch_preflight(compile_node_params(cfg), resolve_zone(cfg))
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = Path(tmp) / 'missing.yaml'
+        try:
+            load_and_validate(path, override_path=missing)
+        except ConfigError as error:
+            assert str(missing) in str(error)
+        else:
+            raise AssertionError('missing override accepted')
+        for value in ('true', '12', '[]', '""'):
+            missing.write_text(f'advanced_config: {value}', encoding='utf-8')
+            try:
+                load_and_validate(missing)
+            except ConfigError as error:
+                assert 'advanced_config' in str(error)
+            else:
+                raise AssertionError('invalid advanced_config accepted')
+
+
 if __name__ == '__main__':
+    test_bringup_dry_run()
+    test_node_boundaries()
     test_autonomy_startup_contract()
     test_console_serial_params()
     test_lifecycle_timeouts()
     test_system_config()
+    test_override_and_zone_validation()
     test_integer_roi_and_class_validation()
     test_departure_zones()
     test_safe_zone_selection()

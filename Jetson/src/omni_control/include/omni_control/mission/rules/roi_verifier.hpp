@@ -51,10 +51,10 @@ struct RoiVerifier
     cargo::Counts counts;
     cargo::Counts edge{};
     for (const auto & det : detections) {
-      if (!std::isfinite(det.score) || det.score < min_confidence ||
+      if (!std::isfinite(det.score) || det.score < min_confidence || det.score > 1.0 ||
         !std::isfinite(det.cx) || !std::isfinite(det.cy) ||
         !std::isfinite(det.w) || !std::isfinite(det.h) ||
-        det.w < 0.0 || det.h < 0.0)
+        det.w <= 0.0 || det.h <= 0.0)
       {
         continue;
       }

@@ -133,7 +133,21 @@ int main(int argc, char ** argv)
   }
   gst_init(&argc, &argv);
   CameraConfig default_caps;
+  default_caps.device = "/dev/v4l/by-path/pci-0000:00:14.0-video-index0";
   default_caps.fourcc = "MJPG";
+  const auto pipeline = vision_camera::gstreamerPipeline(default_caps);
+  if (pipeline.find("device=" + std::string(1, '"') + default_caps.device + '"') == std::string::npos) {
+    return 1;
+  }
+  for (const auto * device : {"", "bad device", R"(bad\device)", R"(bad"device)"}) {
+    auto invalid = default_caps;
+    invalid.device = device;
+    try {
+      vision_camera::gstreamerPipeline(invalid);
+      return 1;
+    } catch (const std::invalid_argument &) {
+    }
+  }
   default_caps.width = 0;
   default_caps.height = 0;
   default_caps.fps = 0;

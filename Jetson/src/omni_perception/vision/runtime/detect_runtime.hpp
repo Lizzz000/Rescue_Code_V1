@@ -14,9 +14,9 @@
 #include "camera/camera.hpp"
 #include "node/detector.hpp"
 #include "node/diagnostics.hpp"
-#include "node/latest_slot.hpp"
-#include "node/stage_gate.hpp"
-#include "node/worker_group.hpp"
+#include "runtime/latest_slot.hpp"
+#include "runtime/stage_gate.hpp"
+#include "runtime/worker_group.hpp"
 #include "runtime/frame_rate_limiter.hpp"
 #include "runtime/nvmm_lifetime.hpp"
 #include "runtime/runtime_log.hpp"
@@ -72,6 +72,9 @@ public:
   // 采集和各发布线程在停止时先唤醒并回收，再释放相机。
   void start(bool raw_enabled);
   void stop();
+  std::string failureMessage() const {return workers_.failureMessage();}
+  bool isRunning() const {return workers_.isRunning();}
+  bool hasFailed() const {return workers_.hasFailure();}
   void rethrowIfFailed() const {workers_.rethrowIfFailed();}
 
   // 消息在进入本边界前组装；同帧消息只有通过最后一次复核才会成组发布。

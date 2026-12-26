@@ -3,7 +3,7 @@
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
 //
-// 离线 INT8 标定器 ImageFolderCalibrator（生产分割适配器 FastSegmentor 在 yolo/yolo.hpp）。
+// 离线 INT8 标定器 ImageFolderCalibrator（生产分割适配器 FastSegmentor 在 yolo/fast_segmentor.hpp）。
 // 标定器只供离线构建引擎，生产节点不调用它。
 //
 // 标定段对一个图像目录做 Entropy-calibrator 2，预处理遵循推理输入约定：
@@ -24,10 +24,8 @@
 
 #include "yolo/engine/engine.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include <NvInfer.h>
@@ -74,7 +72,10 @@ public:
   std::size_t imageCount() const noexcept {return files_.size();}
 
   /// 构建期间锁存的格式/资源错误；正常耗尽、跳过坏图或协作取消不会设置此错误。
-  const std::string & lastError() const noexcept {return error_;}
+  const std::string & lastError() const noexcept
+  {
+    return failed_ && error_.empty() ? fallback_error_ : error_;
+  }
 
 private:
   /// 用经过 letterbox、归一化后的平面 RGB 张量填充 `host_blob_`。
@@ -86,20 +87,19 @@ private:
   const BuildCancellation * cancellation_{nullptr};
   std::vector<std::string> files_;
   std::size_t next_{0};
+  std::size_t delivered_batches_{0};
   cv::Size input_size_;
   std::string cache_file_;
   std::string input_name_;
   std::vector<float> host_blob_;
   void * device_blob_{nullptr};
   std::vector<char> cache_;
+  // 在进入 TensorRT 的 noexcept 回调之前分配，避免内存耗尽时丢失故障。
+  inline static const std::string fallback_error_{"calibrator callback failed"};
+  bool failed_{false};
   std::string error_;
 };
 #endif
-
-// Copyright 2026 jetson_yolo integration
-// SPDX-License-Identifier: AGPL-3.0
-#include <NvInfer.h>
-
 
 // TensorRT 在优化步骤结束时读取停止状态；不能打断当前 CUDA 工作或承诺固定退出时限。
 // cancellation 与 monitor 都必须比使用它们的 builder/config 活得更久。

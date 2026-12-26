@@ -27,6 +27,14 @@ struct SelectionPolicy
   bool first_single_green{true};
 };
 
+// 首帧蓝块直接参与夹口检查，过滤规则与跟踪器一致。
+inline bool eligibleBlueObstacle(const RecognitionDetection & detection, float threshold)
+{
+  return detection.hypothesis && RecognitionValueValidation::axisAlignedBox(detection.box) &&
+         RecognitionValueValidation::hypothesis(*detection.hypothesis) &&
+         static_cast<float>(detection.hypothesis->score) >= threshold;
+}
+
 class TargetSelector
 {
 public:
@@ -55,7 +63,7 @@ private:
     double forward, left;
     double offset_x;
     double confidence, points;
-    bool green, orange, selectable;
+    bool green, orange, selectable, unknown;
   };
   struct Position {double forward, left;};
 

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -58,6 +58,21 @@ class CalibrationTests(unittest.TestCase):
         reference = model.project(rays[:, :2] * 400 + [320, 240], (480, 640))
         np.testing.assert_allclose(camera.project(half, (240, 320)), reference, atol=.001)
 
+    def test_bad_flow_points_are_excluded_in_pairs(self):
+        config = {'shared': CONFIG['shared'], 'camera': {
+            'projection': dict(CONFIG['camera']['projection'], pitch_deg=15.)}}
+        camera = GroundCamera(config)
+        frame = np.zeros((480, 640), np.uint8)
+        pixels = np.array([[100 + 20 * i, 300 + i] for i in range(20)], np.float32)
+        camera.corners = Mock(return_value=pixels[:, None, :])
+        tracked = pixels.copy()
+        tracked[:3] = [[300, 0], [np.nan, 80], [640, 300]]
+        status = np.ones((len(pixels), 1), np.uint8)
+        with patch('cv2.calcOpticalFlowPyrLK', return_value=(tracked[:, None, :], status, None)):
+            motion, yaw = camera.displacement(frame, frame, 0.)
+        np.testing.assert_allclose(motion, [0, 0], atol=1e-10)
+        self.assertAlmostEqual(yaw, 0.)
+
     def test_real_optical_flow_with_known_floor_transform(self):
         camera = GroundCamera(CONFIG)
         noise = np.random.default_rng(42).integers(0, 256, (480, 640), dtype=np.uint8)
@@ -98,10 +113,36 @@ class CalibrationTests(unittest.TestCase):
         recorder.gyro, recorder.state = [], None
         stamp = SimpleNamespace(sec=1, nanosec=3)
         msg = SimpleNamespace(header=SimpleNamespace(stamp=stamp), stm32_stamp_ms=12,
-                              gyro_z_rad_s=.1)
+                              gyro_z_rad_s=.1, link_online=True, imu_ready=True)
         recorder.telemetry(msg)
         recorder.telemetry(msg)
         self.assertEqual(len(recorder.gyro), 1)
+
+    def test_gyro_requires_online_and_ready(self):
+        recorder = Recorder.__new__(Recorder)
+        recorder.start_time = 0.
+        recorder.gyro, recorder.state = [], None
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)),
+                              gyro_z_rad_s=.1, stm32_stamp_ms=1)
+        for online, ready in ((False, True), (True, False)):
+            msg.link_online, msg.imu_ready = online, ready
+            recorder.telemetry(msg)
+            msg.stm32_stamp_ms += 1
+        self.assertEqual(recorder.gyro, [])
+
+    def test_switch_timeout_and_empty_response(self):
+        recorder = Mock()
+        future = recorder.client.call_async.return_value
+        with patch.dict('sys.modules', rclpy=Mock()):
+            future.done.return_value = False
+            with self.assertRaisesRegex(RuntimeError, '超时'):
+                Recorder.switch(recorder, 0)
+            recorder.client.remove_pending_request.assert_called_once_with(future)
+            future.cancel.assert_called_once()
+            future.done.return_value = True
+            future.result.return_value = None
+            with self.assertRaisesRegex(RuntimeError, '切换失败'):
+                Recorder.switch(recorder, 0)
 
     def test_stop_and_disable_on_interrupted_run(self):
         recorder = Mock()
@@ -110,9 +151,11 @@ class CalibrationTests(unittest.TestCase):
         recorder.wheels = [(i / 50, *STOP, *STOP) for i in range(51)]
         recorder.frames = [(1., None)]
         recorder.run.side_effect = KeyboardInterrupt
+        recorder.switch.side_effect = [None, None, RuntimeError('禁用失败')]
         with self.assertRaises(KeyboardInterrupt):
             Recorder.calibrate(recorder)
         recorder.publish.assert_called_once_with(STOP)
+        recorder.node.get_logger().warning.assert_called_once()
         self.assertEqual(recorder.switch.call_args.args, (recorder.mode.MODE_DISABLED,))
 
 

@@ -44,15 +44,15 @@ template<bool Bgrx>
 __device__ __forceinline__ void bgrAt(const Planes & p, int x, int y, float bgr[3])
 {
   if (Bgrx) {
-    const std::uint8_t * pixel = p.y + y * p.pitch_y + x * 4;
+    const std::uint8_t * pixel = p.y + static_cast<std::size_t>(y) * p.pitch_y + static_cast<std::size_t>(x) * 4;
     bgr[0] = pixel[0];
     bgr[1] = pixel[1];
     bgr[2] = pixel[2];
     return;
   }
-  const int luma = (219 * p.y[y * p.pitch_y + x] + 127) / 255;
-  const int u = (224 * p.u[(y >> 1) * p.pitch_u + (x >> 1)] + 4095) / 255 - 128;
-  const int v = (224 * p.v[(y >> 1) * p.pitch_v + (x >> 1)] + 4095) / 255 - 128;
+  const int luma = (219 * p.y[static_cast<std::size_t>(y) * p.pitch_y + x] + 127) / 255;
+  const int u = (224 * p.u[static_cast<std::size_t>(y >> 1) * p.pitch_u + (x >> 1)] + 4095) / 255 - 128;
+  const int v = (224 * p.v[static_cast<std::size_t>(y >> 1) * p.pitch_v + (x >> 1)] + 4095) / 255 - 128;
   const int scaled = luma * kY;
   bgr[0] = saturate((scaled + kRound + kUB * u) >> kShift);
   bgr[1] = saturate((scaled + kRound + kVG * v + kUG * u) >> kShift);
@@ -67,8 +67,8 @@ __global__ void letterboxKernel(
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   if (x >= dstW || y >= dstH) {return;}
-  const int planeSize = dstH * dstW;
-  const int idx = y * dstW + x;
+  const std::size_t planeSize = static_cast<std::size_t>(dstH) * dstW;
+  const std::size_t idx = static_cast<std::size_t>(y) * dstW + x;
   const int srcX = x - padLeft;
   const int srcY = y - padTop;
   if (srcX < 0 || srcX >= newW || srcY < 0 || srcY >= newH) {
@@ -81,8 +81,8 @@ __global__ void letterboxKernel(
   // 像素中心采样（与原上游 kernel 打补丁后的公式逐字一致，对齐 OpenCV INTER_LINEAR）。
   const float fx = fmaxf((static_cast<float>(srcX) + 0.5f) * srcW / static_cast<float>(newW) - 0.5f, 0.0f);
   const float fy = fmaxf((static_cast<float>(srcY) + 0.5f) * srcH / static_cast<float>(newH) - 0.5f, 0.0f);
-  const int x0 = static_cast<int>(fx);
-  const int y0 = static_cast<int>(fy);
+  const int x0 = min(static_cast<int>(fx), srcW - 1);
+  const int y0 = min(static_cast<int>(fy), srcH - 1);
   const int x1 = min(x0 + 1, srcW - 1);
   const int y1 = min(y0 + 1, srcH - 1);
   const float ax = fx - x0;
@@ -142,7 +142,8 @@ NvmmView::NvmmView(const void * nvbufsurface)
     if (result != CUDA_SUCCESS) {cuGraphicsUnregisterResource(resource);}
   }
   if (result == CUDA_SUCCESS && (frame.frameType != CU_EGL_FRAME_TYPE_PITCH ||
-    frame.planeCount != surface->surfaceList[0].planeParams.num_planes))
+    frame.planeCount != surface->surfaceList[0].planeParams.num_planes ||
+    (frame.pitch != 0 && frame.pitch != surface->surfaceList[0].planeParams.pitch[0])))
   {
     cuGraphicsUnregisterResource(resource);
     result = CUDA_ERROR_INVALID_VALUE;

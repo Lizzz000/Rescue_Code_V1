@@ -140,7 +140,7 @@
             double dw = (w2 - w1) / time_gap;
             double dh = (h2 - h1) / time_gap;
 
-            for (int i = 0; i < time_gap; i++) {
+            for (int i = 0; i < time_gap - 1; i++) {
                 double x = x1 + (i + 1) * dx;
                 double y = y1 + (i + 1) * dy;
                 double w = w1 + (i + 1) * dw;
@@ -160,7 +160,7 @@
                 this->z = new_box;
                 this->x_post = this->x;
                 this->P_post = this->P;
-                if (i != (time_gap - 1)) predict();
+                predict();
             }
         }
     }

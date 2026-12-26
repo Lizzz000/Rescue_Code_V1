@@ -1,5 +1,5 @@
-// 不依赖 GTest 和 Eigen 的目标选择主机测试。只链接 selector.cpp。
-#include "tracking/selector.hpp"
+// 不依赖 GTest 和 Eigen 的目标选择主机测试。只链接 target_selector.cpp。
+#include "tracking/target_selector.hpp"
 
 #include <cassert>
 #include <iostream>
@@ -82,7 +82,7 @@ void checkBlueObstacle()
   auto selector = makeSelector(false);
   selector.setLaterTransports(true);
   const auto green = makeBox(0, 500, 800, "0");
-  const auto near_blue = makeBox(1, 560, 800, "1");
+  const auto near_blue = makeBox(1, 610, 800, "1");
   assert(!selector.select({green, near_blue}).has_value());
 
   selector.reset();
@@ -170,8 +170,8 @@ void checkBlueBlockUnlocksImmediately()
 {
   auto selector = makeSelector(true);
   const auto green = makeBox(0, 500, 800, "0");
-  const auto orange = makeBox(1, 720, 400, "3");
-  const auto blue = makeBox(2, 500, 800, "1");
+  const auto orange = makeBox(1, 280, 400, "3");
+  const auto blue = makeBox(2, 610, 800, "1");
   assert(selector.select({green}) == 0u);
   // 输入索引 1 的橙块安全；绿块被同位置的蓝块挡住，不能继续占锁。
   assert(selector.select({green, orange, blue}) == 1u);
@@ -346,6 +346,30 @@ void checkBlueCorridorBlocking()
   selector.reset();
   const auto off_corridor_blue = makeBodyBox(2, "1", 0.35, 0.04);
   assert(selector.select({target_orange, safe_green}, {off_corridor_blue.box}) == 0u);
+
+  const auto lateral = makeBodyBox(3, "1", 0.16, 0.06);
+  assert(!selector.select({target_orange}, {lateral.box}));
+  const auto near = makeBodyBox(4, "0", 0.10, 0.08);
+  assert(!selector.select({near}, {makeBodyBox(5, "1", 0.16, 0.02).box}));
+  const auto diagonal = makeBodyBox(6, "0", 0.50, 0.06);
+  assert(!selector.select({diagonal}, {makeBodyBox(7, "1", 0.34, -0.015).box}));
+  // 近目标先斜向后退，随后前伸。只在假想横移段上的蓝块不应阻挡。
+  const auto reverse = makeBodyBox(9, "0", 0.11, 0.14);
+  assert(!selector.select({reverse}, {makeBodyBox(10, "1", 0.05, 0.14).box}));
+  assert(selector.select({reverse}, {makeBodyBox(11, "1", 0.199, 0.11).box}) == 9u);
+  auto invalid = corridor_blue;
+  invalid.hypothesis->score = 0.1;
+  assert(!eligibleBlueObstacle(invalid, 0.25f));
+  invalid.hypothesis->score = 0.9;
+  invalid.box.width = 0;
+  assert(!eligibleBlueObstacle(invalid, 0.25f));
+  invalid.box.width = 40;
+  invalid.box.center_x = std::numeric_limits<double>::quiet_NaN();
+  assert(!eligibleBlueObstacle(invalid, 0.25f));
+  assert(eligibleBlueObstacle(corridor_blue, 0.25f));
+  const auto unknown = makeBodyBox(8, "8", 0.50, 0.06);
+  assert(!selector.select({diagonal, unknown}));
+  assert(!selector.select({unknown}));
 }
 
 }  // namespace

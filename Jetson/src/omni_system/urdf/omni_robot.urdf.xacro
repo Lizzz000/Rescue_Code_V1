@@ -35,7 +35,7 @@
     圆柱默认轴是 Z，rpy 把可视圆柱转到径向 +X。
     关节轴取径向 -X。正关节速度是绕 -X 的正转，接地点 (0, 0, -r) 的线速度为
     omega x r = (0, -w*r, 0)，轮缘向局部 -Y，车体被推向局部 +Y。
-    ChassisSession::wheelVelocitiesRadS 的正轮速是 v_i / r，
+    轮速反馈的正方向是 v_i / r，
     v_i = -sin(theta)*vx + cos(theta)*vy + R*wz。
     后轮、右前轮、左前轮的安装角依次为 180°、-60°、60°。
   -->

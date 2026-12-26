@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "OCSort.hpp"
+#include "lapjv.hpp"
 #include <cstdint>
 #include <set>
 
@@ -7,6 +8,37 @@ static Eigen::MatrixXf detection(float x = 10.0f) {
   Eigen::MatrixXf input(1, 6);
   input << x, 10, x + 40, 50, .9f, 0;
   return input;
+}
+
+TEST(OCSortCore, GapReplaysOnlyMissingMeasurements) {
+  KalmanFilterNew gap(7, 4), reference(7, 4);
+  gap.H.leftCols<4>().setIdentity();
+  reference.H = gap.H;
+  Eigen::VectorXf start(4), middle(4), end(4);
+  start << 10, 20, 400, 1;
+  middle << 12, 20, 400, 1;
+  end << 14, 20, 400, 1;
+  gap.update(&start);
+  reference.update(&start);
+  gap.predict();
+  reference.predict();
+  gap.update(nullptr);
+  reference.update(&middle);
+  gap.predict();
+  reference.predict();
+  gap.update(&end);
+  reference.update(&end);
+  EXPECT_TRUE(gap.x.isApprox(reference.x));
+  EXPECT_TRUE(gap.P.isApprox(reference.P));
+}
+
+TEST(OCSortCore, SquareAssignmentAndInvalidRows) {
+  std::vector<int> rows, cols;
+  EXPECT_EQ(execLapjv({{8, 1}, {2, 6}}, rows, cols, false,
+    std::numeric_limits<float>::max(), true), 3.0f);
+  EXPECT_EQ(rows, (std::vector<int>{1, 0}));
+  EXPECT_EQ(cols, (std::vector<int>{1, 0}));
+  EXPECT_THROW(execLapjv({{1, 2}, {3}}, rows, cols, true, 1.0f, true), std::invalid_argument);
 }
 
 TEST(OCSortCore, EmptyFramesAgeAndExpireTracks) {

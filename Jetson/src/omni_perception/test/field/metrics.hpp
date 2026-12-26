@@ -117,7 +117,7 @@ inline std::optional<std::array<cv::Point2f, 2>> halfCenters(const FieldResult &
   const std::array<cv::Point2f, 4> left{img[0], img[1], img[4], img[3]};
   const std::array<cv::Point2f, 4> right{img[1], img[2], img[5], img[4]};
   double lx, ly, rx, ry;
-  if (!FieldGeometry::projectiveCenter(left, lx, ly) || !FieldGeometry::projectiveCenter(right, rx, ry)) {
+  if (!field_geometry::projectiveCenter(left, lx, ly) || !field_geometry::projectiveCenter(right, rx, ry)) {
     return std::nullopt;
   }
   return std::array<cv::Point2f, 2>{cv::Point2f(float(lx), float(ly)), cv::Point2f(float(rx), float(ry))};

@@ -19,10 +19,17 @@ CameraStream::CameraStream(CameraOptions options, const std::string& test_pipeli
       if (error) { const std::string text = error->message; g_error_free(error); throw std::runtime_error(text); }
     } else {
       pipeline_ = gst_pipeline_new("record-camera-stream");
+      if (!pipeline_) throw std::runtime_error("cannot create camera pipeline");
+      auto attach = [&](GstElement* element) {
+        if (!gst_bin_add(GST_BIN(pipeline_), element)) {
+          gst_object_unref(element);
+          throw std::runtime_error("cannot add element to camera pipeline");
+        }
+      };
       auto add = [&](const char* factory, const char* name) {
         auto* e = gst_element_factory_make(factory, name);
         if (!e) throw std::runtime_error(std::string("missing GStreamer element: ") + factory);
-        gst_bin_add(GST_BIN(pipeline_), e);
+        attach(e);
         return e;
       };
       auto* source = add("v4l2src", "camera");
@@ -35,7 +42,7 @@ CameraStream::CameraStream(CameraOptions options, const std::string& test_pipeli
         if (processing) gst_object_unref(processing);
         throw std::runtime_error(detail);
       }
-      gst_bin_add(GST_BIN(pipeline_), processing);
+      attach(processing);
       auto* sink = add("appsink", "frames");
       g_object_set(source, "device", options_.device.c_str(), "do-timestamp", TRUE, nullptr);
       GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "YUY2",
@@ -150,6 +157,7 @@ std::string CameraStream::poll_error() {
   const auto last = frames_.empty() ? started_ns_ : frames_.back()->capture_ns;
   if (!stopped_ && started_ns_ && error_.empty() && monotonic_ns() - last > (frames_.empty() ? 10ULL : 5ULL) * 1000000000ULL)
     error_ = "camera produced no fresh JPEG frames";
+  if (!error_.empty()) changed_.notify_all();
   return error_;
 }
 }  // namespace record

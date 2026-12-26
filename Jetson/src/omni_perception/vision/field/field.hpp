@@ -1,4 +1,6 @@
 #pragma once
+// 场地层以当前阵营的内场颜色为准，红方和蓝方共用几何算法。
+// 外部参数 red_inside_min 和 red_outside_max 在蓝方模式下也作用于蓝色内场。
 // ---- 场地 ----
 // 职责：安全区几何、参数和观察结果。
 // Copyright 2026 jetson_yolo integration
@@ -24,7 +26,7 @@ struct CandidateScore
 {
   double edge_support[4] = {0, 0, 0, 0};     // 上、右、下、左四边的紫色支持度
   double purple = 0.0;         // 紫框证据
-  double red_inside = 0.0;     // 四边形内所选颜色占比；red_* 名称保持兼容
+  double interior_inside = 0.0;     // 四边形内所选颜色占比；red_* 名称保持兼容
   double red_outside = 0.0;    // 外侧同色风险: max(环形占比, 单边最大占比/3)，越低越好
   double temporal = 0.0;       // 与上一帧预测的一致性 (1 = 完全一致)
   double geometry = 0.0;       // 形状合理性
@@ -338,7 +340,7 @@ public:
   static void segment(
     const cv::Mat & bgr, const FieldConfig & cfg, cv::Mat & purple,
     cv::Mat & red);
-  static double redRatioInBev(const cv::Mat & bev, const FieldConfig & cfg);
+  static double interiorRatioInBev(const cv::Mat & bev, const FieldConfig & cfg);
 
 private:
   // 搜索结果与帧内证据分开：前者保存本次候选，后者按需缓存同一帧的全图掩膜。
@@ -347,6 +349,7 @@ private:
   SearchResult searchRegion(FrameEvidence &, const cv::Mat &, cv::Point2f) const;
   SearchResult findCandidate(FrameEvidence &, bool force_full) const;
   bool prepareFrame(const cv::Mat &, cv::Mat &, FieldResult &);
+  void commitCandidate(FrameEvidence &, const SearchResult &, FieldResult &);
   void updateTracking(FrameEvidence &, const SearchResult &, FieldResult &);
   void clearTrackingHistory();
   bool frameCutsGroundEdge(FrameEvidence &, const std::vector<cv::Point2f> & outline) const;

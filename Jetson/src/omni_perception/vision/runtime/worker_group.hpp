@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -24,7 +25,7 @@ public:
   using Task = std::function<void()>;
   using Factory = std::function<std::thread(Task)>;
   ~WorkerGroup() {if (!threads_.empty()) {stop(wake_);}}
-  bool running() const {return running_.load();}
+  bool isRunning() const {return running_.load();}
 
   // wake 负责唤醒各阻塞点；仅清 running_ 无法结束邮箱或条件变量等待。
   // 启动失败、工作线程异常和正常停止均调用 wake；回调须可重复且不抛异常。
@@ -34,6 +35,10 @@ public:
   {
     if (started_) {throw std::logic_error("worker session is already running");}
     if (hasFailure()) {rethrowIfFailed();}
+    {
+      std::lock_guard<std::mutex> lock(failure_mutex_);
+      failure_message_.clear();
+    }
     // 先预留线程容器；此时分配失败尚无工作线程，无需唤醒清理。
     threads_.reserve(tasks.size());
     wake_ = std::move(wake);
@@ -45,9 +50,18 @@ public:
             try {task();} catch (...) {
               {
                 std::lock_guard<std::mutex> lock(failure_mutex_);
-                if (!failure_) {failure_ = std::current_exception();}
+                if (!failure_) {
+                  failure_ = std::current_exception();
+                  try {
+                    std::rethrow_exception(failure_);
+                  } catch (const std::exception & error) {
+                    failure_message_ = error.what();
+                  } catch (...) {
+                    failure_message_ = "unknown detector worker failure";
+                  }
+                }
               }
-              // 工作线程只发停止通知，不能 join 自己；执行器随后重新抛出并让入口返回失败。
+              // 工作线程只发停止通知，不能 join 自己；由所有者回收线程并报告故障。
               requestStop();
             }
           }));
@@ -65,6 +79,12 @@ public:
   {
     std::lock_guard<std::mutex> lock(failure_mutex_);
     return static_cast<bool>(failure_);
+  }
+
+  std::string failureMessage() const
+  {
+    std::lock_guard<std::mutex> lock(failure_mutex_);
+    return failure_message_;
   }
 
   void rethrowIfFailed() const
@@ -101,12 +121,13 @@ public:
   void waitFor(std::chrono::duration<Rep, Period> delay)
   {
     std::unique_lock<std::mutex> lock(retry_mutex_);
-    retry_cv_.wait_for(lock, delay, [this] {return !running();});
+    retry_cv_.wait_for(lock, delay, [this] {return !isRunning();});
   }
 
 private:
   mutable std::mutex failure_mutex_;
   std::exception_ptr failure_;
+  std::string failure_message_;
   bool started_{false};
   std::atomic<bool> running_{false};
   std::vector<std::thread> threads_;

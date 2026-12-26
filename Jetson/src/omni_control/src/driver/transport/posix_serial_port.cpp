@@ -78,6 +78,17 @@ bool PosixSerialPort::open(const std::string & device, std::uint32_t baudrate, s
     close();
     return false;
   }
+  termios actual{};
+  if (::tcgetattr(fd_, &actual) != 0) {
+    error = std::string("tcgetattr after tcsetattr failed: ") + std::strerror(errno);
+    close();
+    return false;
+  }
+  if (::cfgetispeed(&actual) != speed || ::cfgetospeed(&actual) != speed) {
+    error = "serial baudrate mismatch after tcsetattr";
+    close();
+    return false;
+  }
   ::tcflush(fd_, TCIOFLUSH);
 #ifdef __linux__
   serial_struct ser{};

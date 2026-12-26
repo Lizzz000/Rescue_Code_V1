@@ -1,6 +1,6 @@
-// 分割跟踪：按类别把检测送进 OC-SORT。选择算法在 selector.cpp。
+// 分割跟踪：按类别把检测送进 OC-SORT。选择算法在 target_selector.cpp。
 
-#include "tracking/tracking.hpp"
+#include "tracking/seg_tracker.hpp"
 
 // ---- 分割跟踪实现 ----
 // 职责：检测与轨迹关联。
@@ -81,7 +81,11 @@ SegTracker::SegTracker(const TrackerParameters & parameters)
 SegTracker::ClassTracker::ClassTracker(const TrackerParameters & parameters)
 : tracker(parameters.detection_threshold, parameters.max_age, parameters.min_hits,
     parameters.iou_threshold, parameters.delta_t, "iou", parameters.inertia, parameters.use_byte),
-  input(0, 6) {}
+  input(0, 6)
+{
+  // 每个类别都从预热结束后开始，防止新类别的单帧误检直接成为目标。
+  tracker.frame_count = parameters.min_hits;
+}
 
 void SegTracker::reset() {trackers_.clear();}
 

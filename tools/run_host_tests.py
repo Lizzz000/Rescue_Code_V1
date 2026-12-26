@@ -133,10 +133,19 @@ def _check_cmake_sources() -> None:
         'PROGRAMS', 'FILES', 'DIRECTORY', 'DESTINATION', 'RENAME', 'OPTIONAL',
     }
     missing: list[str] = []
-    for cmake in (JETSON_ROOT / 'src').rglob('CMakeLists.txt'):
+    sources = list((JETSON_ROOT / 'src').rglob('CMakeLists.txt'))
+    sources.extend([JETSON_ROOT / 'src/omni_perception/vision/cmake/libraries.cmake',
+                    REPO_ROOT / 'tools/sim/gazebo_vision/CMakeLists.txt'])
+    for cmake in sources:
+        base = cmake.parent
+        if cmake.suffix == '.cmake':
+            base = next(parent for parent in cmake.parents if (parent / 'CMakeLists.txt').is_file())
         text = re.sub(r'#.*', '', cmake.read_text(encoding='utf-8'))
+        values = {'CMAKE_CURRENT_SOURCE_DIR': cmake.parent.as_posix()}
+        for name, value in re.findall(r'\bset\s*\((\w+)\s+([^\s()]+)\s*\)', text):
+            values[name] = value.strip('"').replace('${CMAKE_CURRENT_SOURCE_DIR}', values['CMAKE_CURRENT_SOURCE_DIR'])
         for match in re.finditer(
-            r'\b(add_executable|add_library|install)\s*\((.*?)\)', text, re.S):
+            r'\b(add_executable|add_library|vision_static_library|install)\s*\((.*?)\)', text, re.S):
             kind = match.group(1)
             tokens = match.group(2).split()
             if kind == 'install':
@@ -147,13 +156,15 @@ def _check_cmake_sources() -> None:
                 candidates = tokens[1:]
             for raw in candidates:
                 token = raw.strip('"').strip("'")
+                for name, value in values.items():
+                    token = token.replace('${' + name + '}', value)
                 if token in skip_words or '$' in token:
                     continue
                 if not token.endswith(source_ext):
                     continue
                 path = Path(token)
                 if not path.is_absolute():
-                    path = cmake.parent / path
+                    path = base / path
                 if not path.is_file():
                     missing.append(f'{cmake.relative_to(REPO_ROOT)}: {token}')
     if missing:
@@ -280,6 +291,9 @@ def main() -> int:
         mission_sources = [
             'src/omni_control/src/mission/rules/cargo_policy.cpp',
             'src/omni_control/src/mission/fsm/mission_fsm.cpp',
+            'src/omni_control/src/mission/fsm/motion_helpers.cpp',
+            'src/omni_control/src/mission/fsm/gripper_steps.cpp',
+            'src/omni_control/src/mission/fsm/startup_steps.cpp',
             'src/omni_control/src/mission/fsm/cargo_steps.cpp',
             'src/omni_control/src/mission/fsm/delivery_steps.cpp',
         ]
@@ -296,13 +310,16 @@ def main() -> int:
         ], env)
         _run([str(drv_exe)], env)
 
-        # 4. omni_control mission host tests (FieldGeometry + CargoPolicy + continuous FSM)
+        # 4. omni_control mission host tests (field_geometry + CargoPolicy + continuous FSM)
         mis_exe = tmp_dir / 'test_mission.exe'
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror',
             '-I', 'src/omni_control/include',
             '-I', 'src',
             'src/omni_control/test/host/test_mission.cpp',
+            'src/omni_control/test/host/test_mission_cargo.cpp',
+            'src/omni_control/test/host/test_mission_delivery.cpp',
+            'src/omni_control/test/host/test_mission_fault_pause.cpp',
             *mission_sources,
             '-o', str(mis_exe),
         ], env)
@@ -310,7 +327,7 @@ def main() -> int:
 
         _compile_and_run(
             gxx,
-            ['../tools/sim/test_pickup_loop.cpp', 'src/omni_perception/tracking/selector.cpp',
+            ['../tools/sim/test_pickup_loop.cpp', 'src/omni_perception/tracking/target_selector.cpp',
              *mission_sources],
             tmp_dir / 'test_pickup_loop.exe', env,
             before=['-I', 'src/omni_control/include', '-I', 'src/omni_perception', '-I', 'src'],
@@ -348,7 +365,7 @@ def main() -> int:
             gxx,
             [
                 'src/omni_perception/test/tracking/test_selector_host.cpp',
-                'src/omni_perception/tracking/selector.cpp',
+                'src/omni_perception/tracking/target_selector.cpp',
             ],
             tmp_dir / 'test_selector_host.exe',
             env,
@@ -365,8 +382,8 @@ def main() -> int:
             _compile_and_run(
                 gxx,
                 ['src/omni_perception/test/tracking/test_association_host.cpp',
-                 'src/omni_perception/tracking/tracking.cpp',
-                 'src/omni_perception/tracking/selector.cpp',
+                 'src/omni_perception/tracking/seg_tracker.cpp',
+                 'src/omni_perception/tracking/target_selector.cpp',
                  *(str(src.relative_to(JETSON_ROOT)) for src in sources)],
                 tmp_dir / 'test_association_host.exe', env,
                 before=['-I', 'src/omni_perception', '-I', 'src', '-I', str(core / 'include'),
@@ -394,16 +411,11 @@ def main() -> int:
             before=['-I', 'src/omni_perception/vision', '-I', 'src/omni_perception/test/host'],
         )
 
-        # 9. 两份 field_config.py 都要写出非空 SET() 行
-        host_inc = tmp_dir / 'host_inc'
+        # 9. 场地与宿主测试共用一份生成参数。
         field_inc = tmp_dir / 'field_inc'
-        host_inc.mkdir()
         field_inc.mkdir()
-        host_values = host_inc / 'field_config_values.inc'
         field_values = field_inc / 'field_config_values.inc'
-        _run([sys.executable, 'src/omni_perception/test/host/field_config.py', str(host_values)], env)
         _run([sys.executable, 'src/omni_perception/test/field/field_config.py', str(field_values)], env)
-        _require_set_lines(host_values)
         _require_set_lines(field_values)
 
         # 10. 有 OpenCV 时编译场地核心，并跑后处理、host 场景和快速 field 测试
@@ -433,7 +445,7 @@ def main() -> int:
                 gxx,
                 [
                     'src/omni_perception/test/host/test_main.cpp',
-                    'src/omni_perception/test/host/test_colour.cpp',
+                    'src/omni_perception/test/host/test_color.cpp',
                     'src/omni_perception/test/host/test_field.cpp',
                 ],
                 tmp_dir / 'field_host_tests.exe',
@@ -441,7 +453,7 @@ def main() -> int:
                 before=[
                     '-I', 'src/omni_perception/test/host',
                     '-I', 'src/omni_perception/vision',
-                    '-I', str(host_inc),
+                    '-I', str(field_inc),
                     *cflags,
                 ],
                 after=[str(library), *opencv_libs],
@@ -458,9 +470,9 @@ def main() -> int:
             ]
             field_after = [str(library), *opencv_libs]
             fast_sources = {
-                'colour': [
-                    'src/omni_perception/test/field/test_field_colour.cpp',
-                    'src/omni_perception/test/host/test_colour.cpp',
+                'color': [
+                    'src/omni_perception/test/field/test_field_color.cpp',
+                    'src/omni_perception/test/host/test_color.cpp',
                 ],
                 'centers': ['src/omni_perception/test/field/test_field_centers.cpp'],
                 'truth': ['src/omni_perception/test/field/test_field_truth.cpp'],

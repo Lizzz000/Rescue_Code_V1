@@ -1,5 +1,5 @@
 #pragma once
-#include "tracking/selector.hpp"
+#include "tracking/target_selector.hpp"
 // 跟踪运行时合在一个头里，按节区分选择、跟踪和节点。OC-SORT 仍用第三方库。
 
 // ---- 分割跟踪 ----
@@ -53,7 +53,7 @@ class SegTracker
 {
 public:
   explicit SegTracker(const TrackerParameters & parameters);
-  // min_hits 预热按每类实例 update 次数计，空帧也计入；预热后新轨迹需要再关联 min_hits 次才输出。
+  // 每个类别的轨迹均须连续命中 min_hits 帧，首次检测计入命中。
   // max_age 按已接受帧推进。未命中的轨迹不输出；超过配置帧数才删除，恰好等于时仍保留。
   // 输出轨迹的 input_index 是本次返回数组中的位置，供选择器直接索引。
   RecognitionDetections update(const RecognitionDetections & detections);

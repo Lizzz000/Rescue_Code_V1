@@ -14,6 +14,7 @@ install(PROGRAMS
 
 install(DIRECTORY config launch urdf web
   DESTINATION share/${PROJECT_NAME}
+  PATTERN "local_override.yaml" EXCLUDE
 )
 
 if(BUILD_TESTING)

@@ -4,8 +4,22 @@ PROFILES = {
     'calibration': ('driver', 'vision'),
     'observe': ('vision', 'tracker'),
     'teleop': ('driver', 'console'),
-    'autonomy': ('driver', 'console', 'vision', 'tracker', 'mission'),
+    'autonomy': ('driver', 'vision', 'tracker', 'mission'),
 }
+
+# 核心角色按生命周期顺序托管，调试控制台单独启动。
+CORE_ROLES = ('driver', 'vision', 'tracker', 'mission')
+DEBUG_ROLES = ('console',)
+
+
+def profile_roles(profile: str, enable_console: str = 'auto') -> tuple[str, ...]:
+    if enable_console not in ('auto', 'true', 'false'):
+        raise ValueError('enable_console must be auto, true or false')
+    roles = tuple(role for role in CORE_ROLES if role in PROFILES[profile])
+    if enable_console == 'true' or (enable_console == 'auto' and profile == 'teleop'):
+        return roles + DEBUG_ROLES
+    return roles
+
 
 COMPOSABLE_PLUGINS = {
     'driver': ('omni_control', 'omni_control::ChassisNode', 'chassis_node'),

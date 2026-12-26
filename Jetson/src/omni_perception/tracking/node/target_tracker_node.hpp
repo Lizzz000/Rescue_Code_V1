@@ -3,10 +3,10 @@
 // Copyright 2026 li
 // SPDX-License-Identifier: Apache-2.0
 
-#include "tracking/selector.hpp"
-#include "tracking/tracking.hpp"
+#include "tracking/target_selector.hpp"
+#include "tracking/seg_tracker.hpp"
 
-#include <omni_interfaces/common/core.hpp>
+#include <omni_interfaces/common/ros/ros.hpp>
 #include <cstdint>
 #include <memory>
 #include <optional>

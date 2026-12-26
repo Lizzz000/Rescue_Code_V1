@@ -185,11 +185,14 @@ class ConsoleWebServer:
     def stop(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+        self._thread.join(timeout=2.0)
 
     def _make_handler(self):
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 5.0
+
             def log_message(self, format, *args):  # noqa: A002
                 return
 
@@ -266,12 +269,16 @@ class ConsoleWebServer:
                         self._send_json(200, {'ok': True})
                     elif path == '/api/drive_mode':
                         mode = _required_int(data, 'mode', 0, 3)
-                        if mode == DriveMode.ESTOP:
-                            parent.teleop_state.release(now)
+                        if mode != DriveMode.TELEOP_ONLY:
+                            with parent._telemetry_lock:
+                                parent.telemetry['manual_enabled'] = False
+                                parent.teleop_state.release(now)
                         parent._actions.put(('drive_mode', mode))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/clear_estop':
-                        parent.teleop_state.release(now)
+                        with parent._telemetry_lock:
+                            parent.telemetry['manual_enabled'] = False
+                            parent.teleop_state.release(now)
                         parent._actions.put(('clear_estop', None))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/gripper':
@@ -290,7 +297,8 @@ class ConsoleWebServer:
                         self._send_json(200, {'ok': True})
                     elif path == '/api/lifecycle':
                         cmd = _required_int(data, 'command', 1, 3)
-                        target = str(data.get('target_node', '')).strip()
+                        raw_target = data.get('target_node')
+                        target = '' if raw_target is None else str(raw_target).strip()
                         parent._actions.put(('lifecycle', (cmd, target)))
                         self._send_json(200, {'ok': True})
                     else:

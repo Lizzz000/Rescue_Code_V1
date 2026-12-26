@@ -1,5 +1,5 @@
 #include <gtest/gtest.h>
-#include "tracking/tracking.hpp"
+#include "tracking/seg_tracker.hpp"
 #include "omni_interfaces/common/core/frame_gate.hpp"
 #include <set>
 
@@ -28,6 +28,21 @@ SegTracker tracker()
 {
   return SegTracker(TrackerParameters::validated(.3, 30, 1, .3, 3, .2, true));
 }
+}
+
+TEST(TrackingAdapter, NewClassesAndResetRequireContinuousHits)
+{
+  SegTracker core(TrackerParameters::validated(.3, 30, 3, .3, 3, .2, true));
+  for (int pass = 0; pass < 2; ++pass) {
+    const auto green = detection(40, "0");
+    const auto black = detection(140, "2");
+    EXPECT_TRUE(core.update({green}).empty());
+    EXPECT_TRUE(core.update({green}).empty());
+    ASSERT_EQ(core.update({green, black}).size(), 1u);
+    ASSERT_EQ(core.update({green, black}).size(), 1u);
+    ASSERT_EQ(core.update({green, black}).size(), 2u);
+    core.reset();
+  }
 }
 
 TEST(TrackingAdapter, IntegerIdentitySurvivesAllGeometryPrecisionBoundaries)
@@ -147,8 +162,8 @@ TEST(TargetSelection, BlueBlockingUnlocksImmediatelyAndPhaseResetDropsLock)
 {
   TargetSelector selector(1000, 1000, {0, 2, 3}, 1, {}, {5, 10, 15});
   const auto green = candidate(0, 500, 800, "0", .95);
-  const auto orange = candidate(1, 720, 400, "3", .95);
-  const auto blue = candidate(2, 500, 800, "1", .95);
+  const auto orange = candidate(1, 280, 400, "3", .95);
+  const auto blue = candidate(2, 610, 800, "1", .95);
   ASSERT_EQ(selector.select({green}), 0u);
   // 锁定目标被蓝块挡住时当帧解锁，可立即选择同一帧中的安全目标。
   EXPECT_EQ(selector.select({green, orange, blue}), 1u);

@@ -62,7 +62,7 @@ inline omni_interfaces::msg::FieldObservation toFieldObservation(
   const auto convertQuad = [&](const std::vector<cv::Point2f> & points) {
       if (points.size() != 4) {return decltype(m.corners){};}
       auto quad = convert(points);
-      if (!PolygonValidation::convexQuad(quad)) {quad.clear();}
+      if (!polygon_validation::convexQuad(quad)) {quad.clear();}
       return quad;
     };
   m.corners = convertQuad(r.corners);
@@ -80,7 +80,7 @@ inline omni_interfaces::msg::FieldObservation toFieldObservation(
       omni_interfaces::msg::FieldCenter center;
       double x, y;
       // 先在处理图求交，再归一化，避免角点转成 Point32 后把边界中心舍入到画外。
-      if (FieldGeometry::projectiveCenter(points, x, y) &&
+      if (field_geometry::projectiveCenter(points, x, y) &&
         x >= 0.0 && x <= c.proc_width && y >= 0.0 && y <= ph) {
         center.valid = true;
         center.x = x / c.proc_width;

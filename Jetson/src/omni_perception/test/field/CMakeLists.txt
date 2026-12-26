@@ -23,13 +23,20 @@ find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 if(NOT TARGET vision_field)
   add_library(vision_field STATIC
     ${FIELD_PKG_DIR}/field/field.cpp
+    ${FIELD_PKG_DIR}/field/field_search.cpp
+    ${FIELD_PKG_DIR}/field/field_tracking.cpp
     ${FIELD_PKG_DIR}/field/color.cpp
     ${FIELD_PKG_DIR}/field/debug.cpp
     ${FIELD_PKG_DIR}/field/opencv/morphology.cpp
-    ${FIELD_PKG_DIR}/field/opencv/geometry.cpp
+    ${FIELD_PKG_DIR}/field/opencv/line_fit.cpp
+    ${FIELD_PKG_DIR}/field/opencv/outer_quad.cpp
+    ${FIELD_PKG_DIR}/field/opencv/inner_quad.cpp
     ${FIELD_PKG_DIR}/field/opencv/halves.cpp
     ${FIELD_PKG_DIR}/field/opencv/score.cpp
-    ${FIELD_PKG_DIR}/field/opencv/split.cpp)
+    ${FIELD_PKG_DIR}/field/opencv/split_measure.cpp
+    ${FIELD_PKG_DIR}/field/opencv/split_profile.cpp
+    ${FIELD_PKG_DIR}/field/opencv/split_lines.cpp
+    ${FIELD_PKG_DIR}/field/opencv/split_far_wall.cpp)
   target_include_directories(vision_field PUBLIC ${FIELD_REPO_SRC} PRIVATE ${FIELD_PKG_DIR} ${OpenCV_INCLUDE_DIRS})
   target_link_libraries(vision_field PUBLIC ${OpenCV_LIBS})
   option(FIELD_TEST_CUDA "Build the standalone CUDA parity test" OFF)
@@ -50,6 +57,10 @@ add_custom_command(
     ${FIELD_REPO_SRC}/omni_system/config/robot_advanced.yaml
     ${FIELD_REPO_SRC}/omni_system/config/schema.json
     ${FIELD_REPO_SRC}/omni_system/omni_system/config_loader.py
+    ${FIELD_REPO_SRC}/omni_system/omni_system/config_validators.py
+    ${FIELD_REPO_SRC}/omni_system/omni_system/zone_compiler.py
+    ${FIELD_REPO_SRC}/omni_system/omni_system/node_compilers.py
+    ${FIELD_REPO_SRC}/omni_system/omni_system/config_preview.py
   COMMENT "生成安全区测试参数头")
 add_custom_target(field_test_config DEPENDS ${FIELD_GEN_DIR}/field_config_values.inc)
 
@@ -75,7 +86,7 @@ endfunction()
 field_test(test_field_matrix)
 field_test(test_field_sequence)
 field_test(test_field_replay)
-field_test(test_field_colour ../host/test_colour.cpp)
+field_test(test_field_color ../host/test_color.cpp)
 field_test(test_corner_order)
 field_test(test_field_centers)
 field_test(test_field_truth)

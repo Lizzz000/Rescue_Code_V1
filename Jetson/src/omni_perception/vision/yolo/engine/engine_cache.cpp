@@ -152,7 +152,7 @@ std::string calibrationDatasetFingerprint(const std::string & dir)
   return fingerprint.str();
 }
 
-namespace EngineCache {
+namespace vision::engine_cache {
 // 保持现有稳定缓存键的散列初值和字段次序。
 static std::string hash(const std::string & value)
 {
@@ -383,7 +383,10 @@ Paths paths(const std::filesystem::path & directory, const Identity & identity)
 {
   const auto stem = std::filesystem::path(identity.filename).stem().string() +
     "." + key(identity);
+  std::ostringstream timing;
+  timing << identity.gpu << '|' << identity.tensor_rt << '|' << identity.precision
+         << '|' << identity.dla_core << '|' << identity.optimization_level;
   return {directory / (stem + ".trt"),
-    directory / (stem + ".timing.cache"), directory / (stem + ".trt.calib")};
+    directory / (hash(timing.str()) + ".timing.cache"), directory / (stem + ".trt.calib")};
 }
-}  // namespace EngineCache
+}  // namespace vision::engine_cache

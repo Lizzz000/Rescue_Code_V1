@@ -38,7 +38,7 @@ template<class Observation>
 bool validObservation(const Observation & value)
 {
   const auto valid_or_empty = [](const auto & points) {
-    return points.empty() || (PolygonValidation::convexQuad(points) && inImagePlane(points));
+    return points.empty() || (polygon_validation::convexQuad(points) && inImagePlane(points));
   };
   const auto same_point = [](const auto & a, const auto & b) {
     return std::fabs(static_cast<double>(a.x) - static_cast<double>(b.x)) <= 1e-6 &&
@@ -96,3 +96,14 @@ void sanitizeCenters(Observation & value)
 }
 
 }  // namespace omni_control_mission::field_geometry
+
+namespace omni_control_mission
+{
+// 车辆前沿和安全区横边平行，且车体已基本停止转动，才允许累计对准帧。
+inline bool parallelToZone(double yaw_error, double yaw_rate, double tolerance)
+{
+  return std::isfinite(yaw_error) && std::abs(yaw_error) <= tolerance &&
+         std::isfinite(yaw_rate) && std::abs(yaw_rate) <= 0.10;
+}
+
+}  // namespace omni_control_mission

@@ -75,6 +75,7 @@ private:
   void stopGripperRetries();
   bool acceptGripperAck(const GripperAck & ack, Clock::time_point now);
   void serviceGripper(Clock::time_point now, const GripperAckCallback & on_gripper_ack);
+  void closePortOnError(const std::string & err);
   bool sendBytes(const std::vector<std::uint8_t> & bytes);
 
   std::unique_ptr<SerialPort> port_;

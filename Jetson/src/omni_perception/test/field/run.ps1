@@ -1,5 +1,5 @@
 ﻿# Windows 本机（MSYS2/MinGW g++ + OpenCV pkg-config）编译并运行安全区测试；不改生产代码，产物放在 TEMP。
-# 用法：run.ps1 [all|matrix|sequence|replay|colour|centers|truth|split|geometry|regions|corners] [测试参数...]
+# 用法：run.ps1 [all|matrix|sequence|replay|color|centers|truth|split|geometry|regions|corners] [测试参数...]
 # corners 只需 g++，不需要 OpenCV、Python 或生成配置。
 # 退出码 77 表示跳过（回放无数据）。
 param([string]$Which = "all", [Parameter(ValueFromRemainingArguments = $true)][string[]]$TestArgs)
@@ -35,11 +35,11 @@ $common = @("-std=c++17", "-O2", "-Wall", "-Wextra", "-finput-charset=UTF-8",
 $sources = @(Get-ChildItem "$vision\field\*.cpp") + @(Get-ChildItem "$vision\field\opencv\*.cpp") |
   ForEach-Object { $_.FullName }
 
-foreach ($name in @("matrix", "sequence", "replay", "colour", "centers", "truth", "split", "geometry", "regions")) {
+foreach ($name in @("matrix", "sequence", "replay", "color", "centers", "truth", "split", "geometry", "regions")) {
   if ($Which -ne "all" -and $Which -ne $name) { continue }
   $exe = Join-Path $out "test_field_$name.exe"
   $extra = @()
-  if ($name -eq "colour") { $extra = @("$hostDir\test_colour.cpp") }
+  if ($name -eq "color") { $extra = @("$hostDir\test_color.cpp") }
   & g++ @common "$here\test_field_$name.cpp" @extra @sources @libs "-o$exe"
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   $watch = [Diagnostics.Stopwatch]::StartNew()

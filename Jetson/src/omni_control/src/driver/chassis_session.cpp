@@ -29,7 +29,10 @@ bool ChassisSession::setDriveMode(DriveMode mode)
   if (mode == DriveMode::Estop) {
     unlock_burst_remaining_ = 0;
     active_source_ = CommandSource::None;
-    gripper_ = {};
+    if (gripper_.status == GripperState::Moving) {
+      gripper_.status = GripperState::Rejected;
+      gripper_.attempts_left = 0;
+    }
   }
   return arbiter_.setDriveMode(mode);
 }
@@ -71,7 +74,8 @@ std::uint32_t ChassisSession::requestGripper(
   GripperAction action, double target_deg, std::uint16_t timeout_ms, Clock::time_point now)
 {
   if (!linkOnline() || now - *last_telemetry_rx_ >= cfg_.telemetry_timeout ||
-    latest_telemetry_.watchdog_latched || latest_telemetry_.motor_fault ||
+    !latest_telemetry_.imu_ready || latest_telemetry_.watchdog_latched ||
+    latest_telemetry_.motor_fault ||
     driveMode() == DriveMode::Estop || !std::isfinite(target_deg))
   {
     return 0U;
@@ -126,6 +130,17 @@ void ChassisSession::shutdownSafe()
   last_telemetry_rx_.reset();
 }
 
+void ChassisSession::closePortOnError(const std::string & err)
+{
+  last_error_ = err;
+  gripper_ = {};
+  pending_wheels_.reset();
+  arbiter_.clearCommands();
+  active_source_ = CommandSource::None;
+  last_telemetry_rx_.reset();
+  port_->close();
+}
+
 bool ChassisSession::sendBytes(const std::vector<std::uint8_t> & bytes)
 {
   if (!port_ || !port_->isOpen() || bytes.empty()) {
@@ -137,9 +152,7 @@ bool ChassisSession::sendBytes(const std::vector<std::uint8_t> & bytes)
     ++tx_frames_;
     return true;
   } else if (res == SerialPort::IoResult::Failed) {
-    last_error_ = err;
-    gripper_ = {};
-    port_->close();
+    closePortOnError(err);
   }
   return false;
 }
@@ -154,6 +167,8 @@ void ChassisSession::step(
   }
   if (!port_->isOpen()) {
     gripper_ = {};
+    pending_wheels_.reset();
+    active_source_ = CommandSource::None;
     arbiter_.clearCommands();
     last_telemetry_rx_.reset();
     if (!reconnect_attempted_ || (now - last_reconnect_try_) >= cfg_.reconnect_interval) {
@@ -162,7 +177,6 @@ void ChassisSession::step(
       std::string err;
       if (port_->open(cfg_.device, cfg_.baudrate, err)) {
         parser_.resetBuffer();
-        pending_wheels_.reset();
         prev_watchdog_latched_ = false;
         unlock_burst_remaining_ = 0;
         last_unlock_attempt_ = {};
@@ -195,9 +209,7 @@ void ChassisSession::step(
       break;
     }
     if (res == SerialPort::IoResult::Failed) {
-      last_error_ = err;
-      gripper_ = {};
-      port_->close();
+      closePortOnError(err);
       return;
     }
     for (const auto & frame : parser_.feed(rx_buf.data(), n)) {
@@ -317,13 +329,15 @@ void ChassisSession::step(
     arb.velocity.vy_mps = 0.0;
     arb.velocity.wz_rad_s = 0.0;
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
-  } else if (unlock_burst_remaining_ > 0) {
+  } else if (latest_telemetry_.watchdog_latched || unlock_burst_remaining_ > 0) {
+    active_source_ = CommandSource::None;
+    // 三帧解锁请求发完后仍需等待下位机确认，避免打断连续 Disable。
     arbiter_.resetRamp();
     arb.velocity.mode = ChassisMode::Disable;
     arb.velocity.vx_mps = 0.0;
     arb.velocity.vy_mps = 0.0;
     arb.velocity.wz_rad_s = 0.0;
-    if (sendBytes(ChassisProtocol::encodeVelocity(arb.velocity))) {
+    if (sendBytes(ChassisProtocol::encodeVelocity(arb.velocity)) && unlock_burst_remaining_ > 0) {
       --unlock_burst_remaining_;
       last_unlock_attempt_ = now;
     }

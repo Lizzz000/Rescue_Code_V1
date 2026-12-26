@@ -10,7 +10,7 @@
 | `test_field_matrix` | 单帧矩阵：干扰/视角/成像/物块网格/负例；每帧按中线可见性标为可判/边界/不可判 | 0 通过，1 有失败 |
 | `test_field_sequence` | 序列：静止抖动与翻转、单/双帧干扰后恢复、自动曝光爬坡与跳变 | 0/1 |
 | `test_field_replay` | 实拍回放：`data/<clip>/labels.yaml`，格式见 `data/README.md` | 无数据返回 77（跳过） |
-| `test_field_colour` | 红/蓝分类、Lab 复用与逐像素判据一致，覆盖非连续 ROI 和向量尾部 | 0/1 |
+| `test_field_color` | 红/蓝分类、Lab 复用与逐像素判据一致，覆盖非连续 ROI 和向量尾部 | 0/1 |
 | `test_corner_order` | 角点排列、窄长倾斜、透视和连续微扰 | 0/1 |
 | `test_field_centers` | 半区真值与生产投影中心计算一致 | 0/1 |
 | `test_field_truth` | 整侧出画、单角出画、贴线物块和完全遮挡的真值分类 | 0/1 |

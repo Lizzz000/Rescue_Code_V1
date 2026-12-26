@@ -1,7 +1,7 @@
 // 仿真只替换图像来源和推理后端。检测框、场地识别和 ROS 转换复用实车源码。
 #include "node/field_parameters.hpp"
-#include "node/ros_convert.hpp"
-#include "node/seg_ros.hpp"
+#include "node/field_ros_convert.hpp"
+#include "node/seg_ros_convert.hpp"
 #include "yolo/postprocess.hpp"
 #include <gz/msgs/image.pb.h>
 #include <gz/transport/Node.hh>

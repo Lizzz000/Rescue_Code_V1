@@ -3,7 +3,7 @@
 #include <cmath>
 
 // 按四边形对角线交点计算透视中心；退化或无穷远交点返回 false。
-namespace FieldGeometry
+namespace field_geometry
 {
 template<class Points>
 bool projectiveCenter(const Points & points, double & x, double & y)
@@ -31,4 +31,4 @@ bool projectiveCenter(const Points & points, double & x, double & y)
   y = center_y;
   return true;
 }
-}  // namespace FieldGeometry
+}  // namespace field_geometry

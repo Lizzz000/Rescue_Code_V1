@@ -75,7 +75,7 @@ void checkApproach(FieldConfig config, bool blue, double yaw)
   for (bool left : {false, true}) {
     const auto & region = left ? result.left_region : result.right_region;
     double x = 0, y = 0;
-    CHECK(FieldGeometry::projectiveCenter(region, x, y));
+    CHECK(field_geometry::projectiveCenter(region, x, y));
     const auto center = camera.project({left ? -0.15 : 0.15, field_scene::kH / 2, 0});
     CHECK(std::hypot(x - center.x, y - center.y) <= field_test::kCenterTolPx);
   }
@@ -104,7 +104,7 @@ void checkRelease(FieldConfig config, bool blue, bool left, double yaw)
     const auto & region = left ? result.left_region : result.right_region;
     double x = 0, y = 0;
     const bool valid = result.committed && result.split_valid &&
-      FieldGeometry::projectiveCenter(region, x, y);
+      field_geometry::projectiveCenter(region, x, y);
     const auto target = field_scene::Camera(scene, size).project({scene.cam_x, field_scene::kH / 2, 0});
     const double dx = x / config.proc_width - target.x / size.width;
     const double dy = y / config.proc_height - target.y / size.height;
@@ -145,14 +145,26 @@ int main()
       const auto crop = cropHalf(full, truth, left);
       const auto part = field.update(crop);
       checkHalf(part, left);
+      CHECK(part.inner_measured_edges == 0 && part.approx_field_h_px == 0.0);
+      CHECK(part.candidate_corners.empty());
+      const auto restored = field.update(full);
+      CHECK(restored.corners.size() == 4 && !restored.switched);
+      if (restored.split_line.size() == 2 && !restored.homography.empty()) {
+        std::vector<cv::Point2f> ends;
+        cv::perspectiveTransform(restored.split_line, ends, restored.homography);
+        const double slope = (ends[1].x - ends[0].x) / (ends[1].y - ends[0].y);
+        CHECK(std::abs(restored.split_top_x - (ends[0].x - slope * ends[0].y)) < 0.001);
+        CHECK(std::abs(restored.split_bottom_x -
+          (ends[0].x + slope * (restored.bev.rows - 1 - ends[0].y))) < 0.001);
+      }
       const auto & region = left ? part.left_region : part.right_region;
       if (region.size() != 4) {continue;}
       auto expected = left ? std::vector<cv::Point2f>{truth.inner[0], truth.split_far,
         truth.split_near, truth.inner[3]} : std::vector<cv::Point2f>{truth.split_far,
         truth.inner[1], truth.inner[2], truth.split_near};
       double x = 0, y = 0, ref_x = 0, ref_y = 0;
-      CHECK(FieldGeometry::projectiveCenter(region, x, y));
-      CHECK(FieldGeometry::projectiveCenter(expected, ref_x, ref_y));
+      CHECK(field_geometry::projectiveCenter(region, x, y));
+      CHECK(field_geometry::projectiveCenter(expected, ref_x, ref_y));
       const int origin = left ? 0 : size.width - crop.cols;
       const double sx = double(config.proc_width) / crop.cols;
       const double sy = double(config.proc_height) / crop.rows;
@@ -192,6 +204,27 @@ int main()
       CHECK(cv::norm(affected.split_line[0] - clear.split_line[0]) < 8.0);
       CHECK(cv::norm(affected.split_line[1] - clear.split_line[1]) < 8.0);
     }
+  }
+
+  // 斜视时保留半区测出的分界，检查延长线而非原始端点坐标。
+  Scene angled = scene;
+  angled.yaw_deg = 5.0;
+  angled.cam_d = 0.70;
+  Truth angled_truth;
+  const auto angled_image = render(angled, size, angled_truth);
+  auto fallback = config;
+  fallback.black_search_lo = 0.10;
+  fallback.black_search_hi = 0.30;
+  const auto tilted = FieldLocator(fallback).update(angled_image);
+  CHECK(tilted.corners.size() == 4 && tilted.split_line.size() == 2);
+  CHECK(tilted.split_line.size() == 2 && tilted.split_line.front().y > 0);
+  if (tilted.split_line.size() == 2 && !tilted.homography.empty()) {
+    std::vector<cv::Point2f> ends;
+    cv::perspectiveTransform(tilted.split_line, ends, tilted.homography);
+    CHECK(ends[1].y - ends[0].y > 1);
+    const double slope = (ends[1].x - ends[0].x) / (ends[1].y - ends[0].y);
+    CHECK(std::abs(tilted.split_top_x - (ends[0].x - slope * ends[0].y)) < 0.001);
+    CHECK(std::abs(tilted.split_bottom_x - (ends[0].x + slope * (tilted.bev.rows - 1 - ends[0].y))) < 0.001);
   }
 
   scene.divider = false;

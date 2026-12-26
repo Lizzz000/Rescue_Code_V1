@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace field_detail {
+namespace vision_field::detail {
 namespace {
 
 cv::Mat serial(const cv::Mat & mask, const FieldConfig & cfg)
@@ -99,4 +99,4 @@ cv::Mat morph(const cv::Mat & mask, const FieldConfig & cfg)
   const int count = std::min(std::max(1, cv::getNumThreads()), mask.rows / minimum_rows);
   return count > 1 ? withStripes(mask, cfg, count, halo) : serial(mask, cfg);
 }
-}  // namespace field_detail
+}  // namespace vision_field::detail

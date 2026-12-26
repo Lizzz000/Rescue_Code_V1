@@ -70,7 +70,8 @@ class Recorder:
         if stamp(msg) < self.start_time:
             return
         # 驱动也会在模式切换时发布旧快照，不能重复积分。
-        if self.state is None or self.state.stm32_stamp_ms != msg.stm32_stamp_ms:
+        if msg.link_online and msg.imu_ready and (
+                self.state is None or self.state.stm32_stamp_ms != msg.stm32_stamp_ms):
             self.gyro.append((stamp(msg), msg.gyro_z_rad_s))
         self.state = msg
 
@@ -79,7 +80,12 @@ class Recorder:
 
         future = self.client.call_async(self.service.Request(mode=mode))
         rclpy.spin_until_future_complete(self.node, future, timeout_sec=2.)
-        if not future.done() or not future.result().accepted or future.result().active_mode != mode:
+        if not future.done():
+            self.client.remove_pending_request(future)
+            future.cancel()
+            raise RuntimeError('底盘模式切换超时，请确认底盘已禁用')
+        result = future.result()
+        if result is None or not result.accepted or result.active_mode != mode:
             raise RuntimeError('底盘模式切换失败，请确认底盘已禁用')
 
     def publish(self, velocity):
@@ -111,12 +117,15 @@ class Recorder:
                 next_send = monotonic() + .02
             rclpy.spin_once(self.node, timeout_sec=.01)
 
-    def run(self, velocity, bias):
-        # 跳过上一动作离线光流计算期间积压的 ROS 消息。
+    def reset_samples(self):
+        # 只采集本次动作开始后的消息，排除上一轮残留的 ROS 数据。
         self.start_time = self.node.get_clock().now().nanoseconds * 1e-9
         self.frames.clear()
         self.gyro.clear()
         self.wheels.clear()
+
+    def run(self, velocity, bias):
+        self.reset_samples()
         self.collect(.35)
         self.check(self.mode.MODE_TELEOP_ONLY)
         if np.max(np.abs(self.wheels[-1][4:])) > .15:
@@ -141,6 +150,7 @@ class Recorder:
         if self.node.count_publishers('/cmd_vel/autonomy'):
             raise RuntimeError('请先关闭自动任务')
         self.switch(self.mode.MODE_DISABLED)
+        self.reset_samples()
         self.collect(1.5)
         self.check(self.mode.MODE_DISABLED)
         self.camera.corners(self.frames[-1][1])
@@ -158,7 +168,10 @@ class Recorder:
             return geometry
         finally:
             self.publish(STOP)
-            self.switch(self.mode.MODE_DISABLED)
+            try:
+                self.switch(self.mode.MODE_DISABLED)
+            except Exception as error:
+                self.node.get_logger().warning(f'标定结束时禁用底盘失败 {error}')
 
 
 def main():

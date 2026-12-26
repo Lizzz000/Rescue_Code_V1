@@ -69,6 +69,10 @@ inline std::shared_ptr<NvBufSurface> uploadReplayBgr(
     return {};
   }
   auto surface = std::shared_ptr<NvBufSurface>(allocation, NvBufSurfaceDestroy);
+  if (!surface || !surface->surfaceList || surface->batchSize < 1) {
+    error = "empty NVMM replay surface";
+    return {};
+  }
   const auto & plane = surface->surfaceList[0];
   const auto & layout = plane.planeParams;
   const auto pitch = layout.pitch[0];

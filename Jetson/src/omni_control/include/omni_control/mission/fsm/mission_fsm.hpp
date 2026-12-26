@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -124,35 +125,32 @@ struct MissionOutput
 
 struct MissionConfig
 {
+  // 赛场与出发区
   bool auto_start{true};
   CargoIds cargo_ids{};
   // 单次夹取绿、黑合计容量。0 表示不限制。
   std::uint32_t max_targets_per_trip{3U};
   bool first_trip_single_green{true};
-  // 软件故障是否必须等操作员清除。
-  bool operator_clear_required{true};
-  double fault_clear_hold_s{0.50};
-  // 0 表示只信夹爪回执，不另加软件超时。
-  double gripper_wait_timeout_s{0.0};
   double arena_half_extent_m{1.35};
   bool avoid_opponent_safe_zone{true};
 
-  Pose2D start_pose{-1.20, 0.85, -35.0 * kPi / 180.0, true};
+  Pose2D start_pose{-1.35, 1.35, -45.0 * kPi / 180.0, true};
   double initial_speed_mps{0.50};
-  double initial_duration_s{3.80};
+  double initial_duration_s{std::hypot(1.35, 1.35) / 0.50};
   double pile_x_m{0.0};
   double pile_y_m{0.0};
-  double center_search_standoff_m{0.20};
-  Pose2D safe_zone_pose{-1.15, 0.0, kPi, true};
+  double center_search_standoff_m{0.28};
+  Pose2D safe_zone_pose{-0.80, 0.0, kPi, true};
   double left_half_lateral_offset_m{0.155};
   double right_half_lateral_offset_m{-0.155};
 
   bool scatter_enabled{true};
   double scatter_spin_angle_rad{2.0 * kPi};
-  double scatter_spin_wz_rad_s{2.20};
+  double scatter_spin_wz_rad_s{2.00};
   double scatter_spin_vx_mps{0.0};
   double scatter_timeout_s{5.0};
 
+  // 抓取与 ROI
   bool keep_closed_while_moving{true};
   double grasp_advance_speed_mps{0.18};
   double grasp_advance_duration_s{0.12};
@@ -174,6 +172,7 @@ struct MissionConfig
   double roi_fail_turn_away_rad{45.0 * kPi / 180.0};
   double roi_fail_strafe_speed_mps{0.18};
 
+  // 安全区投放
   double whole_target_x{0.5077};
   double whole_target_y{0.3250};
   double left_half_target_x{0.50};
@@ -188,9 +187,10 @@ struct MissionConfig
   double release_speed_mps{0.25};
   double release_advance_m{0.25};
   double retreat_speed_mps{0.25};
-  double retreat_duration_s{1.15};
+  double retreat_duration_s{1.10};
   bool realign_update_yaw{false};
 
+  // 导航与伺服增益
   double command_delay_s{0.04};
   double load_boost_limit{0.10};
   double nav_kp_xy{1.40};
@@ -207,7 +207,7 @@ struct MissionConfig
   double cargo_lateral_gate_norm{0.10};
   double cargo_servo_timeout_s{6.0};
   double search_patrol_period_s{8.0};
-  double servo_kp_zone{0.55};
+  double servo_kp_zone{2.20};
   double servo_max_zone_mps{0.30};
   double servo_kp_cargo{1.8};  // 车体系位置误差到平移速度，单位 1/s。
   double servo_max_cargo_mps{0.35};
@@ -215,6 +215,12 @@ struct MissionConfig
   double safe_search_wz_rad_s{1.50};
   double scan_wz_rad_s{0.45};
   double scan_half_sector_rad{75.0 * kPi / 180.0};
+  // 故障与超时
+  // 软件故障是否必须等操作员清除。
+  bool operator_clear_required{false};
+  double fault_clear_hold_s{0.50};
+  // 0 表示只信夹爪回执，不另加软件超时。
+  double gripper_wait_timeout_s{2.5};
   double safe_wait_field_timeout_s{0.80};
   double align_lost_grace_s{0.40};
 };
@@ -231,7 +237,7 @@ public:
   MissionState state() const noexcept { return state_; }
   const char * stateName() const noexcept;
   TripPhase tripPhase() const noexcept { return trip_phase_; }
-  DropSide dropSide() const noexcept { return drop_side_; }
+  DropSide dropSide() const noexcept { return delivery_.drop_side; }
   const std::string & lockedCargo() const noexcept { return locked_cargo_; }
   std::uint32_t deliveredSupplyCount() const noexcept { return delivered_supply_count_; }
   std::uint32_t deliveredTotalCount() const noexcept { return delivered_total_count_; }
@@ -292,7 +298,6 @@ private:
   GripperWait runGripper(MissionOutput & out, const MissionInput & in, bool open);
   void latchFault(MissionOutput & out, const char * why);
   void enterState(MissionState next, double now_s);
-  void shiftActiveTimers(double paused_s);
   void acceptCargo(DropSide side, std::uint32_t supply_delta, double now_s);
   void finishRecoveryToSearch(double now_s);
   double arenaFacingYaw() const;
@@ -317,25 +322,109 @@ private:
   void releaseAndRetreat(const MissionInput & in, MissionOutput & out);
   void realignOdometry(const MissionInput & in, MissionOutput & out, const Pose2D & raw);
   void returnToCenter(const MissionInput & in, MissionOutput & out);
+  const char * faultVisionTask() const;
   void recoverFault(const MissionInput & in, MissionOutput & out, bool online);
   void seekFirstSafeZone(const MissionInput & in, MissionOutput & out, double heading);
+
+  void shiftActiveTimers(double paused_s);
+
+  struct GripperTxnState
+  {
+    bool is_closed{false};
+    // 夹爪事务中断后状态未知，下一次抓取前必须确认张开。
+    bool requires_open{false};
+    bool unverified_grasp{false};
+    bool waiting{false};
+    bool wants_open{false};
+    std::uint32_t attempts{0U};
+    std::uint32_t cmd_seq{0U};
+    double wait_start_s{-1.0};
+    bool return_close_finished{false};
+    bool pending_post_drop_clear{false};
+    GraspStep grasp_step{GraspStep::OpenBeforeGrasp};
+
+    void reset() { *this = {}; }
+    void shiftTimers(double delta_s)
+    {
+      if (wait_start_s >= 0.0) {wait_start_s += delta_s;}
+    }
+  } gripper_;
+
+  struct SearchCargoState
+  {
+    std::string servo_track_id;
+    double scan_dir{1.0};
+    double servo_lock_start_s{-1.0};
+    double scan_idle_start_s{-1.0};
+    double cargo_lost_since_s{-1.0};
+    bool patrol_active{false};
+    double patrol_start_s{0.0};
+    std::uint32_t patrol_slot{0U};
+    std::uint32_t consecutive_roi_failures{0U};
+    RecoverStep recover_step{RecoverStep::OpenJaws};
+
+    void reset() { *this = {}; }
+    void shiftTimers(double delta_s)
+    {
+      if (servo_lock_start_s >= 0.0) {servo_lock_start_s += delta_s;}
+      if (scan_idle_start_s >= 0.0) {scan_idle_start_s += delta_s;}
+      if (cargo_lost_since_s >= 0.0) {cargo_lost_since_s += delta_s;}
+      if (patrol_active) {patrol_start_s += delta_s;}
+    }
+  } search_;
+
+  struct DeliveryState
+  {
+    DropSide drop_side{DropSide::None};
+    std::uint32_t confirmed_supply_delta{0U};
+    SafeStep safe_step{SafeStep::Approach};
+    ReleaseStep release_step{ReleaseStep::VisualApproach};
+    std::uint64_t safe_field_seq{0U};
+    int safe_scan_dir{0};
+    bool heading_ref_lost{false};
+    double safe_seek_start_s{-1.0};
+    BlueDetour detour{};
+    std::uint32_t align_confirm_count{0U};
+    std::uint64_t last_align_seq{0U};
+    double align_lost_since_s{-1.0};
+    bool reacquire_min_elapsed{false};
+    double retreat_heading_rad{0.0};
+    bool realigning_half{false};
+
+    void reset() { *this = {}; }
+    void shiftTimers(double delta_s)
+    {
+      if (safe_seek_start_s >= 0.0) {safe_seek_start_s += delta_s;}
+      if (align_lost_since_s >= 0.0) {align_lost_since_s += delta_s;}
+    }
+  } delivery_;
+
+  struct FaultPauseState
+  {
+    bool paused{false};
+    MissionState resume_state{MissionState::Idle};
+    double pause_started_s{-1.0};
+    bool latched_software_fault{false};
+    bool clear_fault_requested{false};
+    double fault_healthy_since_s{-1.0};
+
+    void reset() { *this = {}; }
+    void shiftTimers(double delta_s)
+    {
+      if (fault_healthy_since_s >= 0.0) {fault_healthy_since_s += delta_s;}
+    }
+  } fault_;
 
   MissionConfig cfg_;
   OdometryCalibrator calibrator_{};
   MissionState state_{MissionState::Idle};
   TripPhase trip_phase_{TripPhase::First};
-  DropSide drop_side_{DropSide::None};
   std::string locked_cargo_;
-  std::string servo_track_id_;
   std::uint32_t delivered_supply_count_{0U};
   std::uint32_t delivered_total_count_{0U};
-  std::uint32_t confirmed_supply_delta_{0U};
   std::uint32_t left_half_visits_{0U};
   std::uint32_t right_half_visits_{0U};
   bool holding_cargo_{false};
-  bool gripper_is_closed_{false};
-  // 夹爪事务中断后状态未知，下一次抓取前必须确认张开。
-  bool gripper_requires_open_{false};
 
   Pose2D anchored_pose_{};
   Pose2D arena_pose_{};
@@ -345,27 +434,7 @@ private:
   bool reached_pile_{false};
   bool departure_yaw_set_{false};
   double departure_raw_yaw_{0.0};
-  int safe_scan_dir_{0};
-  SafeStep safe_step_{SafeStep::Approach};
-  BlueDetour detour_{};
-  std::uint64_t safe_field_seq_{0U};
-  double align_lost_since_s_{-1.0};
 
-  std::uint32_t gripper_seq_{0U};
-  std::uint32_t gripper_attempts_{0U};
-  bool gripper_waiting_{false};
-  bool gripper_wants_open_{false};
-  double gripper_cmd_start_s_{-1.0};
-  MissionState resume_state_{MissionState::Idle};
-  bool paused_{false};
-  double paused_at_s_{-1.0};
-
-  GraspStep grasp_step_{GraspStep::OpenBeforeGrasp};
-  RecoverStep recover_step_{RecoverStep::OpenJaws};
-  double retreat_heading_rad_{0.0};
-  ReleaseStep release_step_{ReleaseStep::VisualApproach};
-  std::uint32_t align_streak_{0U};
-  std::uint64_t last_align_seq_{0U};
 
   bool scatter_inited_{false};
   bool turn_inited_{false};
@@ -374,21 +443,9 @@ private:
   double last_turn_yaw_{0.0};
 
   RoiConfirmation roi_confirmation_;
-  bool return_close_finished_{false};
 
-  double fault_healthy_since_s_{-1.0};
   double phase_start_s_{0.0};
-  double scan_dir_{1.0};
-  double servo_lock_start_s_{-1.0};
-  double scan_idle_start_s_{-1.0};
-  double cargo_lost_since_s_{-1.0};
-  bool patrol_active_{false};
-  std::uint32_t patrol_slot_{0U};
-  std::uint32_t consecutive_roi_failures_{0U};
-  bool clear_fault_requested_{false};
   bool auto_start_consumed_{false};
-  bool latched_software_fault_{false};
-  bool realigning_half_{false};
 };
 
 }  // namespace omni_control_mission

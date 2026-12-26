@@ -5,7 +5,9 @@
 #include "camera/camera.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <stdexcept>
 #include <sstream>
 #include <thread>
 
@@ -86,6 +88,9 @@ bool UsbCamera::open()
       return false;
     }
     return true;
+  } catch (const std::invalid_argument & error) {
+    last_error_ = error.what();
+    return false;
   } catch (const cv::Exception & error) {
     // 解码、协商或探测异常按打开失败交回采集重试，不能让异常逃出工作线程终止进程。
     last_error_ = std::string("camera open failed: ") + error.what();
@@ -103,9 +108,23 @@ std::string vision_camera::gstreamerPipeline(const CameraConfig & config)
 {
   // 在解码和 VIC 转换前各保留一个最新缓冲。MJPEG 保留 I420，由采集端按全范围转 BGR。
   // MJPEG先组为完整边界再丢帧，避免队列先丢掉同一JPEG的部分载荷；不要照搬到H.264/H.265。
-  const bool mjpeg = config.fourcc == "MJPG" || config.fourcc == "JPEG";
+  if (config.device.empty() || std::any_of(config.device.begin(), config.device.end(),
+      [](unsigned char ch) {return std::isspace(ch) || std::iscntrl(ch) || ch == '"' || ch == '\\';}))
+  {
+    throw std::invalid_argument("invalid GStreamer camera device");
+  }
+  std::string fourcc = config.fourcc;
+  std::transform(fourcc.begin(), fourcc.end(), fourcc.begin(),
+    [](unsigned char ch) {return static_cast<char>(std::toupper(ch));});
+  if (fourcc.size() != 4 || !std::all_of(fourcc.begin(), fourcc.end(),
+      [](char ch) {return (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');}))
+  {
+    throw std::invalid_argument("invalid GStreamer camera fourcc");
+  }
+  const bool mjpeg = fourcc == "MJPG" || fourcc == "JPEG";
   std::ostringstream pipeline;
-  pipeline << "v4l2src name=rescue_camera_source device=" << config.device << " io-mode=2";
+  pipeline << "v4l2src name=rescue_camera_source device=" << '"' << config.device << '"'
+           << " io-mode=2";
   pipeline << (mjpeg ? " ! image/jpeg" : " ! video/x-raw");
   // 零表示由驱动协商；写成 width=0 或 framerate=0/1 会和 UVC 的固定格式冲突。
   if (config.width > 0) {pipeline << ",width=" << config.width;}
@@ -117,7 +136,7 @@ std::string vision_camera::gstreamerPipeline(const CameraConfig & config)
              << " ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"
              << " ! nvv4l2decoder mjpeg=1";
   } else {
-    pipeline << ",format=" << (config.fourcc == "YUYV" ? "YUY2" : config.fourcc);
+    pipeline << ",format=" << (fourcc == "YUYV" ? "YUY2" : fourcc);
   }
   pipeline << " ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"
            << " ! nvvidconv compute-hw=2";
@@ -137,11 +156,7 @@ std::string vision_camera::gstreamerPipeline(const CameraConfig & config)
              << " ! videoconvert n-threads=4 ! video/x-raw,format=BGR";
 #endif
   }
-  if (config.buffer_size > 0) {
-    pipeline << " ! appsink max-buffers=1 drop=true sync=false";
-  } else {
-    pipeline << " ! appsink sync=false";
-  }
+  pipeline << " ! appsink max-buffers=1 drop=true sync=false";
   return pipeline.str();
 }
 
@@ -209,6 +224,8 @@ bool UsbCamera::readFile(CameraFrame & out)
     }
     if (frame.channels() == 1) {
       cv::cvtColor(frame, frame, cv::COLOR_GRAY2BGR);
+    } else if (frame.channels() == 4) {
+      cv::cvtColor(frame, frame, cv::COLOR_BGRA2BGR);
     }
     if (config_.width > 0 && config_.height > 0 &&
       (frame.cols != config_.width || frame.rows != config_.height))
@@ -298,6 +315,11 @@ std::string UsbCamera::description() const
   }
   // GStreamer 尺寸来自已验证 sample 的 caps；帧率和格式仍明确是请求值。
   if (config_.backend == "gstreamer") {
+    if (!config_.pipeline.empty()) {
+      std::snprintf(buffer, sizeof(buffer), "custom GStreamer pipeline %dx%d",
+                    gstreamer_.size().width, gstreamer_.size().height);
+      return std::string(buffer);
+    }
     std::snprintf(buffer, sizeof(buffer), "%s (gstreamer/NVDEC) %dx%d @ %d fps, format %s",
                   config_.device.c_str(),
                   gstreamer_.size().width, gstreamer_.size().height, config_.fps,

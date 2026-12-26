@@ -12,11 +12,18 @@ find_library(ORT_LIB onnxruntime HINTS ${ORT_ROOT}/lib REQUIRED)
 
 set(vision ${CMAKE_CURRENT_SOURCE_DIR}/../../../Jetson/src/omni_perception/vision)
 add_executable(gazebo_vision main.cpp
-  ${vision}/node/seg_ros.cpp ${vision}/yolo/postprocess.cpp ${vision}/yolo/candidates.cpp
-  ${vision}/field/field.cpp ${vision}/field/color.cpp ${vision}/field/debug.cpp
-  ${vision}/field/opencv/morphology.cpp ${vision}/field/opencv/geometry.cpp
+  ${vision}/node/seg_ros_convert.cpp ${vision}/yolo/postprocess.cpp ${vision}/yolo/candidates.cpp
+  ${vision}/field/field.cpp
+  ${vision}/field/field_search.cpp
+  ${vision}/field/field_tracking.cpp ${vision}/field/color.cpp ${vision}/field/debug.cpp
+  ${vision}/field/opencv/morphology.cpp ${vision}/field/opencv/line_fit.cpp
+  ${vision}/field/opencv/outer_quad.cpp
+  ${vision}/field/opencv/inner_quad.cpp
   ${vision}/field/opencv/halves.cpp ${vision}/field/opencv/score.cpp
-  ${vision}/field/opencv/split.cpp)
+  ${vision}/field/opencv/split_measure.cpp
+  ${vision}/field/opencv/split_profile.cpp
+  ${vision}/field/opencv/split_lines.cpp
+  ${vision}/field/opencv/split_far_wall.cpp)
 target_compile_features(gazebo_vision PRIVATE cxx_std_17)
 target_include_directories(gazebo_vision PRIVATE ${vision} ${ORT_INCLUDE})
 ament_target_dependencies(gazebo_vision rclcpp sensor_msgs vision_msgs omni_interfaces)

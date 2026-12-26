@@ -39,7 +39,7 @@ cv::Point2f regionCenter(const cv::Point2f & a, const cv::Point2f & b, const cv:
 {
   const std::array<cv::Point2f, 4> points{a, b, c, d};
   double x = 0, y = 0;
-  if (!FieldGeometry::projectiveCenter(points, x, y)) {return {NAN, NAN};}
+  if (!field_geometry::projectiveCenter(points, x, y)) {return {NAN, NAN};}
   return {static_cast<float>(x), static_cast<float>(y)};
 }
 

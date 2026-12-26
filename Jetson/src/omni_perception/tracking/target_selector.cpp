@@ -1,6 +1,6 @@
 // Copyright 2026 li
 // SPDX-License-Identifier: Apache-2.0
-#include "tracking/selector.hpp"
+#include "tracking/target_selector.hpp"
 #include "omni_interfaces/common/core/cargo.hpp"
 
 #include <algorithm>
@@ -162,16 +162,17 @@ void TargetSelector::acceptDetection(const RecognitionDetection & detection, boo
   if (detection.id.empty()) {return;}
   const auto cargo_class = std::find_if(candidate_classes_.begin(), candidate_classes_.end(),
     [&class_id](const auto & item) {return item.id == class_id;});
-  if (cargo_class == candidate_classes_.end()) {return;}
+  const bool known = cargo_class != candidate_classes_.end();
   cargo_.push_back({detection.input_index, detection.id, forward, left,
-    std::abs(x - policy_.target_x), detection.hypothesis->score, cargo_class->points,
-    class_id == first_class_, class_id == orange_class_, selectable});
+    std::abs(x - policy_.target_x), detection.hypothesis->score, known ? cargo_class->points : 0.0,
+    class_id == first_class_, class_id == orange_class_, selectable && known, !known});
 }
 
 bool TargetSelector::blockedByBlue(const Candidate & candidate) const
 {
   // 大横差时先横移，再沿物块方向前进。检查夹口沿接近路径扫过的空间。
-  const double dx = candidate.forward - target_.forward + ingress_m_;
+  const double dx_servo = candidate.forward - target_.forward;
+  const double dx = dx_servo + ingress_m_;
   const double dy = candidate.left - target_.left;
   const auto & jaw = policy_.gripper;
   const auto & camera = policy_.camera;
@@ -189,12 +190,38 @@ bool TargetSelector::blockedByBlue(const Candidate & candidate) const
         return true;
       }
     }
-    if (dx <= 0.0 || blue.forward < jaw.x_min_m || blue.forward > dx + jaw.x_max_m) {
+    if (dx_servo > 0 && candidate.offset_x >= policy_.lateral_gate_norm) {
+      const bool lateral = blue.forward >= jaw.x_min_m && blue.forward <= jaw.x_max_m &&
+        blue.left >= std::min(0.0, dy) - jaw.half_width_m &&
+        blue.left <= std::max(0.0, dy) + jaw.half_width_m;
+      const bool longitudinal = blue.forward >= std::min(0.0, dx) + jaw.x_min_m &&
+        blue.forward <= std::max(0.0, dx) + jaw.x_max_m &&
+        std::abs(blue.left - dy) <= jaw.half_width_m;
+      if (lateral || longitudinal) {return true;}
       continue;
     }
-    const double progress = std::clamp((blue.forward - target_.forward) / dx, 0.0, 1.0);
-    const double lateral = candidate.offset_x >= policy_.lateral_gate_norm ? dy : progress * dy;
-    if (std::abs(blue.left - lateral) <= jaw.half_width_m) {return true;}
+    // 两个轴的接触时间区间必须在同一段行程内重叠。
+    double begin = 0.0;
+    double end = 1.0;
+    const auto intersects = [&](double position, double delta, double low, double high) {
+        if (std::abs(delta) < 1e-9) {return position >= low && position <= high;}
+        const double a = (position - high) / delta;
+        const double b = (position - low) / delta;
+        begin = std::max(begin, std::min(a, b));
+        end = std::min(end, std::max(a, b));
+        return begin <= end;
+      };
+    if (intersects(blue.forward, dx_servo, jaw.x_min_m, jaw.x_max_m) &&
+      intersects(blue.left, dy, -jaw.half_width_m, jaw.half_width_m))
+    {
+      return true;
+    }
+    // 伺服结束后单独前伸，不能抵消之前的后退行程。
+    if (std::abs(left) <= jaw.half_width_m &&
+      blue.forward >= dx_servo + jaw.x_min_m && blue.forward <= dx + jaw.x_max_m)
+    {
+      return true;
+    }
   }
   return false;
 }
@@ -222,7 +249,8 @@ std::optional<double> TargetSelector::pickupCost(const Candidate & candidate) co
       const double gap = std::hypot(other.forward - candidate.forward, other.left - candidate.left);
       overlap += std::max(0.0, 1.0 - gap / (2.0 * jaw.half_width_m));
     }
-    if (other.green) {++counts.green;}
+    if (other.unknown) {++counts.other;}
+    else if (other.green) {++counts.green;}
     else if (other.orange) {++counts.orange;}
     else {++counts.black;}
   }

@@ -1,4 +1,4 @@
-#include "tracking/tracking.hpp"
+#include "tracking/seg_tracker.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -37,6 +37,10 @@ RecognitionDetection detection(double x, const std::string & class_id = "2")
 void checkTrackAssociation()
 {
   SegTracker tracker(TrackerParameters::validated(.3, 3, 1, .3, 3, .2, true));
+  SegTracker exact(TrackerParameters::validated(.3, 3, 1, 1.0, 3, .2, true));
+  const auto initial = exact.update({detection(50)});
+  const auto repeated = exact.update({detection(50)});
+  assert(initial.size() == 1 && repeated.size() == 1 && initial[0].id == repeated[0].id);
   const auto first = tracker.update({detection(50), detection(200)});
   assert(first.size() == 2 && first[0].id != first[1].id);
   const auto reordered = tracker.update({detection(199), detection(51)});

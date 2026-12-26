@@ -1,4 +1,4 @@
-#include "yolo/yolo.hpp"
+#include "yolo/fast_segmentor.hpp"
 #include "yolo/cuda/nvmm_preprocess.hpp"
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
@@ -28,6 +28,9 @@ FastSegmentor::FastSegmentor(
 void FastSegmentor::configureOutputLayout(
   std::size_t class_count, std::optional<SegOutputLayout> declared_layout)
 {
+  if (getNumOutputNodes() != 2) {
+    throw std::invalid_argument("segmentation requires exactly two outputs");
+  }
   const auto & detections = getOutputShape(0);
   const auto & prototypes = getOutputShape(1);
   SegOutputLayout layout;
@@ -77,7 +80,11 @@ cv::Size FastSegmentor::inferNvmm(const void * nvmm, std::size_t host_output_cou
     inputShape_.width, inputShape_.height, stream_.get());
   try {
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaGraphLaunch(graphExec_, stream_.get()));
+    if (graphCaptured_) {
+      CUDA_CHECK(cudaGraphLaunch(graphExec_, stream_.get()));
+    } else {
+      ::vision::requireBackendSubmission(context_->enqueueV3(stream_.get()), "DLA inference");
+    }
     for (std::size_t i = 0; i < std::min(host_output_count, outputTensors_.size()); ++i) {
       auto & out = outputTensors_[i];
       CUDA_CHECK(cudaMemcpyAsync(out.hostBuf.data(), out.deviceBuf.data(), out.bytes,

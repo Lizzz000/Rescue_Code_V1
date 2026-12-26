@@ -30,3 +30,5 @@ bool seg_active
 bool field_active
 # 当前实现只有一个推理工作线程，因此串行推理标志恒为 true。
 bool serial_inference
+# 工作线程失败时记录首个异常，正常运行时为空。
+string failure_message

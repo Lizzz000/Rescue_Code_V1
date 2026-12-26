@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 #include "yolo/postprocess.hpp"
 
-namespace yolo_detail
+namespace vision::detail
 {
 /// 当前主机输出中的候选；掩膜系数只借用，不进入跨线程结果。
 struct Candidate
@@ -26,4 +26,4 @@ private:
   std::vector<std::size_t> order_;
   std::vector<Candidate> kept_;
 };
-}  // namespace yolo_detail
+}  // namespace vision::detail

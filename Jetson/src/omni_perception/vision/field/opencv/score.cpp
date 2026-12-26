@@ -5,13 +5,13 @@
 #include <cmath>
 #include <cstdint>
 
-// 候选评分与准入。几何拟合在 geometry.cpp，鸟瞰黑带检测在 split.cpp。
+// 候选评分与准入。几何拟合在 outer_quad.cpp，鸟瞰黑带检测在 split_measure.cpp。
 
 // ---- 候选证据、评分与准入 ----
 // 边支持度、内部网格、外侧风险、几何与时序共同形成 CandidateScore；
 // 硬门槛先决定资格，加权总分再用于排序。搜索、回退与切换共用准入判定。
 
-namespace field_detail {
+namespace vision_field::detail {
 
 // 阶段: 证据与评分 —— 分项硬门槛决定能否准入，total 负责加权排序并另有总分下限。
 // 多特征评分同时保留边、颜色、几何和时序证据。
@@ -202,9 +202,10 @@ double redInsideGrid(
       const int x = cvRound(image[k].x), y = cvRound(image[k].y);
       if (x < 0 || y < 0 || x >= red.cols || y >= red.rows) {continue;}
       ++cell_total;
-      if (red.at<uchar>(y, x) || supported_colour(x, y)) {
+      const float visible = visible_end[first_column + (k - cell) % kSub];
+      if (visible > 0 && (red.at<uchar>(y, x) || supported_colour(x, y))) {
         ++cell_hit;
-        hit += visible_end[first_column + (k - cell) % kSub];
+        hit += visible;
       }
     }
     total += cell_total;
@@ -335,7 +336,7 @@ void finalizeScore(CandidateScore & sc, const FieldConfig & cfg)
 {
   sc.total = cfg.w_purple * sc.purple +
     cfg.w_temporal * sc.temporal +
-    cfg.w_red_inside * sc.red_inside +
+    cfg.w_red_inside * sc.interior_inside +
     cfg.w_red_outside * (1.0 - sc.red_outside) +
     cfg.w_geometry * sc.geometry;
 }
@@ -347,7 +348,7 @@ std::string rejectCandidate(
 {
   if (sc.crosses_interior) {return "缺少紫边证据的外框切过内部颜色";}
   if (sc.purple < cfg.min_purple_score) {return "紫框边证据不足";}
-  if (sc.red_inside < cfg.red_inside_min) {
+  if (sc.interior_inside < cfg.red_inside_min) {
     return cfg.use_blue_interior ? "内部蓝色不足" : "内部红色不足";
   }
   if (sc.cells_red < cfg.red_cells_min) {
@@ -367,4 +368,4 @@ std::string rejectCandidate(
   return std::string();
 }
 
-}  // namespace field_detail
+}  // namespace vision_field::detail

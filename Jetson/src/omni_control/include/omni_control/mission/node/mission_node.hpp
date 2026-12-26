@@ -18,7 +18,9 @@
 #include "omni_interfaces/srv/gripper_command.hpp"
 #include "omni_interfaces/srv/mission_control.hpp"
 #include "omni_interfaces/srv/set_drive_mode.hpp"
-#include "omni_control/mission/fsm/mission_fsm.hpp"
+#include "omni_control/mission/node/mission_params.hpp"
+#include "omni_control/mission/node/gripper_bridge.hpp"
+#include "omni_control/mission/node/odom_reset_monitor.hpp"
 #include "omni_control/mission/fsm/transport_feedback.hpp"
 #include "omni_control/mission/vision/observation_window.hpp"
 
@@ -33,7 +35,7 @@ public:
     rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
 
   explicit MissionNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
-  ~MissionNode() override = default;
+  ~MissionNode() override;
 
   CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override;
   CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override;
@@ -43,53 +45,41 @@ public:
 
 private:
   double monotonicNowSeconds() const;  // 返回单调时钟秒数（兼容仿真时间）
+  void createInterfaces();
   void onStepTimer();  // 50 Hz 状态机步进与指令下发
   void publishStatus(const std::string & detail);  // 发布任务状态摘要
   void publishZeroTwist();  // 发布零速度指令
   void stopResidualMotion();  // 状态切换或停机时清除残留运动
   void releaseResources();  // 释放发布/订阅/服务客户端资源
 
+  MissionNodeParams params_;
   omni_control_mission::OmniMissionStateMachine fsm_;
   omni_control_mission::MissionInput input_{};
   omni_control_mission::TransportFeedback feedback_;
   bool use_sim_time_{false};
   std::chrono::steady_clock::time_point steady_epoch_{std::chrono::steady_clock::now()};
-  int image_width_{1920};
-  int image_height_{1080};
-  rescue::CameraProjection camera_{};
-  double gripper_open_deg_{0.0};
-  double gripper_close_deg_{-50.0};
-  std::uint16_t gripper_timeout_ms_{1500U};
   double last_telemetry_rx_s_{-1.0};
   omni_control_mission::ObservationWindow target_window_;
   omni_control_mission::ObservationWindow field_window_;
   omni_control_mission::ObservationWindow detections_window_;
   std::optional<recognition::TaskSession> vision_session_;
   std::string last_requested_vision_task_;
-  std::string departure_zone_{"left_red"};
   double last_vision_req_s_{-1.0};
   double last_clear_wd_req_s_{-1.0};
   std::uint8_t last_drive_mode_{255U};
   std::uint8_t chassis_drive_mode_{255U};
   double last_drive_mode_req_s_{-1.0};
-  std::uint32_t dispatched_gripper_seq_{0U};
-  std::uint32_t inflight_gripper_seq_{0U};
-  std::uint32_t active_gripper_req_id_{0U};
-  std::uint32_t last_tlm_gripper_req_id_{0U};
-  std::uint8_t last_tlm_gripper_ack_status_{0U};
-  std::uint32_t last_stm32_stamp_ms_{0U};
-  bool has_stm32_stamp_{false};
-  double last_raw_x_m_{0.0};
-  double last_raw_y_m_{0.0};
-  bool has_raw_pose_{false};
-  double last_pose_rx_s_{-1.0};
-  bool pending_odom_reset_{false};
-  double last_status_pub_s_{-1.0};
-  std::uint8_t last_pub_state_{255U};
-  std::string last_pub_detail_;
-  std::uint32_t last_pub_delivered_{0U};
-  bool last_pub_holding_{false};
-  std::string last_pub_vision_task_;
+  omni_control_mission::GripperBridge gripper_;
+  omni_control_mission::OdomResetMonitor odom_;
+  struct StatusPublishCache
+  {
+    double last_status_pub_s{-1.0};
+    std::uint8_t last_pub_state{255U};
+    std::string last_pub_detail;
+    std::uint32_t last_pub_delivered{0U};
+    bool last_pub_holding{false};
+    std::string last_pub_vision_task;
+  } status_cache_;
   bool was_moving_{false};
 
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::Twist>::SharedPtr autonomy_pub_;

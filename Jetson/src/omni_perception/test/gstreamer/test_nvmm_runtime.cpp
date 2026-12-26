@@ -1,5 +1,6 @@
 // 替换设备和推理后端，使用生产采集、推理、发布线程和阶段闸门。
 #include "runtime/detect_runtime.hpp"
+#include "yolo/backend_error.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -10,6 +11,7 @@
 using namespace std::chrono_literals;
 namespace {
 std::atomic<int> reads{0}, issued{0}, surfaces{0}, copies{0}, closed{0};
+std::atomic<bool> fail_seg{false};
 std::atomic<bool> sync_failed{false}, disconnected{false};
 
 void require(bool ok, const char * message)
@@ -85,6 +87,7 @@ std::unique_ptr<Detector> Detector::create(
 cv::Size Detector::segInput() const {return {};}
 SegRun Detector::segment(const void * surface, bool mask) const
 {
+  if (fail_seg) {throw vision::BackendError("test inference failure");}
   SegRun result;
   const int index = *static_cast<const int *>(surface);
   result.detections.emplace_back().class_id = index;
@@ -100,6 +103,13 @@ FieldResult Detector::field(const cv::Mat & image)
 
 int main()
 try {
+  WorkerGroup workers;
+  workers.start({[] {throw 42;}}, [] {});
+  waitFor([&] {return workers.hasFailure();}, "未捕获非标准异常");
+  workers.stop([] {});
+  require(!workers.isRunning() && workers.failureMessage() == "unknown detector worker failure",
+    "非标准异常的故障信息丢失");
+
   std::atomic<bool> raw{true}, preview{false}, processed{false};
   std::atomic<int> preview_checks{0}, published{0}, images{0}, previews{0}, fields{0}, errors{0};
   std::atomic<int> raw_images{0};
@@ -182,8 +192,12 @@ try {
   require(closed == 1, "重连没有先关闭旧相机");
   runtime.setTask(1);
   segment();
+  fail_seg = true;
+  ++issued;
+  waitFor([&] {return runtime.hasFailed();}, "未锁存推理故障");
   runtime.stop();
-  runtime.rethrowIfFailed();
+  require(!runtime.isRunning() && runtime.failureMessage() == "test inference failure",
+    "停机后丢失故障信息");
   require(closed == 2 && surfaces == 0, "停机没有回收相机和全部表面");
   return 0;
 } catch (const std::exception & error) {

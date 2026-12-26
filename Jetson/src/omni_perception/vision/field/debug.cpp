@@ -24,12 +24,10 @@
 #include <arm_neon.h>
 #endif
 
-using namespace field_detail;
 
 // 调试图输出：drawDebug() 叠加四边形、被拒候选与状态文字；asciiReason() 把中文原因压成 putText 能画的 ASCII 短标签。
-// 新增叠加元素或调试图尺寸 -> drawDebug()；新增拒绝原因 -> field_algorithms.cpp 的 rejectCandidate() 文案与 asciiReason() 映射表。
 
-namespace field_detail {
+namespace vision_field::detail {
 
 // 中文原因 -> 短 ASCII 标签。cv::putText 画不了中文 (会变成方块/问号),
 // 所以调试图里统一用 ASCII; 控制台输出仍然保留中文。
@@ -53,6 +51,29 @@ std::string asciiReason(const std::string & r)
     {"四条边都没有足够像素", "no-edge-pixels"},
     {"未检测到紫框", "no-field"},
     {"黑带位置离中心太远", "black-off-center"},
+    {"拟合角点交叉或退化", "invalid-quad"},
+    {"实测角点与轮廓不一致", "corner-mismatch"},
+    {"地面被画面边缘裁断", "ground-clipped"},
+    {"候选与预测差太多", "pending-switch"},
+    {"场地单应矩阵不可逆", "singular-transform"},
+    {"本帧测得半区围边", "visible-half"},
+    {"近墙出画", "near-wall-clipped"},
+    {"黑带证据不足", "whole-only"},
+    {"整区和半区均缺少闭合证据", "no-closed-region"},
+    {"拟合失败", "fit-failed"},
+    {"缺少紫边证据的外框切过内部颜色", "outer-cuts-floor"},
+    {"没有可测的内沿", "no-inner-edge"},
+    {"对边近似平行", "parallel-lines"},
+    {"边整侧出画", "edge-outside"},
+    {"空帧", "empty-frame"},
+    {"外沿凸包不足四点", "short-hull"},
+    {"面积过小", "small-area"},
+    {"非凸/自交", "non-convex"},
+    {"边长退化", "short-edge"},
+    {"近边短于远边", "reversed-perspective"},
+    {"上下边长度比异常", "horizontal-ratio"},
+    {"左右边长度比异常", "vertical-ratio"},
+    {"长宽比偏差大", "aspect-error"},
   };
   if (r.empty()) {return "";}
   for (const auto & m : kMap) {
@@ -71,16 +92,18 @@ std::string asciiReason(const std::string & r)
     }
   }
   while (!out.empty() && out.back() == ' ') {out.pop_back();}
-  return out.empty() ? std::string("rejected") : out;
+  return out.find_first_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") ==
+    std::string::npos ? "rejected" : out;
 }
 
-}  // namespace field_detail
+}  // namespace vision_field::detail
 
-using namespace field_detail;
+using namespace vision_field::detail;
 
 // 阶段: 调试输出 —— 上联原图叠加四边形与被拒候选，下联鸟瞰图叠加分区线；中文原因转 ASCII 短标签（putText 画不了中文）。
 cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
 {
+  if (small.empty()) {return {};}
   cv::Mat vis = small.clone();
     // 被拒绝的候选用橙色细线画出来 (排查"为什么这帧没输出"最直观)
   if (!res.committed && res.candidate_corners.size() == 4) {
@@ -93,7 +116,7 @@ cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
     cv::polylines(vis, pts, &n, 1, true, cv::Scalar(0, 140, 255), 1);
     char tag[128];
     std::snprintf(tag, sizeof(tag), "rejected: meas=%d p=%.2f in=%.2f out=%.2f",
-                          res.measured_edges, res.score.purple, res.score.red_inside,
+                          res.measured_edges, res.score.purple, res.score.interior_inside,
       res.score.red_outside);
     cv::putText(vis, tag, {6, 44}, cv::FONT_HERSHEY_SIMPLEX, 0.4,
                         cv::Scalar(0, 140, 255), 1, cv::LINE_AA);
@@ -116,7 +139,10 @@ cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
   if (res.outline.size() == 4) {
     std::vector<cv::Point> outline;
     for (const auto & p : res.outline) {outline.emplace_back(cvRound(p.x), cvRound(p.y));}
-    cv::polylines(vis, outline, true, cv::Scalar(255, 200, 0), 1);
+    cv::polylines(vis, outline, true, cv::Scalar(255, 0, 255), 1);
+  }
+  if (res.split_line.size() == 2) {
+    cv::line(vis, res.split_line[0], res.split_line[1], cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
   }
   const auto draw_region = [&](const std::vector<cv::Point2f> & region, const cv::Scalar & color) {
       if (region.size() != 4) {return;}
@@ -132,10 +158,11 @@ cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
                   res.split_conf, res.red_ratio, res.approx_field_h_px);
   cv::putText(vis, buf, {6, 16}, cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(255, 255, 255), 1,
     cv::LINE_AA);
-  const std::string why = asciiReason(res.reason);
+  const bool accepted = res.ok && res.committed;
+  const auto why = accepted ? res.quality : asciiReason(res.reason);
   if (!why.empty()) {
     cv::putText(vis, why.substr(0, 60), {6, 30}, cv::FONT_HERSHEY_SIMPLEX, 0.38,
-                    cv::Scalar(0, 0, 255), 1, cv::LINE_AA);
+                    accepted ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255), 1, cv::LINE_AA);
   }
   if (!res.bev.empty()) {
     cv::Mat bev = res.bev.clone();
@@ -157,9 +184,6 @@ cv::Mat drawDebug(const cv::Mat & small, const FieldResult & res)
   return vis;
 }
 
-#include <cmath>
-#include <cstdio>
-#include <stdexcept>
 
 // 参数范围校验：越界或非有限值一律抛 std::invalid_argument，调用方在启动阶段整包拒绝。
 void validateFieldConfig(const FieldConfig & c)
@@ -240,14 +264,14 @@ void validateFieldConfig(const FieldConfig & c)
   FRACTION(fast_switch_red_inside); FRACTION(fast_switch_red_outside);
 #undef FRACTION
   sector(c.purple_hue_lo_deg, c.purple_hue_hi_deg, "purple hue sector");
-  range(c.purple_chroma_ratio_min, 0, field_detail::kMaxChromaRatio, "purple_chroma_ratio_min");
+  range(c.purple_chroma_ratio_min, 0, vision_field::detail::kMaxChromaRatio, "purple_chroma_ratio_min");
   range(c.purple_L_min, 0, 100, "purple_L_min");
   range(c.purple_L_max, c.purple_L_min, 100, "purple_L_max");
   sector(c.red_hue_lo_deg, c.red_hue_hi_deg, "red hue sector");
-  range(c.red_chroma_ratio_min, 0, field_detail::kMaxChromaRatio, "red_chroma_ratio_min");
+  range(c.red_chroma_ratio_min, 0, vision_field::detail::kMaxChromaRatio, "red_chroma_ratio_min");
   range(c.red_L_min, 0, 100, "red_L_min");
   sector(c.blue_hue_lo_deg, c.blue_hue_hi_deg, "blue hue sector");
-  range(c.blue_chroma_ratio_min, 0, field_detail::kMaxChromaRatio, "blue_chroma_ratio_min");
+  range(c.blue_chroma_ratio_min, 0, vision_field::detail::kMaxChromaRatio, "blue_chroma_ratio_min");
   range(c.blue_L_min, 0, 100, "blue_L_min");
   range(c.interior_open_ksize, 1, 15, "interior_open_ksize");
   if (c.interior_open_ksize % 2 == 0) {

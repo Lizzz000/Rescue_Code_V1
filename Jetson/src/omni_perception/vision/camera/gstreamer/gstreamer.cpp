@@ -151,22 +151,26 @@ struct GstreamerCapture::Impl {
       [](gpointer data) {delete static_cast<TerminalMessage *>(data);});
     gst_bus_set_flushing(bus, false);
     gst_app_sink_set_emit_signals(sink, false);
-    gst_app_sink_set_drop(sink, true);
-    gst_app_sink_set_max_buffers(sink, 1);
+
     gst_app_sink_set_wait_on_eos(sink, false);
     // READY opens this v4l2src instance. Its descriptor stays owned by the pipeline.
-    gint camera_fd = -1;
-    if (!controls.empty()) {
-      if (gst_element_set_state(pipeline, GST_STATE_READY) == GST_STATE_CHANGE_FAILURE) {
-        if (!terminalError()) {error = "cannot open the camera to restore its V4L2 controls";}
-        return false;
-      }
+    const auto cameraFd = [this]() {
+      gint camera_fd = -1;
       auto * source = gst_bin_get_by_name(GST_BIN(pipeline), "rescue_camera_source");
       if (source) {
         g_object_get(source, "device-fd", &camera_fd, nullptr);
         gst_object_unref(source);
       }
-      if (camera_fd < 0) {error = "camera did not expose an open V4L2 descriptor"; return false;}
+      if (camera_fd < 0) {error = "camera did not expose an open V4L2 descriptor";}
+      return camera_fd;
+    };
+    if (!controls.empty()) {
+      if (gst_element_set_state(pipeline, GST_STATE_READY) == GST_STATE_CHANGE_FAILURE) {
+        if (!terminalError()) {error = "cannot open the camera to restore its V4L2 controls";}
+        return false;
+      }
+      const gint camera_fd = cameraFd();
+      if (camera_fd < 0) {return false;}
       if (!cameraControls(camera_fd, controls, ControlOperation::Apply, error)) {return false;}
     }
     if (cancelled.load(std::memory_order_relaxed)) {error = "GStreamer capture cancelled"; return false;}
@@ -179,7 +183,10 @@ struct GstreamerCapture::Impl {
       return false;
     }
     if (!poll(primed, primed_at, cancelled, deadline, primed_nvmm)) {return false;}
+    if (terminalError()) {return false;}
     if (controls.empty()) {return true;}
+    const gint camera_fd = cameraFd();
+    if (camera_fd < 0) {return false;}
     // 协商后回读控件；回读期间发生的终止也使预取帧失效。
     return cameraControls(camera_fd, controls, ControlOperation::Verify, error) && !terminalError();
   }

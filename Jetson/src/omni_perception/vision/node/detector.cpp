@@ -3,8 +3,9 @@
 #include "node/detector.hpp"
 
 #include "field/cuda/evidence.hpp"
+#include "yolo/backend_error.hpp"
 #include "yolo/engine/engine.hpp"
-#include "yolo/yolo.hpp"
+#include "yolo/fast_segmentor.hpp"
 
 #include <chrono>
 #include <exception>
@@ -55,8 +56,8 @@ std::unique_ptr<Detector> Detector::create(
   detector->config_ = config;
   if (wants_field) {
     try {
-      detector->field_locator_.emplace(config.field, field_detail::makeCudaEvidence());
-    } catch (const field_detail::CudaEvidenceError & e) {
+      detector->field_locator_.emplace(config.field, vision_field::detail::makeCudaEvidence());
+    } catch (const vision_field::detail::CudaEvidenceError & e) {
       error = std::string("failed to initialize field CUDA evidence: ") + e.what();
       return nullptr;
     }
@@ -74,14 +75,14 @@ std::unique_ptr<Detector> Detector::create(
       error = "production segmentation requires a prebuilt .trt/.engine file";
       return nullptr;
     }
-    // 与实际适配器共用固定上游的类别读取规则，避免预检与解码各自猜测布局。
-    const auto class_count = yolos::utils::getClassNames(config.seg_labels).size();
-    if (!checkTensorRTRuntime(error) ||
-      !verifyEngineFileForClasses(config.seg_model, error, class_count, config.dla_core)) {
-      return nullptr;
-    }
-    if (cancelled()) {return nullptr;}
     try {
+      // 与实际适配器共用固定上游的类别读取规则，避免预检与解码各自猜测布局。
+      const auto class_count = yolos::utils::getClassNames(config.seg_labels).size();
+      if (!checkTensorRTRuntime(error) ||
+        !verifyEngineFileForClasses(config.seg_model, error, class_count, config.dla_core)) {
+        return nullptr;
+      }
+      if (cancelled()) {return nullptr;}
       detector->segmentor_ = std::make_unique<FastSegmentor>(
         config.seg_model, config.seg_labels, config.dla_core);
     } catch (const std::exception & e) {
@@ -151,7 +152,7 @@ FieldResult Detector::field(const cv::Mat & image)
 {
   try {
     return field_locator_ ? field_locator_->update(image) : FieldResult();
-  } catch (const field_detail::CudaEvidenceError & e) {
+  } catch (const vision_field::detail::CudaEvidenceError & e) {
     throw vision::BackendError(e.what());
   }
 }

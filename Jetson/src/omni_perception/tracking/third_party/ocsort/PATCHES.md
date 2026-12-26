@@ -45,3 +45,12 @@ Existing local behavior retained: independent instances share the atomic identit
 source, empty frames age tracks, observation history is bounded to the required
 velocity/gap window, collapsed predictions are discarded consistently, confidence
 threshold equality is accepted, and unique IoU matches skip direction cost work.
+
+## Continuous observations and assignment
+
+- Count the initial detection as the first hit. The Jetson adapter skips the per-class warm-up exception.
+- Replay only missing observations during Kalman recovery. The current measurement is applied once by update().
+- Use the confidence sentinel for the last observation, including boxes with negative coordinates.
+- Own LAPJV buffers with vectors and return both assignments for square and extended matrices.
+- In `OCSort.cpp` use `maxCoeff() < iou_threshold` in `lapMatch` so the early
+  exit agrees with the inclusive match check, including exact IoU 1.

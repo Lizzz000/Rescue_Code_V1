@@ -1,6 +1,6 @@
-#include "node/latest_slot.hpp"
-#include "node/stage_gate.hpp"
-#include "node/worker_group.hpp"
+#include "runtime/latest_slot.hpp"
+#include "runtime/stage_gate.hpp"
+#include "runtime/worker_group.hpp"
 #include "runtime/nvmm_lifetime.hpp"
 #include "runtime/runtime_log.hpp"
 

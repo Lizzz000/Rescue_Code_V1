@@ -28,7 +28,7 @@
         // next counter value exactly once and IDs are never handed out twice.
         id = KalmanBoxTracker::count.fetch_add(1);
         hits = 0;
-        hit_streak = 0;
+        hit_streak = 1;
         age = 0;
         conf = bbox(4);
         cls = cls_;
@@ -41,7 +41,7 @@
         if (bbox_ != nullptr) {
             conf = (*bbox_)[4];
             cls = cls_;
-            if (int(last_observation.sum()) >= 0) {
+            if (last_observation(4) >= 0.0f) {
                 Eigen::VectorXf previous_box_tmp;
                 for (int i = 0; i < delta_t; ++i) {
                     int dt = delta_t - i;

@@ -30,8 +30,8 @@ find_package(Threads REQUIRED)
 add_subdirectory(tracking/third_party/ocsort)
 
 add_library(track_core STATIC
-  tracking/tracking.cpp
-  tracking/selector.cpp
+  tracking/seg_tracker.cpp
+  tracking/target_selector.cpp
 )
 target_include_directories(track_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(track_core PUBLIC cxx_std_17)
@@ -42,7 +42,7 @@ target_link_libraries(track_core ocsort_core)
 
 add_library(target_tracker_obj OBJECT
   tracking/node/target_tracker_node.cpp
-  tracking/node/track_ros_conversion.cpp
+  tracking/node/track_ros_convert.cpp
 )
 target_include_directories(target_tracker_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(target_tracker_obj PUBLIC cxx_std_17)
@@ -63,10 +63,14 @@ elseif(OMNI_ENABLE_VISION STREQUAL "AUTO")
   if(PkgConfig_FOUND AND CUDAToolkit_FOUND AND OpenCV_FOUND)
     pkg_check_modules(_GST_APP QUIET gstreamer-app-1.0)
     pkg_check_modules(_GST_VIDEO QUIET gstreamer-video-1.0)
-    if(_GST_APP_FOUND AND _GST_VIDEO_FOUND)
+    include(vision/cmake/vision_dependencies.cmake)
+    if(_GST_APP_FOUND AND _GST_VIDEO_FOUND AND TENSORRT_INCLUDE_DIR AND NVINFER_LIB
+        AND NVONNXPARSER_LIB AND NVBUFSURFACE_INCLUDE_DIR AND NVBUFSURFACE_LIB AND EGL_LIB)
       set(_BUILD_VISION ON)
     endif()
   endif()
+elseif(NOT OMNI_ENABLE_VISION STREQUAL "OFF")
+  message(FATAL_ERROR "OMNI_ENABLE_VISION must be AUTO, ON or OFF")
 endif()
 
 if(_BUILD_VISION)
@@ -119,11 +123,12 @@ if(_BUILD_VISION)
   rclcpp_components_register_nodes(omni_perception_components "omni_perception::DetectNode")
   install(TARGETS vision_engine_build DESTINATION lib/${PROJECT_NAME})
   install(FILES vision/camera/neon/LICENSE-OpenCV.txt DESTINATION share/${PROJECT_NAME}/licenses)
-  install(DIRECTORY vision/models DESTINATION share/${PROJECT_NAME})
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../models/seg.fp16.trt"
     DESTINATION share/${PROJECT_NAME}/models OPTIONAL)
 endif()
 
+# 即使只编译 CPU 跟踪器，预检也需要读取已安装的类别表。
+install(DIRECTORY vision/models DESTINATION share/${PROJECT_NAME})
 install(TARGETS perception_node DESTINATION lib/${PROJECT_NAME})
 install(TARGETS omni_perception_components
   ARCHIVE DESTINATION lib

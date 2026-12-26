@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PC/板端不经 colcon 直接编译并运行安全区测试；需要 g++ 与 OpenCV（pkg-config opencv4）。
-# 用法：run.sh [all|matrix|sequence|replay|colour|centers|truth|split|geometry|regions|corners] [测试参数...]
+# 用法：run.sh [all|matrix|sequence|replay|color|centers|truth|split|geometry|regions|corners] [测试参数...]
 # corners 只需 g++，不需要 OpenCV、Python 或生成配置。
 # 产物放在 ${TMPDIR:-/tmp}/gc_rescue_field_tests；退出码 77 表示跳过（回放无数据）。
 set -eo pipefail
@@ -41,11 +41,11 @@ ar rcs "$out/libvision_field.a" "${objects[@]}"
 
 build() {
   extra=()
-  if [ "$1" = colour ]; then extra+=("$here/../host/test_colour.cpp"); fi
+  if [ "$1" = color ]; then extra+=("$here/../host/test_color.cpp"); fi
   "$cxx" "${flags[@]}" "$here/test_field_$1.cpp" "${extra[@]}" "$out/libvision_field.a" "${libs[@]}" -o "$out/test_field_$1"
 }
 
-for name in matrix sequence replay colour centers truth split geometry regions; do
+for name in matrix sequence replay color centers truth split geometry regions; do
   [ "$which" = all ] || [ "$which" = "$name" ] || continue
   build "$name"
   start=$(date +%s%3N)

@@ -13,6 +13,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -172,6 +173,8 @@ struct Mp4Writer::Impl {
 
   void initialize(const std::filesystem::path& path, int w, int h, int rate) {
     // 采集入口检查接收参数，此处核对 FFmpeg 的缓冲尺寸限制。
+    if (rate <= 0 || w <= 0 || h <= 0 || w % 2 || h % 2)
+      throw std::invalid_argument("MP4 requires positive fps and positive even dimensions");
     check(av_image_check_size(w, h, 0, nullptr), "validate image size");
     width = w; height = h; fps = rate;
     last_duration = std::max<std::int64_t>(1, av_rescale_q(1, AVRational{1, fps}, microseconds));
@@ -219,6 +222,8 @@ struct Mp4Writer::Impl {
   }
 
   void decode_and_convert(const Frame& frame) {
+    if (frame.jpeg.empty() || frame.jpeg.size() > static_cast<std::size_t>(INT_MAX))
+      throw BadJpeg("empty or oversized JPEG");
     avcodec_flush_buffers(decoder);
     av_frame_unref(decoded); av_packet_unref(input);
     check(av_new_packet(input, static_cast<int>(frame.jpeg.size())), "allocate JPEG packet");
@@ -270,8 +275,9 @@ struct Mp4Writer::Impl {
     pending->duration = duration;
     av_packet_rescale_ts(pending, encoder->time_base, stream->time_base);
     pending->stream_index = stream->index;
-    check(av_interleaved_write_frame(format, pending), "mux H264 packet");
+    const int rc = av_interleaved_write_frame(format, pending);
     av_packet_unref(pending);
+    check(rc, "mux H264 packet");
     flush_io();  // 及时送出已完成片段；不承诺断电持久性。
   }
 
@@ -305,7 +311,9 @@ struct Mp4Writer::Impl {
     const auto pts = static_cast<std::int64_t>(elapsed_us);
     if (count && pts <= last_pts)
       throw std::invalid_argument("capture_ns must advance by at least 1 us");
-    decode_and_convert(frame);
+    try { decode_and_convert(frame); }
+    catch (const BadJpeg&) { throw; }
+    catch (...) { failure = std::current_exception(); throw; }
     if (!count) source = frame.source_id;
     const bool key = !count || pts - last_key_pts >= microseconds.den;
     yuv->pts = pts;
@@ -330,7 +338,7 @@ struct Mp4Writer::Impl {
       return;
     }
     std::exception_ptr drain_failure;
-    try {
+    if (!failure) try {
       check(avcodec_send_frame(encoder, nullptr), "flush H264 encoder");
       drain_encoder(true);
       // 末帧沿用最后一次实际间隔；只有单帧录制才用标称帧率确定持续时间。

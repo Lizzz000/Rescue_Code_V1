@@ -18,8 +18,8 @@ int main()
     const std::array<cv::Point2f, 4> right{
       split_far, truth.corners[1], truth.corners[2], split_near};
     double lx = 0, ly = 0, rx = 0, ry = 0;
-    CHECK(FieldGeometry::projectiveCenter(left, lx, ly));
-    CHECK(FieldGeometry::projectiveCenter(right, rx, ry));
+    CHECK(field_geometry::projectiveCenter(left, lx, ly));
+    CHECK(field_geometry::projectiveCenter(right, rx, ry));
     CHECK(std::hypot(lx - truth.left_center.x, ly - truth.left_center.y) < 1e-3);
     CHECK(std::hypot(rx - truth.right_center.x, ry - truth.right_center.y) < 1e-3);
   }

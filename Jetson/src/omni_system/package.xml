@@ -16,6 +16,8 @@
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>lifecycle_msgs</exec_depend>
   <exec_depend>omni_interfaces</exec_depend>
+  <exec_depend>omni_control</exec_depend>
+  <exec_depend>omni_perception</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>xacro</exec_depend>
   <exec_depend>launch</exec_depend>

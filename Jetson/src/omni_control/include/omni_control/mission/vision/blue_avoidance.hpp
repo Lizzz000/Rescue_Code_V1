@@ -136,9 +136,12 @@ inline BlueDetour planBlueDetour(
       if (i == nearest_idx) {
         continue;
       }
-      if (obstacles[i].along <= conflict_along_limit &&
-        std::fabs(obstacles[i].lateral - via_lat) < clearance_m - 1e-9)
-      {
+      const auto & obstacle = obstacles[i];
+      const bool crosses_step = std::fabs(obstacle.along) < clearance_m &&
+        obstacle.lateral >= std::min(0.0, via_lat) && obstacle.lateral <= std::max(0.0, via_lat);
+      const bool crosses_pass = obstacle.along <= conflict_along_limit &&
+        std::fabs(obstacle.lateral - via_lat) < clearance_m - 1e-9;
+      if (crosses_step || crosses_pass) {
         ++conflicts;
       }
     }
@@ -149,7 +152,7 @@ inline BlueDetour planBlueDetour(
   auto chosen = evaluate_side(side);
   const auto alt = evaluate_side(-side);
   if ((!chosen.inside && alt.inside) ||
-    (chosen.inside && alt.inside && alt.conflicts < chosen.conflicts))
+    (chosen.inside == alt.inside && alt.conflicts < chosen.conflicts))
   {
     chosen = alt;
   }

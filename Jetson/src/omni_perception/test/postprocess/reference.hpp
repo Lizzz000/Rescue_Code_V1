@@ -28,6 +28,7 @@ inline std::vector<SegDetection> run(
   const cv::Size small(std::max(1, (in.image_size.width + scale - 1) / scale),
     std::max(1, (in.image_size.height + scale - 1) / scale));
   if (opt.want_label_mask) {labels = cv::Mat::zeros(small, CV_8U);}
+  if (opt.max_detections <= 0) {return {};}
   std::vector<Item> items;
   for (std::size_t r = 0; r < in.rows; ++r) {
     Item item{};
@@ -88,7 +89,7 @@ inline std::vector<SegDetection> run(
       }
     }
     if (!suppress) {kept.push_back(item);}
-    if (kept.size() >= std::size_t(std::max(1, opt.max_detections))) {break;}
+    if (kept.size() >= std::size_t(opt.max_detections)) {break;}
   }
   std::vector<SegDetection> results;
   for (const auto & item : kept) {
@@ -96,11 +97,8 @@ inline std::vector<SegDetection> run(
       std::size_t(item.cls) < names.size() ? names[item.cls] : "", {}});
   }
   if (opt.max_masks <= 0 || (!opt.want_label_mask && !opt.want_instance_masks) || kept.empty()) {return results;}
-  const float gain = std::min(float(in.input_size.height) / in.image_size.height,
-    float(in.input_size.width) / in.image_size.width);
-  const float px = (in.input_size.width - int(std::round(in.image_size.width * gain))) / 2.f;
-  const float py = (in.input_size.height - int(std::round(in.image_size.height * gain))) / 2.f;
-  const int pad_left = int(std::round(px - .1f)), pad_top = int(std::round(py - .1f));
+  const float px = in.pad_x;
+  const float py = in.pad_y;
   const cv::Mat prototypes(in.prototype_count, in.prototype_size.area(), CV_32F, const_cast<float *>(in.prototypes));
   for (int i = std::min<int>(opt.max_masks, int(kept.size())) - 1; i >= 0; --i) {
     const auto & item = kept[i];
@@ -115,24 +113,36 @@ inline std::vector<SegDetection> run(
     cv::Mat binary;
     cv::Rect destination;
     if (in.end_to_end) {
-      const auto mx = [&](double x) {return (x * gain + pad_left) * in.prototype_size.width / in.input_size.width;};
-      const auto my = [&](double y) {return (y * gain + pad_top) * in.prototype_size.height / in.input_size.height;};
-      const int x0 = int(std::floor(std::clamp(mx(item.box.x), 0.0, double(in.prototype_size.width))));
-      const int y0 = int(std::floor(std::clamp(my(item.box.y), 0.0, double(in.prototype_size.height))));
-      const int x1 = int(std::ceil(std::clamp(mx(item.box.x + item.box.width), 0.0, double(in.prototype_size.width))));
-      const int y1 = int(std::ceil(std::clamp(my(item.box.y + item.box.height), 0.0, double(in.prototype_size.height))));
+      const auto mx = [&](double x) {
+        return std::clamp((x * in.gain + in.pad_x) * in.prototype_size.width / in.input_size.width,
+          0.0, double(in.prototype_size.width));
+      };
+      const auto my = [&](double y) {
+        return std::clamp((y * in.gain + in.pad_y) * in.prototype_size.height / in.input_size.height,
+          0.0, double(in.prototype_size.height));
+      };
+      const double x0 = mx(item.box.x), x1 = mx(item.box.x + item.box.width);
+      const double y0 = my(item.box.y), y1 = my(item.box.y + item.box.height);
       if (x1 <= x0 || y1 <= y0) {continue;}
       destination = {item.box.x / scale, item.box.y / scale, std::max(1, item.box.width / scale), std::max(1, item.box.height / scale)};
+      const int left = std::max(0, int(std::floor(x0 - .5)));
+      const int top = std::max(0, int(std::floor(y0 - .5)));
+      const int right = std::min(in.prototype_size.width, int(std::ceil(x1 + .5)));
+      const int bottom = std::min(in.prototype_size.height, int(std::ceil(y1 + .5)));
+      const cv::Rect roi(left, top, right - left, bottom - top);
+      const double sx = (x1 - x0) / destination.width, sy = (y1 - y0) / destination.height;
       cv::Mat resized;
-      cv::resize(probability(cv::Rect(x0, y0, x1 - x0, y1 - y0)), resized, destination.size(), 0, 0, cv::INTER_LINEAR);
+      cv::warpAffine(probability(roi), resized,
+        cv::Matx23d(sx, 0, x0 - roi.x + sx * .5 - .5, 0, sy, y0 - roi.y + sy * .5 - .5),
+        destination.size(), cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
       binary = resized > .5f;
     } else {
       const float sx = float(in.prototype_size.width) / in.input_size.width;
       const float sy = float(in.prototype_size.height) / in.input_size.height;
       const int x0 = std::clamp(int(std::round((px - .1f) * sx)), 0, in.prototype_size.width - 1);
       const int y0 = std::clamp(int(std::round((py - .1f) * sy)), 0, in.prototype_size.height - 1);
-      const int x1 = std::clamp(int(std::round((in.input_size.width - px + .1f) * sx)), x0, in.prototype_size.width);
-      const int y1 = std::clamp(int(std::round((in.input_size.height - py + .1f) * sy)), y0, in.prototype_size.height);
+      const int x1 = std::clamp(int(std::round((px + std::round(in.image_size.width * in.gain) + .1f) * sx)), x0, in.prototype_size.width);
+      const int y1 = std::clamp(int(std::round((py + std::round(in.image_size.height * in.gain) + .1f) * sy)), y0, in.prototype_size.height);
       cv::Mat resized;
       cv::resize(probability(cv::Rect(x0, y0, x1 - x0, y1 - y0)), resized, in.image_size, 0, 0, cv::INTER_LINEAR);
       cv::Mat full = resized > .5f;

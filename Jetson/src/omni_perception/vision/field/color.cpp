@@ -23,7 +23,7 @@
 #include <arm_neon.h>
 #endif
 
-using namespace field_detail;
+using namespace vision_field::detail;
 
 // ---- 颜色分类 ----
 // Lab 色相扇区 + 相对色度 C/L，紫框与内部颜色共用同一判据。两者对整体增益近似不变，
@@ -31,7 +31,7 @@ using namespace field_detail;
 // 分位/灰世界类白平衡在场地只占画面小部分或地面有色时会把红色内部推向紫色。
 // 鸟瞰去边后的占比属于诊断，不能代替候选的完整颜色证据。
 
-namespace field_detail {
+namespace vision_field::detail {
 
 namespace {
 
@@ -90,7 +90,8 @@ struct NeonSector
     const auto right = vcgeq_s16(vmlsq_s16(vmulq_s16(a, hi_b), b, hi_a), zero);
     const auto chroma = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(a), vabsq_s16(b)));
     const auto vivid = vcgeq_u16(vshlq_n_u16(chroma, kChromaShift), vmulq_u16(ratio, light));
-    return vandq_u16(vandq_u16(left, right), vivid);
+    const auto colored = vcgtq_u16(chroma, vdupq_n_u16(0));
+    return vandq_u16(vandq_u16(left, right), vandq_u16(vivid, colored));
   }
 
   uint8x16_t classify(const uint8x16x3_t & lab) const
@@ -113,7 +114,7 @@ struct NeonSector
 }  // namespace
 #endif
 
-}  // namespace field_detail
+}  // namespace vision_field::detail
 
 cv::Mat FieldLocator::purpleMask(const cv::Mat & bgr, const FieldConfig & cfg)
 {
@@ -138,7 +139,7 @@ void FieldLocator::segment(
   segmentLab(lab, cfg, purple, red);
 }
 
-void field_detail::segmentLab(
+void vision_field::detail::segmentLab(
   const cv::Mat & lab, const FieldConfig & cfg,
   cv::Mat & purple, cv::Mat & red)
 {
@@ -180,7 +181,7 @@ void FieldLocator::segmentEvidence(
   segmentEvidenceLab(lab, cfg, purple, interior);
 }
 
-void field_detail::segmentEvidenceLab(
+void vision_field::detail::segmentEvidenceLab(
   const cv::Mat & lab, const FieldConfig & cfg, cv::Mat & purple, cv::Mat & interior)
 {
   segmentLab(lab, cfg, purple, interior);
@@ -192,7 +193,7 @@ void field_detail::segmentEvidenceLab(
   }
 }
 
-cv::Mat field_detail::shadowGeometryMask(
+cv::Mat vision_field::detail::shadowGeometryMask(
   const cv::Mat & lab, const cv::Mat & strict, const HueSector & sector)
 {
   cv::Mat support;
@@ -251,7 +252,7 @@ cv::Mat field_detail::shadowGeometryMask(
   return support;
 }
 
-double FieldLocator::redRatioInBev(const cv::Mat & bev, const FieldConfig & cfg)
+double FieldLocator::interiorRatioInBev(const cv::Mat & bev, const FieldConfig & cfg)
 {
   // 去边后的所选内部颜色比例仅作为结果统计；候选准入仍看搜索图中的网格/外环等完整证据。
   if (bev.empty()) {return 0.0;}
@@ -262,6 +263,15 @@ double FieldLocator::redRatioInBev(const cv::Mat & bev, const FieldConfig & cfg)
   cv::Mat half;
   cv::resize(roi, half, cv::Size(std::max(16, roi.cols / 2), std::max(12, roi.rows / 2)),
                0, 0, cv::INTER_AREA);
-  cv::Mat rm = redMask(half, cfg);
-  return static_cast<double>(cv::countNonZero(rm)) / static_cast<double>(half.total());
+  cv::Mat lab;
+  cv::cvtColor(half, lab, cv::COLOR_BGR2Lab);
+  const auto sector = vision_field::detail::HueSector::interior(cfg);
+  std::size_t count = 0;
+  for (int y = 0; y < lab.rows; ++y) {
+    const auto * pixel = lab.ptr<unsigned char>(y);
+    for (int x = 0; x < lab.cols; ++x, pixel += 3) {
+      count += sector.classify(pixel) != 0;
+    }
+  }
+  return static_cast<double>(count) / lab.total();
 }

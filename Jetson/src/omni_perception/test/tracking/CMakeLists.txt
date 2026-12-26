@@ -10,7 +10,7 @@ add_executable(test_ocsort "${PKG_ROOT}/tracking/third_party/ocsort/test/test_oc
 target_link_libraries(test_ocsort PRIVATE ocsort_core GTest::gtest_main)
 add_test(NAME ocsort_core COMMAND test_ocsort)
 
-add_library(track_values STATIC "${PKG_ROOT}/tracking/tracking.cpp" "${PKG_ROOT}/tracking/selector.cpp")
+add_library(track_values STATIC "${PKG_ROOT}/tracking/seg_tracker.cpp" "${PKG_ROOT}/tracking/target_selector.cpp")
 target_include_directories(track_values PUBLIC "${PKG_ROOT}" "${PKG_ROOT}/..")
 target_link_libraries(track_values PUBLIC ocsort_core)
 add_executable(test_tracking test_tracking.cpp)

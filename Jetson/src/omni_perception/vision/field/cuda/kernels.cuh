@@ -2,7 +2,7 @@
 
 #include "field/hue.hpp"
 
-namespace field_detail {
+namespace vision_field::detail {
 
 extern "C" __global__ void classifyField(
   const unsigned char * lab, unsigned char * purple, unsigned char * interior,
@@ -57,4 +57,4 @@ extern "C" __global__ void dilateField(
   filterField<false>(input, output, width, height, radius_x, radius_y);
 }
 
-}  // namespace field_detail
+}  // namespace vision_field::detail

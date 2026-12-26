@@ -4,12 +4,15 @@
 #include <cmath>
 #include <vector>
 
-namespace field_detail {
+namespace vision_field::detail {
 // 四个有限凸包顶点排成 TL/TR/BR/BL（图像 y 向下）；不依赖 OpenCV 点类型。
 // 方向约定：更水平的一对对边作为上/下，再选图像中更靠上的一条。
 template<class Point>
 std::vector<Point> orderCorners(std::vector<Point> points)
 {
+  if (points.size() != 4 || std::any_of(points.begin(), points.end(), [](const Point & p) {
+      return !std::isfinite(p.x) || !std::isfinite(p.y);
+    })) {return {};}
   double cx = 0, cy = 0;
   for (const auto & p : points) {cx += p.x; cy += p.y;}
   cx /= points.size(); cy /= points.size();
@@ -40,4 +43,23 @@ std::vector<Point> orderCorners(std::vector<Point> points)
   std::rotate(points.begin(), points.begin() + start, points.end());
   return points;
 }
-}  // namespace field_detail
+
+// 已验证的凸四边形只会发生循环移位或反向，边状态随无向边一起重排。
+template<class Point, class State>
+void reorderEdges(const std::vector<Point> & original, const std::vector<Point> & ordered,
+  State (&edges)[4])
+{
+  if (original.size() != 4 || ordered.size() != 4) {return;}
+  State saved[4];
+  std::copy_n(edges, 4, saved);
+  const auto index = [&](const Point & point) {
+      return std::find(original.begin(), original.end(), point) - original.begin();
+    };
+  for (int i = 0; i < 4; ++i) {
+    const auto first = index(ordered[i]);
+    const auto second = index(ordered[(i + 1) % 4]);
+    if (first >= 4 || second >= 4) {return;}
+    edges[i] = saved[(first + 1) % 4 == second ? first : second];
+  }
+}
+}  // namespace vision_field::detail

@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -103,6 +103,8 @@ def test_web_server_validation_and_actions() -> None:
         actions = srv.poll_actions()
         assert ('drive_mode', 2) in actions
         assert ('lifecycle', (1, 'mission_node')) in actions
+        code, _ = _post_json(f'{base}/api/lifecycle', {'command': 1, 'target_node': None})
+        assert code == 200 and srv.poll_actions() == [('lifecycle', (1, ''))]
 
         # Out-of-range integers & non-finite floats must be rejected with HTTP 400
         for endpoint, bad_payload in (
@@ -122,14 +124,18 @@ def test_web_server_validation_and_actions() -> None:
 
         # 急停及解除请求都立即清除已有遥控租约，并排入不同的 ROS 动作。
         for endpoint, payload, action in (
+            ('/api/drive_mode', {'mode': 2}, ('drive_mode', 2)),
             ('/api/drive_mode', {'mode': 3}, ('drive_mode', 3)),
             ('/api/clear_estop', {}, ('clear_estop', None)),
         ):
+            srv.update_telemetry({'link_online': True, 'drive_mode': int(DriveMode.TELEOP_ONLY)})
+            assert srv.manual_enabled()
             teleop.set_command(0.4, 0.0, 0.0, time.monotonic())
             assert teleop.sample_to_publish(time.monotonic()).vx == 0.4
             code, body = _post_json(f'{base}{endpoint}', payload)
             assert code == 200 and body['ok'] is True
             assert srv.poll_actions() == [action]
+            assert not srv.manual_enabled()
             stopped = teleop.sample_to_publish(time.monotonic())
             assert stopped is not None and (stopped.vx, stopped.vy, stopped.wz) == (0.0, 0.0, 0.0)
 
@@ -297,14 +303,17 @@ def test_lifecycle_coordinator() -> None:
 
     ok, msg = coord.bring_up(fail_detect)
     assert not ok and 'detect_node' in msg
-    assert coord.states['chassis_node'] == STATE_ACTIVE
-    assert coord.states['detect_node'] == STATE_INACTIVE
+    assert coord.states['chassis_node'] == STATE_UNCONFIGURED
+    assert coord.states['detect_node'] == STATE_UNCONFIGURED
     assert coord.states['mission_node'] == STATE_UNCONFIGURED
 
 
     # Non-blocking poll tick must return immediately when lifecycle lock is held
     fake_node = object.__new__(LifecycleManagerNode)
     fake_node._lock = threading.Lock()
+    fake_node._stopping = threading.Event()
+    fake_node.coordinator = coord
+    fake_node._call_get_state = lambda name, timeout_limit_s: STATE_ACTIVE if name == 'chassis_node' else STATE_INACTIVE
     published = []
     fake_node._publish_summary = lambda: published.append(True)
     with fake_node._lock:
@@ -312,6 +321,24 @@ def test_lifecycle_coordinator() -> None:
     assert not published
     fake_node._on_poll_tick()
     assert published == [True]
+    assert coord.states['chassis_node'] == STATE_ACTIVE
+    assert coord.states['detect_node'] == STATE_INACTIVE
+
+
+def test_lifecycle_control_runtime_error() -> None:
+    node = object.__new__(LifecycleManagerNode)
+    node._lock = threading.Lock()
+    node._stopping = threading.Event()
+    node._publish_summary = lambda: None
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('service closed')
+
+    node.coordinator = SimpleNamespace(bring_up=fail)
+    service = SimpleNamespace(Request=SimpleNamespace(CMD_ACTIVATE=1))
+    with patch('omni_system.lifecycle_manager.LifecycleControl', service):
+        result = node._on_control(SimpleNamespace(target_node='', command=1), SimpleNamespace())
+    assert not result.accepted and result.message == 'service closed'
 
 
 def test_lifecycle_transition_budgets() -> None:
@@ -319,16 +346,48 @@ def test_lifecycle_transition_budgets() -> None:
     fake._timeout_s = 4.0
     fake._configure_timeout_s = 45.0
     fake._change_clients = {'detect_node': SimpleNamespace(
-        wait_for_service=lambda timeout_sec: timeout_sec <= 4.0,
+        service_is_ready=lambda: True,
         call_async=lambda _: SimpleNamespace(result=lambda: SimpleNamespace(success=True)))}
     waits = []
-    fake._await_future = lambda _, seconds, pump: waits.append((seconds, pump)) is None
+    fake._stopping = threading.Event()
+    def await_result(client, future, seconds, pump):
+        waits.append((seconds, pump))
+        return future.result()
+    fake._await_future = await_result
     service = SimpleNamespace(Request=lambda: SimpleNamespace(transition=SimpleNamespace()))
     with patch('omni_system.lifecycle_manager.ChangeState', service):
         assert fake._call_change_state('detect_node', TRANSITION_CONFIGURE)
         assert fake._call_change_state('detect_node', TRANSITION_ACTIVATE)
         assert fake._call_change_state('detect_node', TRANSITION_DEACTIVATE, pump=True)
     assert waits == [(45.0, False), (4.0, False), (1.5, True)]
+    discovery = []
+    fake._wait_service_interruptible = lambda client, seconds, pump: discovery.append(seconds) or False
+    coordinator = LifecycleCoordinator(['detect_node'])
+    ok, _ = coordinator.bring_down(
+        lambda name, transition: fake._call_change_state(name, transition, pump=True),
+        lambda name: 0)
+    assert not ok and discovery == [0.2]
+
+
+def test_lifecycle_rollback_and_timeout() -> None:
+    coord = LifecycleCoordinator(['chassis', 'detect'])
+    calls = []
+    def transition(name, action):
+        calls.append((name, action))
+        return name != 'detect'
+    ok, _ = coord.bring_up(transition)
+    assert not ok and calls[-2:] == [('chassis', TRANSITION_DEACTIVATE), ('chassis', TRANSITION_CLEANUP)]
+    calls.clear()
+    coord.bring_down(transition, lambda _: 0, target_node='detect')
+    assert calls == [('detect', TRANSITION_DEACTIVATE), ('detect', TRANSITION_CLEANUP)]
+    node = object.__new__(LifecycleManagerNode)
+    node._stopping = threading.Event()
+    node._stopping.set()
+    client = Mock()
+    future = Mock()
+    future.done.return_value = False
+    assert node._await_future(client, future, 5.0, False) is None
+    client.remove_pending_request.assert_called_once_with(future)
 
 
 def test_lifecycle_partial_failure() -> None:
@@ -355,7 +414,9 @@ def test_lifecycle_partial_failure() -> None:
 
 
 if __name__ == '__main__':
+    test_lifecycle_control_runtime_error()
     test_lifecycle_transition_budgets()
+    test_lifecycle_rollback_and_timeout()
     test_lifecycle_partial_failure()
     test_teleop_state_lease_and_clamp()
     test_drive_mode_lease_release()

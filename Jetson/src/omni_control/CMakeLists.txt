@@ -31,6 +31,9 @@ set_property(TARGET omni_chassis_core PROPERTY POSITION_INDEPENDENT_CODE ON)
 add_library(omni_control_mission_core
   src/mission/rules/cargo_policy.cpp
   src/mission/fsm/mission_fsm.cpp
+  src/mission/fsm/motion_helpers.cpp
+  src/mission/fsm/gripper_steps.cpp
+  src/mission/fsm/startup_steps.cpp
   src/mission/fsm/cargo_steps.cpp
   src/mission/fsm/delivery_steps.cpp
 )
@@ -41,6 +44,8 @@ set_property(TARGET omni_control_mission_core PROPERTY POSITION_INDEPENDENT_CODE
 add_library(omni_control_components SHARED
   src/driver/chassis_node.cpp
   src/mission/node/mission_node.cpp
+  src/mission/node/mission_io.cpp
+  src/mission/node/mission_params.cpp
 )
 target_include_directories(omni_control_components PUBLIC include)
 target_link_libraries(omni_control_components omni_chassis_core omni_control_mission_core)
@@ -76,7 +81,11 @@ if(BUILD_TESTING)
   ament_add_test(test_driver COMMAND $<TARGET_FILE:test_driver>
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 60)
 
-  add_executable(test_mission test/host/test_mission.cpp)
+  add_executable(test_mission
+    test/host/test_mission.cpp
+    test/host/test_mission_cargo.cpp
+    test/host/test_mission_delivery.cpp
+    test/host/test_mission_fault_pause.cpp)
   target_compile_options(test_mission PRIVATE -UNDEBUG)
   target_link_libraries(test_mission omni_control_mission_core)
   ament_target_dependencies(test_mission omni_interfaces)

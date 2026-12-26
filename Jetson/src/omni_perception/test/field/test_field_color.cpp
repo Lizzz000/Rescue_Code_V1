@@ -1,9 +1,9 @@
 #include "check.hpp"
 
-void testColourClassification();
+void testColorClassification();
 
 int main()
 {
-  testColourClassification();
+  testColorClassification();
   return finishTests("field colour classification");
 }

@@ -30,13 +30,14 @@ std::vector<std::uint8_t> hexToBytes(const char * hex)
 class MockSerialPort : public SerialPort
 {
 public:
-  bool open(const std::string &, std::uint32_t, std::string &) override { open_ = true; return true; }
+  bool open(const std::string &, std::uint32_t, std::string &) override { open_ = !fail_open_; return open_; }
   void close() override { open_ = false; }
   bool isOpen() const noexcept override { return open_; }
 
   IoResult readSome(
     std::uint8_t * dst, std::size_t capacity, std::size_t & out_bytes, std::string &) override
   {
+    if (fail_read_) {return IoResult::Failed;}
     if (rx_queue_.empty()) {
       out_bytes = 0U;
       return IoResult::WouldBlock;
@@ -51,6 +52,7 @@ public:
 
   IoResult writeAll(const std::uint8_t * data, std::size_t len, std::string &) override
   {
+    if (fail_write_) {return IoResult::Failed;}
     if (len > 2U && data[2] == block_next_message_) {
       block_next_message_ = 0U;
       return IoResult::WouldBlock;
@@ -66,6 +68,9 @@ public:
     rx_queue_.insert(rx_queue_.end(), bytes.begin(), bytes.end());
   }
 
+  bool fail_open_{false};
+  bool fail_read_{false};
+  bool fail_write_{false};
   bool open_{false};
   std::deque<std::uint8_t> rx_queue_;
   std::vector<std::vector<std::uint8_t>> tx_frames_;
@@ -173,6 +178,71 @@ std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
   return telemetryFrameWithStamp(0U, gripper_state);
 }
 
+void testDisconnectClearsSource()
+{
+  using namespace std::chrono_literals;
+  for (const auto source : {CommandSource::Autonomy, CommandSource::Teleop}) {
+    for (const bool fail_read : {true, false}) {
+      auto port = std::make_unique<MockSerialPort>();
+      auto * raw = port.get();
+      ChassisSession session(std::move(port), SessionConfig{});
+      const auto t = ChassisSession::Clock::now();
+      session.step(t, nullptr, nullptr);
+      raw->pushRx(telemetryFrame(0));
+      session.step(t + 10ms, nullptr, nullptr);
+      session.updateTwist(source, {0.4, 0, 0}, t + 10ms);
+      session.step(t + 20ms, nullptr, nullptr);
+      assert(session.stats().active_source == source);
+      raw->fail_read_ = fail_read;
+      raw->fail_write_ = !fail_read;
+      raw->fail_open_ = true;
+      session.step(t + 30ms, nullptr, nullptr);
+      assert(!session.linkOnline() && session.stats().active_source == CommandSource::None);
+      session.step(t + 600ms, nullptr, nullptr);
+      assert(!raw->isOpen() && session.stats().active_source == CommandSource::None);
+    }
+  }
+}
+
+void testWatchdogWaitsForClearTelemetry()
+{
+  using namespace std::chrono_literals;
+  auto port = std::make_unique<MockSerialPort>();
+  auto * raw = port.get();
+  ChassisSession session(std::move(port), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(10, 0));
+  session.step(t + 10ms, nullptr, nullptr);
+  session.updateTwist(CommandSource::Autonomy, {0.2, 0, 0}, t + 20ms);
+  session.step(t + 20ms, nullptr, nullptr);
+  assert(session.stats().active_source == CommandSource::Autonomy);
+  raw->pushRx(telemetryFrameWithStamp(30, 0,
+    ChassisProtocol::kFlagWatchdog | ChassisProtocol::kFlagImuReady));
+  for (int tick = 3; tick <= 6; ++tick) {
+    session.step(t + tick * 10ms, nullptr, nullptr);
+    assert(raw->tx_frames_.size() == static_cast<std::size_t>(tick));
+    assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
+    assert(session.stats().active_source == CommandSource::None);
+  }
+  raw->pushRx(telemetryFrameWithStamp(70, 0));
+  session.step(t + 70ms, nullptr, nullptr);
+  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Enable));
+}
+
+void testGripperRequiresReadyImu()
+{
+  auto port = std::make_unique<MockSerialPort>();
+  auto * raw = port.get();
+  ChassisSession session(std::move(port), SessionConfig{});
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(10, 0, 0));
+  session.step(t, nullptr, nullptr);
+  assert(session.linkOnline());
+  assert(session.requestGripper(GripperAction::Close, -50, 1500, t) == 0U);
+}
+
 void testWheelPairing()
 {
   using namespace std::chrono_literals;
@@ -199,6 +269,27 @@ void testWheelPairing()
   raw->pushRx(telemetryFrameWithStamp(12365, 0));
   session.step(t + 22ms, nullptr, nullptr);
   assert(session.stats().active_source == CommandSource::None);
+}
+
+void testEstopRejectsMovingGripper()
+{
+  using namespace std::chrono_literals;
+  auto port = std::make_unique<MockSerialPort>();
+  auto * raw = port.get();
+  ChassisSession session(std::move(port), SessionConfig{});
+  const auto now = ChassisSession::Clock::now();
+  session.step(now, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(10, 0));
+  session.step(now + 10ms, nullptr, nullptr);
+  session.updateTwist(CommandSource::Autonomy, {0.2, 0, 0}, now + 20ms);
+  const auto id = session.requestGripper(GripperAction::Close, -50, 1500, now + 20ms);
+  assert(id != 0);
+  session.step(now + 20ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_ack_status == GripperState::Moving);
+  assert(session.setDriveMode(DriveMode::Estop));
+  session.step(now + 30ms, nullptr, nullptr);
+  assert(session.stats().last_gripper_req_id == id);
+  assert(session.stats().last_gripper_ack_status == GripperState::Rejected);
 }
 
 void testMissionCannotReleaseEstop()
@@ -843,6 +934,17 @@ void testScurveAndDriverHardening()
   f_out = floor_arb.sample(t0 + 30ms).velocity;
   assert(std::fabs(f_out.vx_mps - 0.50) < 1e-6 && std::fabs(f_out.wz_rad_s - 0.02) < 1e-6);
 
+  floor_lim.min_linear_mps = 0.0;
+  VelocityArbiter linear_arb(floor_lim);
+  linear_arb.updateTwist(CommandSource::Autonomy, {0.50, 0.0, 0.02}, t0);
+  assert(std::fabs(linear_arb.sample(t0).velocity.wz_rad_s - 0.02) < 1e-6);
+
+  floor_lim.min_linear_mps = 0.06;
+  floor_lim.min_wz_rad_s = 0.0;
+  VelocityArbiter angular_arb(floor_lim);
+  angular_arb.updateTwist(CommandSource::Autonomy, {0.02, 0.0, 0.50}, t0);
+  assert(std::fabs(angular_arb.sample(t0).velocity.vx_mps - 0.02) < 1e-6);
+
   // Floor never exceeds max_linear_mps / max_wz_rad_s
   floor_lim.max_linear_mps = 0.04;
   floor_lim.max_wz_rad_s = 0.15;
@@ -855,6 +957,7 @@ void testScurveAndDriverHardening()
 
 int main()
 {
+  testEstopRejectsMovingGripper();
   testMissionCannotReleaseEstop();
   testLinkGapDropsOldVelocity();
   testStopDiscardsCommands();
@@ -868,6 +971,9 @@ int main()
   testWheelPairing();
   testOmniVectorClampAndPriority();
   testTelemetryWatchdog();
+  testDisconnectClearsSource();
+  testWatchdogWaitsForClearTelemetry();
+  testGripperRequiresReadyImu();
   testLinkRequiresFreshTelemetry();
   testGripperMovingAckStopsRetryAndTelemetryPromotes();
   testEstopSuppressesUnlockAndSlewClampedAndStaleAckIgnored();

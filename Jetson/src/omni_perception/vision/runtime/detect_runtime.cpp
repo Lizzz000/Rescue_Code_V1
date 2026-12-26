@@ -99,7 +99,7 @@ void DetectRuntime::refreshTask()
 
 bool DetectRuntime::frameIsCurrent(const DetectFrame & frame, int task_bit) const
 {
-  if (!workers_.running() || !stage_.current(frame.generation, frame.camera_session)) {
+  if (!workers_.isRunning() || !stage_.current(frame.generation, frame.camera_session)) {
     return false;
   }
   if (task_bit == 1) {return segActive();}
@@ -176,11 +176,11 @@ void DetectRuntime::captureLoop()
   FrameRateLimiter raw_limiter;
   std::uint64_t raw_generation = 0;
 
-  while (workers_.running()) {
+  while (workers_.isRunning()) {
     if (!camera_->isOpen()) {
       const bool opened = camera_->open();
       // open() 是同步后端调用；它返回后若已停止，不再发起探测后的下一次读取。
-      if (!workers_.running()) {break;}
+      if (!workers_.isRunning()) {break;}
       if (!opened) {
         const std::string detail = camera_->lastError();
         ports_.log(Log::OpenFailed, "cannot open " + camera_->config().device +
@@ -195,7 +195,7 @@ void DetectRuntime::captureLoop()
     }
 
     CameraFrame camera_frame;
-    if (!workers_.running()) {break;}
+    if (!workers_.isRunning()) {break;}
     // 原图独立限帧，避免低帧率订阅触发每张 NVMM 的 CPU 读回。
     const auto generation = stage_.generation();
     if (raw_generation != generation) {
@@ -205,7 +205,7 @@ void DetectRuntime::captureLoop()
     const bool raw = ports_.wants_raw() &&
       raw_limiter.allow(std::chrono::steady_clock::now(), raw_max_fps_);
     const bool received = camera_->read(camera_frame, raw || !segActive());
-    if (!workers_.running()) {break;}
+    if (!workers_.isRunning()) {break;}
     if (!received) {
       if (!camera_->lastError().empty()) {
         ports_.log(Log::ReadFailed, camera_->lastError());
@@ -269,7 +269,7 @@ void DetectRuntime::inferenceLoop()
   std::uint64_t seen_generation = 0;
   std::uint64_t seen_camera_session = 0;
   cv::Size field_frame_size;
-  while (workers_.running()) {
+  while (workers_.isRunning()) {
     auto item = inference_slot_.take();
     if (!item) {break;}
     CompletedFrame completed{std::move(item->frame), SegRun{}};
@@ -341,7 +341,7 @@ void DetectRuntime::inferenceLoop()
 
 void DetectRuntime::resultLoop()
 {
-  while (workers_.running()) {
+  while (workers_.isRunning()) {
     auto completed = result_slot_.take();
     if (!completed) {break;}
     const auto & frame = completed->frame;
@@ -368,7 +368,7 @@ void DetectRuntime::resultLoop()
 
 void DetectRuntime::rawLoop()
 {
-  while (workers_.running()) {
+  while (workers_.isRunning()) {
     auto frame = raw_slot_.take();
     if (!frame) {break;}
     try {
@@ -383,6 +383,7 @@ void DetectRuntime::rawLoop()
 
 void DetectRuntime::logLetterboxScale()
 {
+  if (!detector_) {return;}
   const cv::Size frame = camera_->size();
   if (frame.width <= 0 || frame.height <= 0) {return;}
   const cv::Size input = detector_->segInput();

@@ -35,26 +35,23 @@ inline int maskLabelFor(int class_id, int label_offset)
     static_cast<std::int64_t>(class_id) + label_offset, 1, 255));
 }
 
-/// 把原始图像中的一个框映射为 mask 平面上覆盖它的整数像素矩形。
-/// 结果为空时返回 false，此时调用方必须跳过该实例的
-/// mask 生成。
+// 整数范围用于提取原型，浮点范围用于还原框内的像素中心。
 inline bool mapBoxToMaskRect(
-  const cv::Rect2f & src_box, const Letterbox & lb,
-  const cv::Size & input, const cv::Size & mask,
-  cv::Rect & out)
+  const cv::Rect2f & src_box, const SegOutputView & output, cv::Rect & out, cv::Rect2d & exact)
 {
+  const auto & mask = output.prototype_size;
+  const auto & input = output.input_size;
   out = {};
   if (mask.width <= 0 || mask.height <= 0 || input.width <= 0 || input.height <= 0 ||
-    !std::isfinite(lb.scale) || lb.scale <= 0 ||
     !std::isfinite(src_box.x) || !std::isfinite(src_box.y) ||
     !std::isfinite(src_box.width) || !std::isfinite(src_box.height) ||
     src_box.width <= 0 || src_box.height <= 0) {return false;}
 
   const auto map_x = [&](double x) {
-      return (x * lb.scale + lb.pad_left) * mask.width / input.width;
+      return (x * output.gain + output.pad_x) * mask.width / input.width;
     };
   const auto map_y = [&](double y) {
-      return (y * lb.scale + lb.pad_top) * mask.height / input.height;
+      return (y * output.gain + output.pad_y) * mask.height / input.height;
     };
   const double x0 = map_x(src_box.x), y0 = map_y(src_box.y);
   const double x1 = map_x(static_cast<double>(src_box.x) + src_box.width);
@@ -62,14 +59,18 @@ inline bool mapBoxToMaskRect(
   if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) {
     return false;
   }
-  const int ix0 = static_cast<int>(std::floor(std::clamp(x0, 0.0, static_cast<double>(mask.width))));
-  const int iy0 = static_cast<int>(std::floor(std::clamp(y0, 0.0, static_cast<double>(mask.height))));
-  const int ix1 = static_cast<int>(std::ceil(std::clamp(x1, 0.0, static_cast<double>(mask.width))));
-  const int iy1 = static_cast<int>(std::ceil(std::clamp(y1, 0.0, static_cast<double>(mask.height))));
-
-  if (ix1 - ix0 < 1 || iy1 - iy0 < 1) {return false;}
-
+  const double left = std::clamp(x0, 0.0, static_cast<double>(mask.width));
+  const double top = std::clamp(y0, 0.0, static_cast<double>(mask.height));
+  const double right = std::clamp(x1, 0.0, static_cast<double>(mask.width));
+  const double bottom = std::clamp(y1, 0.0, static_cast<double>(mask.height));
+  if (right <= left || bottom <= top) {return false;}
+  // 为双线性插值保留边界外相邻的半个原型像素。
+  const int ix0 = std::max(0, static_cast<int>(std::floor(left - 0.5)));
+  const int iy0 = std::max(0, static_cast<int>(std::floor(top - 0.5)));
+  const int ix1 = static_cast<int>(std::min<double>(mask.width, std::ceil(right + 0.5)));
+  const int iy1 = static_cast<int>(std::min<double>(mask.height, std::ceil(bottom + 0.5)));
   out = cv::Rect(ix0, iy0, ix1 - ix0, iy1 - iy0);
+  exact = cv::Rect2d(left - ix0, top - iy0, right - left, bottom - top);
   return true;
 }
 
@@ -97,7 +98,7 @@ public:
   cv::Mat render(
     const cv::Mat & prototypes, const float * coefficients,
     const cv::Size & prototype_size, const cv::Rect & roi,
-    const cv::Size & output_size)
+    const cv::Size & output_size, const cv::Rect2d * exact = nullptr)
   {
     const auto plane = static_cast<std::int64_t>(prototype_size.width) * prototype_size.height;
     if (!coefficients || prototype_size.width <= 0 || prototype_size.height <= 0 ||
@@ -127,7 +128,16 @@ public:
     cv::divide(1.0, probability, probability, CV_32F);
     probability_buffer_.verifyView(probability);
     cv::Mat resized = probability;
-    if (probability.size() != output_size) {
+    if (exact) {
+      resized = resized_buffer_.view(output_size.height, output_size.width, CV_32F);
+      const double sx = exact->width / output_size.width;
+      const double sy = exact->height / output_size.height;
+      const cv::Matx23d inverse(sx, 0, exact->x + (sx - 1.0) / 2.0,
+        0, sy, exact->y + (sy - 1.0) / 2.0);
+      cv::warpAffine(probability, resized, inverse, output_size,
+        cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
+      resized_buffer_.verifyView(resized);
+    } else if (probability.size() != output_size) {
       resized = resized_buffer_.view(output_size.height, output_size.width, CV_32F);
       cv::resize(probability, resized, output_size, 0, 0, cv::INTER_LINEAR);
       resized_buffer_.verifyView(resized);
@@ -214,11 +224,12 @@ private:
 
 // 保留 legacy 原有去 padding 区域，后续按原图插值再裁到实例框。
 cv::Rect legacyMaskContent(
-  const Letterbox & lb, const cv::Size & input, const cv::Size & prototype)
+  const SegOutputView & output)
 {
-  // 固定上游 v3.1.0 getScalePad：新尺寸 round 后，padding 保留半像素。
-  const float pad_x = (input.width - lb.new_w) / 2.0f;
-  const float pad_y = (input.height - lb.new_h) / 2.0f;
+  const auto & input = output.input_size;
+  const auto & prototype = output.prototype_size;
+  const float pad_x = output.pad_x;
+  const float pad_y = output.pad_y;
   const float scale_x = static_cast<float>(prototype.width) / input.width;
   const float scale_y = static_cast<float>(prototype.height) / input.height;
   const int left = std::clamp(static_cast<int>(std::round((pad_x - 0.1f) * scale_x)),
@@ -226,9 +237,9 @@ cv::Rect legacyMaskContent(
   const int top = std::clamp(static_cast<int>(std::round((pad_y - 0.1f) * scale_y)),
     0, prototype.height - 1);
   const int right = std::clamp(
-    static_cast<int>(std::round((input.width - pad_x + 0.1f) * scale_x)), left, prototype.width);
+    static_cast<int>(std::round((pad_x + std::round(output.image_size.width * output.gain) + 0.1f) * scale_x)), left, prototype.width);
   const int bottom = std::clamp(
-    static_cast<int>(std::round((input.height - pad_y + 0.1f) * scale_y)), top, prototype.height);
+    static_cast<int>(std::round((pad_y + std::round(output.image_size.height * output.gain) + 0.1f) * scale_y)), top, prototype.height);
   return cv::Rect(left, top, right - left, bottom - top);
 }
 }  // namespace
@@ -236,7 +247,7 @@ cv::Rect legacyMaskContent(
 struct SegPostprocessor::Workspace
 {
   MaskWorkspace mask;
-  yolo_detail::CandidateDecoder decoder;
+  vision::detail::CandidateDecoder decoder;
   std::vector<float> legacy_coefficients;
 };
 
@@ -289,11 +300,16 @@ std::vector<SegDetection> SegPostprocessor::run(
 
   // 只有预算内实例进入 mask 工作区；未回传 prototype 的帧完全不读取其旧主机缓冲。
   const float * out1 = output.prototypes;
-  cv::Mat prototypes(proto_count_, proto_size_.width * proto_size_.height, CV_32F,
+  const auto plane = static_cast<std::int64_t>(proto_size_.width) * proto_size_.height;
+  if (proto_size_.width <= 0 || proto_size_.height <= 0 || plane > std::numeric_limits<int>::max() ||
+    output.input_size.width <= 0 || output.input_size.height <= 0)
+  {
+    return results;
+  }
+  cv::Mat prototypes(proto_count_, static_cast<int>(plane), CV_32F,
     const_cast<float *>(out1));
-  const Letterbox lb = letterboxFor(image_size, output.input_size);
   const cv::Rect legacy_content = end_to_end ? cv::Rect() :
-    legacyMaskContent(lb, output.input_size, proto_size_);
+    legacyMaskContent(output);
   auto & legacy_coefficients = workspace_->legacy_coefficients;
   legacy_coefficients.resize(end_to_end ? 0 : static_cast<std::size_t>(proto_count_));
   const std::size_t mask_count = std::min(static_cast<std::size_t>(options.max_masks), results.size());
@@ -309,10 +325,11 @@ std::vector<SegDetection> SegPostprocessor::run(
         static_cast<float>(detection.bbox.y), static_cast<float>(detection.bbox.width),
         static_cast<float>(detection.bbox.height));
       cv::Rect mask_rect;
-      if (!mapBoxToMaskRect(source_box, lb, output.input_size, proto_size_, mask_rect)) {continue;}
+      cv::Rect2d exact;
+      if (!mapBoxToMaskRect(source_box, output, mask_rect, exact)) {continue;}
       destination = scaleBoxToMask(detection.bbox, mask_scale);
       binary = workspace_->mask.render(prototypes, candidate.coeff, proto_size_, mask_rect,
-        destination.size());
+        destination.size(), &exact);
     } else {
       for (std::size_t i = 0; i < legacy_coefficients.size(); ++i) {
         legacy_coefficients[i] = candidate.coeff[i * output.rows];

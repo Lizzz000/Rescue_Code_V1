@@ -1,3 +1,10 @@
+# 俯视图，+Y 向上，+X 向右。起点朝向物块堆。
+#             +Y
+# zone_1 左红  |  zone_3 右蓝
+# 红墙 -X --- 物块堆 (0,0) --- +X 蓝墙
+# zone_2 右红  |  zone_4 左蓝
+#             -Y
+# 参数优先级从高到低为启动参数、override、robot.yaml、robot_advanced.yaml。
 version: 2
 advanced_config: robot_advanced.yaml
 

@@ -1,6 +1,6 @@
 // 从标定相机投影、轨迹选择、底盘接近到闭爪验收。使用真实算法，不依赖 ROS。
 #include "omni_control/mission/fsm/mission_fsm.hpp"
-#include "tracking/selector.hpp"
+#include "tracking/target_selector.hpp"
 
 #include <cassert>
 #include <cmath>

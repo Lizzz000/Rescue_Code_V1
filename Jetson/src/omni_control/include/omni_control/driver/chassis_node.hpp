@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -39,7 +40,7 @@ public:
 private:
   void onControlTick();  // 周期性执行串口步进与遥测发布
   void publishTelemetry(const omni_control_driver::Stm32Telemetry & st);  // 发布里程计、IMU 与底盘状态
-  void publishSnapshot();  // 非激活态下发布最近一次快照
+  void publishSnapshot(std::optional<rclcpp::Time> stamp = std::nullopt);  // 非激活态下发布最近一次快照
   void releaseResources();  // 释放串口与发布/订阅资源
 
   std::unique_ptr<omni_control_driver::ChassisSession> session_;

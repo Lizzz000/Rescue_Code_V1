@@ -89,26 +89,40 @@ class LifecycleCoordinator:
         get_state_fn: Callable[[str], int] | None = None,
         target_node: str = '',
     ) -> tuple[bool, str]:
-        for name in self._targets(target_node, reverse=False):
-            if get_state_fn is not None:
-                self.states[name] = get_state_fn(name)
-            cur = self.states[name]
-            if cur not in (STATE_UNCONFIGURED, STATE_INACTIVE, STATE_ACTIVE):
-                self.last_event = f'unreachable or invalid state: {name} ({cur})'
-                return False, self.last_event
-            if cur == STATE_ACTIVE:
-                continue
-            if cur == STATE_UNCONFIGURED:
-                if not transition_fn(name, TRANSITION_CONFIGURE):
-                    self.last_event = f'configure failed: {name}'
-                    return False, self.last_event
-                self.states[name] = STATE_INACTIVE
-                cur = STATE_INACTIVE
-            if cur == STATE_INACTIVE:
+        targets = self._targets(target_node)
+        undo = []
+        for name in targets:
+            try:
+                if get_state_fn is not None:
+                    self.states[name] = get_state_fn(name)
+                state = self.states[name]
+                if state == STATE_ACTIVE:
+                    continue
+                if state == STATE_UNCONFIGURED:
+                    if not transition_fn(name, TRANSITION_CONFIGURE):
+                        raise RuntimeError(f'configure failed: {name}')
+                    self.states[name] = STATE_INACTIVE
+                    undo.append((name, TRANSITION_CLEANUP, STATE_UNCONFIGURED))
+                elif state != STATE_INACTIVE:
+                    raise RuntimeError(f'unreachable or invalid state: {name} ({state})')
                 if not transition_fn(name, TRANSITION_ACTIVATE):
-                    self.last_event = f'activate failed: {name}'
-                    return False, self.last_event
+                    raise RuntimeError(f'activate failed: {name}')
                 self.states[name] = STATE_ACTIVE
+                undo.append((name, TRANSITION_DEACTIVATE, STATE_INACTIVE))
+            except Exception as exc:
+                errors = [str(exc)]
+                for node, action, previous in reversed(undo):
+                    if action == TRANSITION_CLEANUP and self.states[node] != STATE_INACTIVE:
+                        continue
+                    try:
+                        if transition_fn(node, action):
+                            self.states[node] = previous
+                        else:
+                            errors.append(f'rollback failed: {node} ({action})')
+                    except Exception as rollback_error:
+                        errors.append(f'rollback failed: {node}: {rollback_error}')
+                self.last_event = '; '.join(errors)
+                return False, self.last_event
         self.last_event = f'activated {target_node or "all"}'
         return True, self.last_event
 
@@ -127,22 +141,25 @@ class LifecycleCoordinator:
                 cur = self.states[name]
                 if cur == STATE_FINALIZED:
                     continue
-                if cur not in (STATE_ACTIVE, STATE_INACTIVE, STATE_UNCONFIGURED):
+                unknown = cur not in (STATE_ACTIVE, STATE_INACTIVE, STATE_UNCONFIGURED)
+                if unknown:
                     failures.append(f'unreachable or invalid state: {name} ({cur})')
                     # 查询失败不代表变更服务也失效，仍尝试停机。
                     cur = STATE_ACTIVE
                 if cur == STATE_ACTIVE:
                     if not transition_fn(name, TRANSITION_DEACTIVATE):
                         failures.append(f'deactivate failed: {name}')
-                        continue
-                    self.states[name] = STATE_INACTIVE
+                        if not unknown:
+                            continue
+                    else:
+                        self.states[name] = STATE_INACTIVE
                     cur = STATE_INACTIVE
                 if cleanup and cur == STATE_INACTIVE:
                     if not transition_fn(name, TRANSITION_CLEANUP):
                         failures.append(f'cleanup failed: {name}')
                         continue
                     self.states[name] = STATE_UNCONFIGURED
-            except (RuntimeError, TimeoutError) as exc:
+            except Exception as exc:
                 # 单节点服务异常不能跳过后续节点，尤其是最后关停的底盘。
                 failures.append(f'{name}: {exc}')
         if failures:
@@ -208,27 +225,52 @@ class LifecycleManagerNode(Node):
     def attach_executor(self, executor: MultiThreadedExecutor) -> None:
         self._executor = executor
 
-    def _await_future(self, future, timeout_s: float, pump_executor: bool) -> bool:
-        if not pump_executor or self._executor is None:
-            done = threading.Event()
-            future.add_done_callback(lambda _: done.set())
-            deadline = time.monotonic() + timeout_s
-            while not self._stopping.is_set():
+    def _wait_service_interruptible(self, client, timeout_s: float, pump: bool = False) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while pump or not self._stopping.is_set():
+            if client.service_is_ready():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            delay = min(0.1, remaining)
+            if pump:
+                time.sleep(delay)
+            else:
+                self._stopping.wait(delay)
+        return False
+
+    def _await_future(self, client, future, timeout_s: float, pump: bool):
+        # 关停线程仍需要驱动执行器来完成最后的停机服务。
+        deadline = time.monotonic() + timeout_s
+        done = threading.Event()
+        future.add_done_callback(lambda _: done.set())
+        try:
+            while not future.done() and (pump or not self._stopping.is_set()):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if done.wait(timeout=min(0.1, remaining)):
-                    return True
-            return future.done()
-        deadline = time.monotonic() + timeout_s
-        while not future.done() and time.monotonic() < deadline:
-            self._executor.spin_once(timeout_sec=0.05)
-        return future.done()
+                if pump and self._executor is not None:
+                    self._executor.spin_once(timeout_sec=min(0.05, remaining))
+                else:
+                    done.wait(min(0.1, remaining))
+            if future.done():
+                return future.result()
+        except Exception as exc:
+            self.get_logger().error(f'Lifecycle service failed: {exc}')
+        finally:
+            if not future.done():
+                client.remove_pending_request(future)
+        return None
 
     def _call_change_state(self, node_name: str, transition_id: int, pump: bool = False) -> bool:
         client = self._change_clients[node_name]
         timeout_s = min(1.5, self._timeout_s) if pump else self._timeout_s
-        if not client.wait_for_service(timeout_sec=timeout_s):
+        discovery_s = min(0.2, timeout_s) if pump else timeout_s
+        if not self._wait_service_interruptible(client, discovery_s, pump):
+            if pump:
+                # 服务已消失，跳过同一节点的 CLEANUP，继续关停其余节点。
+                raise RuntimeError(f'Lifecycle service /{node_name}/change_state unavailable')
             self.get_logger().error(f'Lifecycle service /{node_name}/change_state unavailable')
             return False
         req = ChangeState.Request()
@@ -236,24 +278,31 @@ class LifecycleManagerNode(Node):
         future = client.call_async(req)
         if transition_id == TRANSITION_CONFIGURE:
             timeout_s = self._configure_timeout_s
-        if not self._await_future(future, timeout_s, pump):
-            self.get_logger().error(f'Lifecycle /{node_name}/change_state timed out')
+        res = self._await_future(client, future, timeout_s, pump)
+        if res is None:
+            self.get_logger().error(f'Lifecycle /{node_name}/change_state failed or timed out')
             return False
-        res = future.result()
         return bool(res and res.success)
 
-    def _call_get_state(self, node_name: str, pump: bool = False) -> int:
+    def _call_get_state(self, node_name: str, pump: bool = False,
+                        timeout_limit_s: float | None = None) -> int:
         client = self._get_clients[node_name]
         timeout_s = min(1.0, self._timeout_s) if pump else self._timeout_s
-        if not client.wait_for_service(timeout_sec=timeout_s):
+        if timeout_limit_s is not None:
+            timeout_s = min(timeout_s, timeout_limit_s)
+        deadline = time.monotonic() + timeout_s
+        discovery_s = min(0.2, timeout_s) if pump else timeout_s
+        if not self._wait_service_interruptible(client, discovery_s, pump):
             return 0
+        if timeout_limit_s is not None:
+            timeout_s = max(0.0, deadline - time.monotonic())
         future = client.call_async(GetState.Request())
-        if not self._await_future(future, timeout_s, pump):
-            return 0
-        res = future.result()
+        res = self._await_future(client, future, timeout_s, pump)
         return int(res.current_state.id) if res else 0
 
     def _publish_summary(self) -> None:
+        if self._stopping.is_set() or not rclpy.ok():
+            return
         names, ids, labels = self.coordinator.summary_rows()
         msg = LifecycleSummary()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -283,6 +332,14 @@ class LifecycleManagerNode(Node):
         if not self._lock.acquire(blocking=False):
             return
         try:
+            for name in self.coordinator.managed_nodes:
+                if self._stopping.is_set():
+                    return
+                try:
+                    self.coordinator.set_state(name, self._call_get_state(name, timeout_limit_s=0.5))
+                except Exception as exc:
+                    self.coordinator.set_state(name, 0)
+                    self.get_logger().error(f'Lifecycle /{name}/get_state failed: {exc}')
             self._publish_summary()
         finally:
             self._lock.release()
@@ -305,7 +362,7 @@ class LifecycleManagerNode(Node):
                         self._call_change_state, self._call_get_state, target_node=target)
                 else:
                     ok, msg = False, f'invalid lifecycle command: {req.command}'
-            except ValueError as exc:
+            except Exception as exc:
                 ok, msg = False, str(exc)
             res.accepted = bool(ok)
             res.message = str(msg)
@@ -349,13 +406,13 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
         try:
             if rclpy.ok():
                 node.shutdown_managed()
         except Exception:
             pass
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():

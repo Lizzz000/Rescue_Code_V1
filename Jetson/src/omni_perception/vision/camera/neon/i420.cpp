@@ -77,11 +77,11 @@ inline int16x8_t chromaDelta(uint8x8_t value)
     vdupq_n_s16(128));
 }
 
-struct ColourTerms {
+struct ColorTerms {
   std::array<int32x4_t, 4> red, green, blue;
 };
 
-inline ColourTerms colourTerms(const unsigned char * u, const unsigned char * v)
+inline ColorTerms colorTerms(const unsigned char * u, const unsigned char * v)
 {
   const auto uu = chromaDelta(vld1_u8(u));
   const auto vv = chromaDelta(vld1_u8(v));
@@ -89,7 +89,7 @@ inline ColourTerms colourTerms(const unsigned char * u, const unsigned char * v)
     vmovl_s16(vget_low_s16(uu)), vmovl_s16(vget_high_s16(uu))};
   const std::array<int32x4_t, 2> vs{
     vmovl_s16(vget_low_s16(vv)), vmovl_s16(vget_high_s16(vv))};
-  ColourTerms result;
+  ColorTerms result;
   for (int part = 0; part < 2; ++part) {
     const auto red = vmlaq_n_s32(vdupq_n_s32(kRound), vs[part], kVR);
     const auto green = vmlaq_n_s32(
@@ -118,7 +118,7 @@ inline uint8x16_t neonChannel(
 }
 
 inline void neonRow(
-  const unsigned char * luma, const ColourTerms & terms, unsigned char * destination)
+  const unsigned char * luma, const ColorTerms & terms, unsigned char * destination)
 {
   const auto y = vld1q_u8(luma);
   const auto first = lumaDelta(vget_low_u8(y));
@@ -141,6 +141,12 @@ namespace vision_camera {
 cv::Mat fullRangeI420ToBgr(const cv::Mat & luma, const cv::Mat & cb, const cv::Mat & cr)
 {
   const int width = luma.cols, height = luma.rows;
+  if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 ||
+    luma.type() != CV_8UC1 || cb.type() != CV_8UC1 || cr.type() != CV_8UC1 ||
+    cb.size() != cv::Size(width / 2, height / 2) || cr.size() != cb.size())
+  {
+    return {};
+  }
 #if defined(__aarch64__)
   cv::Mat output(height, width, CV_8UC3);
   const auto work = [&](const cv::Range & range) {
@@ -153,7 +159,7 @@ cv::Mat fullRangeI420ToBgr(const cv::Mat & luma, const cv::Mat & cb, const cv::M
         auto * out1 = output.ptr<unsigned char>(pair * 2 + 1);
         int x = 0;
         for (; x <= width - 16; x += 16) {
-          const auto terms = colourTerms(u + x / 2, v + x / 2);
+          const auto terms = colorTerms(u + x / 2, v + x / 2);
           const auto offset = static_cast<std::size_t>(x) * 3;
           neonRow(y0 + x, terms, out0 + offset);
           neonRow(y1 + x, terms, out1 + offset);

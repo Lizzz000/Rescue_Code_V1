@@ -1,6 +1,7 @@
 """Rescue_omni 统一启动文件：编译参数、选择运行档案并拉起生命周期管理。"""
+import shlex
 from pathlib import Path
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import Command, LaunchConfiguration
@@ -8,15 +9,19 @@ from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 from launch_ros.parameter_descriptions import ParameterValue
 
-from omni_system.config_loader import compile_node_params, load_and_validate, route_summary, validate_baudrate
-from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PROFILES
+from omni_system.config_loader import (
+    compile_node_params, format_launch_preflight, load_and_validate, resolve_zone, validate_baudrate,
+)
+from omni_system.profiles import COMPOSABLE_PLUGINS, MANAGED_LIFECYCLE_ORDER, PROFILES, profile_roles
 
 
 def _launch_setup(context, *args, **kwargs):
     # 读取并归一化启动参数
     profile = LaunchConfiguration('profile').perform(context).strip()
-    use_composable = LaunchConfiguration('use_composable').perform(context).strip().lower() in (
-        '1', 'true', 'yes', 'on')
+    compose_text = LaunchConfiguration('use_composable').perform(context).strip().lower()
+    use_composable = compose_text in ('1', 'true', 'yes', 'on')
+    if not use_composable and compose_text not in ('0', 'false', 'no', 'off'):
+        raise RuntimeError('use_composable must be true or false')
     serial_device = LaunchConfiguration('serial_device').perform(context).strip()
     baudrate_text = LaunchConfiguration('baudrate').perform(context).strip()
     departure_zone = LaunchConfiguration('departure_zone').perform(context).strip()
@@ -27,25 +32,31 @@ def _launch_setup(context, *args, **kwargs):
     preview = preview_text == 'true'
     auto_start = LaunchConfiguration('auto_start').perform(context).strip().lower()
     config_arg = LaunchConfiguration('config').perform(context).strip()
+    override_arg = LaunchConfiguration('override').perform(context).strip()
 
     if profile not in PROFILES:
         raise RuntimeError(f'Unknown profile: {profile!r}. Expected one of {sorted(PROFILES)}')
-    roles = PROFILES[profile]
+    enable_console = LaunchConfiguration('enable_console').perform(context).strip().lower()
+    roles = profile_roles(profile, enable_console)
 
     system_share = Path(get_package_share_directory('omni_system'))
-    perception_share = (
-        Path(get_package_share_directory('omni_perception'))
-        if (not preview and 'vision' in roles) else None
-    )
+    perception_share = None
+    if 'vision' in roles:
+        try:
+            perception_share = Path(get_package_share_directory('omni_perception'))
+        except PackageNotFoundError:
+            pass
 
     cfg_path = Path(config_arg) if config_arg else (system_share / 'config' / 'robot.yaml')
     # 编译节点参数并打印路线预览
+    cfg = load_and_validate(cfg_path, system_share / 'config' / 'schema.json',
+                            Path(override_arg) if override_arg else None)
+    selection = resolve_zone(cfg, departure_zone, safe_zone)
     compiled = compile_node_params(
-        load_and_validate(cfg_path, system_share / 'config' / 'schema.json'),
+        cfg,
         workspace_root=system_share,
         vision_share=perception_share,
-        departure_zone_override=departure_zone,
-        safe_zone_override=safe_zone,
+        selection=selection,
         profile=profile,
     )
     if baudrate_text:
@@ -54,18 +65,17 @@ def _launch_setup(context, *args, **kwargs):
         raise RuntimeError('auto_start must be true or false')
     if auto_start:
         compiled['mission_node']['auto_start'] = auto_start == 'true'
-    route = LogInfo(
-        msg=f"{route_summary(compiled)} | auto_start={compiled['mission_node']['auto_start']}")
+    if serial_device:
+        compiled['chassis_node']['serial_device'] = serial_device
     if profile == 'calibration':
-        route = LogInfo(msg='底盘标定模式，仅启动底盘和相机。等待标定工具发送指令。')
+        route = LogInfo(msg='标定模式仅启动底盘和相机用于标定，不加载分割模型，不运行任务机。')
+    else:
+        route = LogInfo(msg=format_launch_preflight(compiled, selection))
     if preview:
         return [route]
 
-    if serial_device:
-        compiled['chassis_node']['serial_device'] = serial_device
-
     xacro_file = system_share / 'urdf' / 'omni_robot.urdf.xacro'
-    xacro_cmd = ['xacro ', str(xacro_file)]
+    xacro_cmd = ['xacro ', shlex.quote(str(xacro_file))]
     for key, val in compiled['urdf_args'].items():
         xacro_cmd.extend([' ', f'{key}:={val}'])
     robot_description = ParameterValue(Command(xacro_cmd), value_type=str)
@@ -84,6 +94,7 @@ def _launch_setup(context, *args, **kwargs):
     # 按档案组装进程内组件节点或独立进程节点
     composable_nodes = []
     active_managed = []
+    # 只有核心角色加入生命周期管理，调试控制台由 launch 独立托管。
     for role in roles:
         if role in COMPOSABLE_PLUGINS:
             pkg, plugin, node_name = COMPOSABLE_PLUGINS[role]
@@ -159,9 +170,12 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('profile', default_value='autonomy',
                               description='observe | teleop | calibration | autonomy'),
+        DeclareLaunchArgument('enable_console', default_value='auto',
+                              description='auto (teleop only) | true | false'),
         DeclareLaunchArgument('use_composable', default_value='false',
                               description='Run C++ lifecycle nodes in one intra-process container'),
         DeclareLaunchArgument('config', default_value=''),
+        DeclareLaunchArgument('override', default_value='', description='Local YAML overrides'),
         DeclareLaunchArgument('serial_device', default_value=''),
         DeclareLaunchArgument('baudrate', default_value=''),
         DeclareLaunchArgument('departure_zone', default_value='',

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <future>
+#include <stdexcept>
 
 namespace {
 
@@ -26,7 +27,7 @@ void checkMasks(
     config.use_blue_interior = blue;
     for (int opening : {1, 3, 5, 15}) {
       config.interior_open_ksize = opening;
-      field_detail::segmentEvidenceLab(lab, config, expected_purple, expected_interior);
+      vision_field::detail::segmentEvidenceLab(lab, config, expected_purple, expected_interior);
       cuda(lab, config, purple, interior);
       CHECK(cv::norm(purple, expected_purple, cv::NORM_INF) == 0);
       CHECK(cv::norm(interior, expected_interior, cv::NORM_INF) == 0);
@@ -68,7 +69,24 @@ void reportTime(const char * name, int samples, Step step)
 int main(int argc, char ** argv)
 {
   const auto config = field_test::productionConfig();
-  const auto cuda = field_detail::makeCudaEvidence();
+  const auto cuda = vision_field::detail::makeCudaEvidence();
+  cv::Mat purple(1, 1, CV_8U), interior(1, 1, CV_8U);
+  cuda({}, config, purple, interior);
+  CHECK(purple.empty() && interior.empty());
+  try {
+    cuda(cv::Mat(2, 2, CV_8UC1), config, purple, interior);
+    CHECK(false);
+  } catch (const std::invalid_argument &) {
+  }
+  for (int opening : {0, 2}) {
+    auto invalid = config;
+    invalid.interior_open_ksize = opening;
+    try {
+      cuda(cv::Mat(2, 2, CV_8UC3), invalid, purple, interior);
+      CHECK(false);
+    } catch (const std::invalid_argument &) {
+    }
+  }
   const auto image = cv::imread(FIELD_DATA_DIR "/site-20261123-wall-divider.png");
   CHECK(!image.empty());
   if (image.empty()) {return finishTests("field CUDA");}
@@ -115,7 +133,7 @@ int main(int argc, char ** argv)
     cv::Mat processing_lab, purple, interior;
     cv::resize(lab, processing_lab, {config.proc_width, config.proc_height});
     reportTime("CPU masks", 100, [&] {
-      field_detail::segmentEvidenceLab(processing_lab, config, purple, interior);
+      vision_field::detail::segmentEvidenceLab(processing_lab, config, purple, interior);
     });
     reportTime("CUDA masks incl. transfers", 100, [&] {
       cuda(processing_lab, config, purple, interior);

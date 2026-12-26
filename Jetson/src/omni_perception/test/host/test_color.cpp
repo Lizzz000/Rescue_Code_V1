@@ -12,7 +12,7 @@
 
 namespace {
 
-using field_detail::HueSector;
+using vision_field::detail::HueSector;
 
 uchar classifyBgr(const HueSector & sector, const cv::Vec3b & bgr)
 {
@@ -98,7 +98,7 @@ void shadowScalarEquivalence(const FieldConfig & config)
         }
         const cv::Mat lab_before = lab_parent.clone(), seeds_before = seed_parent.clone();
         const auto expected = scalarShadow(lab, seeds, sector);
-        const auto actual = field_detail::shadowGeometryMask(lab, seeds, sector);
+        const auto actual = vision_field::detail::shadowGeometryMask(lab, seeds, sector);
         CHECK(cv::countNonZero(actual != expected) == 0);
         CHECK(cv::norm(lab_parent, lab_before, cv::NORM_INF) == 0);
         CHECK(cv::norm(seed_parent, seeds_before, cv::NORM_INF) == 0);
@@ -109,12 +109,23 @@ void shadowScalarEquivalence(const FieldConfig & config)
 
 }  // namespace
 
-void testColourClassification()
+void testColorClassification()
 {
   Group group("colour classification");
   const FieldConfig config = productionConfig();
   const HueSector purple = HueSector::purple(config);
   const HueSector red = HueSector::interior(config);
+  auto neutral_cfg = config;
+  neutral_cfg.red_chroma_ratio_min = neutral_cfg.blue_chroma_ratio_min = 0.0;
+  neutral_cfg.purple_chroma_ratio_min = 0.0;
+  for (const int light : {0, 64, 128, 255}) {
+    const cv::Vec3b neutral(light, 128, 128);
+    CHECK(!HueSector::purple(neutral_cfg).classify(neutral.val));
+    CHECK(!HueSector::interior(neutral_cfg).classify(neutral.val));
+    neutral_cfg.use_blue_interior = true;
+    CHECK(!HueSector::interior(neutral_cfg).classify(neutral.val));
+    neutral_cfg.use_blue_interior = false;
+  }
   // 场景生成器与真机录屏的代表色（BGR）。
   const cv::Vec3b tape(190, 95, 120), board(70, 72, 160), recorded_red(72, 72, 146);
   const cv::Vec3b wood(70, 110, 160), white(222, 224, 226), black(32, 32, 35), blue(170, 80, 30);
@@ -169,7 +180,7 @@ void testColourClassification()
       cv::cvtColor(source, lab_roi, cv::COLOR_BGR2Lab);
       const cv::Mat lab_before = lab_roi.clone();
       cv::Mat reused_purple, reused_interior;
-      field_detail::segmentLab(lab_roi, selected, reused_purple, reused_interior);
+      vision_field::detail::segmentLab(lab_roi, selected, reused_purple, reused_interior);
       CHECK(cv::countNonZero(reused_purple != from_bgr_purple) == 0);
       CHECK(cv::countNonZero(reused_interior != from_bgr_interior) == 0);
       CHECK(cv::norm(parent, before, cv::NORM_INF) == 0);
@@ -197,7 +208,7 @@ void testColourClassification()
   bad.red_hue_lo_deg = config.purple_hue_hi_deg - 1.0;
   CHECK(rejects(bad));
   bad = config;
-  bad.red_chroma_ratio_min = field_detail::kMaxChromaRatio + 0.1;
+  bad.red_chroma_ratio_min = vision_field::detail::kMaxChromaRatio + 0.1;
   CHECK(rejects(bad));
   CHECK(!rejects(config));
 

@@ -8,7 +8,7 @@
 #include <numeric>
 #include <unordered_map>
 
-namespace yolo_detail
+namespace vision::detail
 {
 namespace
 {
@@ -77,6 +77,8 @@ const std::vector<Candidate> & CandidateDecoder::select(
   const auto rows = output.rows;
   const float gain = output.gain, pad_x = output.pad_x, pad_y = output.pad_y;
   candidates_.clear();
+  kept_.clear();
+  if (options.max_detections <= 0) {return kept_;}
   candidates_.reserve(std::min<std::size_t>(rows, 64));
   if (output.end_to_end) {
     const std::size_t stride = output.features;
@@ -113,10 +115,9 @@ const std::vector<Candidate> & CandidateDecoder::select(
     }
   }
 
-  const auto maximum = static_cast<std::size_t>(std::max(1, options.max_detections));
+  const auto maximum = static_cast<std::size_t>(options.max_detections);
   // 只与同类已保留框比较。用稀疏键支持模型返回的非连续类号。
   std::unordered_map<int, std::vector<const Candidate *>> by_class;
-  kept_.clear();
   kept_.reserve(std::min(maximum, candidates_.size()));
   const auto consider = [&](const Candidate & candidate) {
       auto & previous = by_class[candidate.cls];
@@ -149,4 +150,4 @@ const std::vector<Candidate> & CandidateDecoder::select(
   }
   return kept_;
 }
-}  // namespace yolo_detail
+}  // namespace vision::detail

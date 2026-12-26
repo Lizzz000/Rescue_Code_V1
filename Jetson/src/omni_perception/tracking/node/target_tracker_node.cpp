@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tracking/node/target_tracker_node.hpp"
-#include "tracking/node/track_ros_conversion.hpp"
+#include "tracking/node/track_ros_convert.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -58,6 +59,7 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_activate(
     return ret;
   }
   active_ = true;
+  clearOutputs(now());
   timeout_timer_ = create_wall_timer(
     std::chrono::milliseconds(100),
     [this] {checkTimeout();});
@@ -68,10 +70,9 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_activate(
 TargetTrackerNode::CallbackReturn TargetTrackerNode::on_deactivate(
   const rclcpp_lifecycle::State & state)
 {
-  active_ = false;
   timeout_timer_.reset();
-  if (tracker_) {tracker_->reset();}
-  if (selector_) {selector_->reset();}
+  clearOutputs(now());
+  active_ = false;
   last_header_ = std_msgs::msg::Header();
   frame_gate_.clear(0);
   RCLCPP_INFO(get_logger(), "target_tracker_node deactivated");
@@ -97,12 +98,13 @@ void TargetTrackerNode::releaseResources()
   detections_sub_.reset();
   mode_sub_.reset();
   mission_sub_.reset();
-  tracks_pub_.reset();
-  target_pub_.reset();
+  if (active_) {clearOutputs(now());}
+  active_ = false;
   tracker_.reset();
   selector_.reset();
+  tracks_pub_.reset();
+  target_pub_.reset();
   session_.reset();
-  active_ = false;
   enabled_ = false;
   mission_stamp_ns_ = 0;
   mission_state_.reset();
@@ -154,19 +156,39 @@ void TargetTrackerNode::declareAndLoadParameters()
     *this, "cargo_lateral_gate_norm", descriptor);
   const double speed = rescue::declareRequired<double>(*this, "grasp_advance_speed_mps", descriptor);
   const double duration = rescue::declareRequired<double>(*this, "grasp_advance_duration_s", descriptor);
+  if (!std::isfinite(speed) || speed < 0.0) {
+    throw rescue::ConfigurationError("grasp_advance_speed_mps must be finite and nonnegative");
+  }
+  if (!std::isfinite(duration) || duration < 0.0) {
+    throw rescue::ConfigurationError("grasp_advance_duration_s must be finite and nonnegative");
+  }
   selection.advance_m = speed * duration;
   selection.orange_class = rescue::declareRequired<std::int64_t>(*this, "orange_class_id", descriptor);
   selection.first_single_green = rescue::declareRequired<bool>(
     *this, "first_trip_single_green", descriptor);
-  const auto capacity = rescue::declareRequired<int>(*this, "max_targets_per_trip", descriptor);
-  if (capacity < 0) {throw rescue::ConfigurationError("max_targets_per_trip must be nonnegative");}
+  const auto capacity = rescue::declareRequired<std::int64_t>(*this, "max_targets_per_trip", descriptor);
+  if (capacity < 0 || capacity > std::numeric_limits<std::uint32_t>::max()) {
+    throw rescue::ConfigurationError("max_targets_per_trip must fit uint32");
+  }
   selection.capacity = static_cast<std::uint32_t>(capacity);
   if (first_class < 0 || first_class == blue ||
-    std::find(classes.begin(), classes.end(), first_class) == classes.end() ||
-    mission_topic.empty() || mission_topic.find_first_of(" \t\n\r\f\v") != std::string::npos)
+    std::find(classes.begin(), classes.end(), first_class) == classes.end())
   {
     throw rescue::ConfigurationError("first class must be a non-blue candidate");
   }
+  if (selection.orange_class < 0 || selection.orange_class == blue ||
+    selection.orange_class == first_class)
+  {
+    throw rescue::ConfigurationError("orange_class_id must differ from blue and first class");
+  }
+  const auto checkTopic = [](const std::string & topic, const char * name) {
+      if (topic.empty() || topic.find_first_of(" \t\n\r\f\v") != std::string::npos) {
+        throw rescue::ConfigurationError(std::string(name) + " must be nonempty and contain no whitespace");
+      }
+    };
+  checkTopic(mission_topic, "mission_status_topic");
+  checkTopic(detections_topic, "detections_topic");
+  checkTopic(active_task_topic, "active_task_topic");
 
   try {
     settings_ = {
@@ -253,6 +275,10 @@ void TargetTrackerNode::missionCallback(
 void TargetTrackerNode::detectionsCallback(
   const vision_msgs::msg::Detection2DArray::ConstSharedPtr & msg)
 {
+  if (!rclcpp::ok(get_node_base_interface()->get_context())) {
+    clearOutputs(builtin_interfaces::msg::Time{});
+    return;
+  }
   if (!active_ || !enabled_ || !tracker_ || !selector_) {return;}
   const auto current = now().nanoseconds();
   std::int64_t stamp;
@@ -271,14 +297,18 @@ void TargetTrackerNode::detectionsCallback(
       if (detection.hypothesis &&
         RecognitionValueValidation::classId(*detection.hypothesis) == blue_id_)
       {
-        fresh_blues_.push_back(detection.box);
+        if (eligibleBlueObstacle(detection, settings_.tracker.detection_threshold)) {
+          fresh_blues_.push_back(detection.box);
+        } else {
+          detection.hypothesis.reset();
+        }
       }
       return detection;
     });
   const auto selected = selector_->select(tracks, fresh_blues_);
   auto target_msg = TrackRosConversion::selected(tracks, selected, msg->header);
 
-  if (tracks_pub_ && tracks_pub_->is_activated() && tracks_pub_->get_subscription_count() > 0) {
+  if (rescue::qos::hasSubscribers(tracks_pub_)) {
     tracks_pub_->publish(TrackRosConversion::tracked(std::move(tracks), msg->header));
   }
   if (target_pub_ && target_pub_->is_activated()) {
@@ -293,11 +323,11 @@ void TargetTrackerNode::clearOutputs(const builtin_interfaces::msg::Time & stamp
 {
   if (tracker_) {tracker_->reset();}
   if (selector_) {selector_->reset();}
-  if (!active_) {return;}
+  if (!active_ || !rclcpp::ok(get_node_base_interface()->get_context())) {return;}
   vision_msgs::msg::Detection2DArray empty;
   empty.header = last_header_;
   empty.header.stamp = stamp;
-  if (tracks_pub_ && tracks_pub_->is_activated() && tracks_pub_->get_subscription_count() > 0) {
+  if (rescue::qos::hasSubscribers(tracks_pub_)) {
     tracks_pub_->publish(empty);
   }
   if (target_pub_ && target_pub_->is_activated()) {

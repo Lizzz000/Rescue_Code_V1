@@ -20,8 +20,8 @@
 #include <utility>
 #include <vector>
 
-// field_detail 是包内跨实现文件使用的命名空间；声明不属于节点或对外消息接口。
-namespace field_detail {
+// vision_field::detail 是包内跨实现文件使用的命名空间；声明不属于节点或对外消息接口。
+namespace vision_field::detail {
 
 // 对样本副本求上中位数（偶数个取 sorted[n/2]）；空样本抛 std::invalid_argument。
 // 只保证 middle 落在完整排序后的对应位置，不为取一个值排序全部样本；调用方原始顺序不变。
@@ -133,7 +133,11 @@ struct VisibleHalves
   double confidence = 0.0;
   bool near_clipped = false;
 };
+bool clippedGroundEdge(const rescue::CameraProjection & camera, const FieldConfig & cfg,
+  cv::Size size, bool left, const cv::Point2f & outside_far, const std::vector<cv::Point2f> & divider,
+  cv::Point2f & outside_near, cv::Point2f & divider_near);
+
 VisibleHalves findVisibleHalves(
   const cv::Mat & lab, const cv::Mat & walls, const cv::Mat & ground, const FieldConfig & cfg);
 
-}  // namespace field_detail
+}  // namespace vision_field::detail

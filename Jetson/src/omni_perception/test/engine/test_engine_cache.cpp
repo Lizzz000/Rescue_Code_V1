@@ -49,49 +49,53 @@ void checkIdentity(const fs::path & directory)
   // IR 10，GraphProto.name 为 g。这里只测试权重存储与身份，不依赖 ONNX 解析器。
   unsigned char embedded[]{0x08, 0x0a, 0x3a, 0x03, 0x12, 0x01, 'g'};
   check(vision::writeBinaryComplete(model, embedded, sizeof(embedded)), "写入内嵌模型");
-  EngineCache::Identity id;
+  vision::engine_cache::Identity id;
   id.precision = "fp16";
   id.gpu = "Orin/sm87";
   id.tensor_rt = "10.3.0";
   id.builder_revision = "dual-v4";
   id.calibration = "none";
   std::string error;
-  check(EngineCache::readModel(model, id, error), "接受内嵌模型");
-  const auto key = EngineCache::key(id);
+  check(vision::engine_cache::readModel(model, id, error), "接受内嵌模型");
+  const auto key = vision::engine_cache::key(id);
   check(key == "436749700d9260dd", "沿用既有 GPU 稳定键");
-  const auto paths = EngineCache::paths(directory, id);
+  const auto paths = vision::engine_cache::paths(directory, id);
   check(paths.engine == directory / ("blocks." + key + ".trt") &&
-    paths.timing == directory / ("blocks." + key + ".timing.cache") &&
     paths.calibration == directory / ("blocks." + key + ".trt.calib"), "附属缓存共享身份");
 
   fs::last_write_time(model, fs::last_write_time(model) - std::chrono::hours(1));
-  check(EngineCache::readModel(model, id, error) && EngineCache::key(id) == key,
+  check(vision::engine_cache::readModel(model, id, error) && vision::engine_cache::key(id) == key,
     "单独改变文件时间不重建");
   auto changed = id;
+  changed.content_hash = "new_model";
+  check(vision::engine_cache::paths(directory, changed).timing == paths.timing &&
+    vision::engine_cache::paths(directory, changed).engine != paths.engine, "模型变化仅复用计时缓存");
+  changed = id;
   changed.dla_core = 0;
-  check(EngineCache::key(changed) == "b5438022ac490721", "严格 DLA 不复用旧混合 GPU 计划");
+  check(vision::engine_cache::paths(directory, changed).timing != paths.timing, "DLA 独立计时缓存");
+  check(vision::engine_cache::key(changed) == "b5438022ac490721", "严格 DLA 不复用旧混合 GPU 计划");
   changed.dla_core = 1;
-  check(EngineCache::key(changed) != "b5438022ac490721", "DLA 核心选择参与缓存键");
+  check(vision::engine_cache::key(changed) != "b5438022ac490721", "DLA 核心选择参与缓存键");
   changed = id;
   changed.precision = "int8";
-  check(EngineCache::key(changed) != key, "精度参与缓存键");
+  check(vision::engine_cache::key(changed) != key, "精度参与缓存键");
   const auto image = directory / "sample.png";
   check(vision::writeBinaryComplete(image, "a", 1), "写入标定样本");
   changed.calibration = calibrationDatasetFingerprint(directory.string());
-  const auto first = EngineCache::key(changed);
+  const auto first = vision::engine_cache::key(changed);
   check(vision::writeBinaryComplete(image, "b", 1), "等长替换标定样本");
   changed.calibration = calibrationDatasetFingerprint(directory.string());
-  check(EngineCache::key(changed) != first, "标定集按内容区分");
+  check(vision::engine_cache::key(changed) != first, "标定集按内容区分");
 
   embedded[6] = 'h';
   check(vision::writeBinaryComplete(model, embedded, sizeof(embedded)) &&
-    EngineCache::readModel(model, id, error) && EngineCache::key(id) != key, "等长模型按内容区分");
+    vision::engine_cache::readModel(model, id, error) && vision::engine_cache::key(id) != key, "等长模型按内容区分");
   const unsigned char external[]{0x08, 0x0a, 0x3a, 0x04, 0x2a, 0x02, 0x70, 0x01};
   check(vision::writeBinaryComplete(model, external, sizeof(external)) &&
-    !EngineCache::readModel(model, id, error) && error.find("external") != std::string::npos,
+    !vision::engine_cache::readModel(model, id, error) && error.find("external") != std::string::npos,
     "查缓存前拒绝外部权重");
   check(vision::writeBinaryComplete(model, embedded, sizeof(embedded) - 1) &&
-    !EngineCache::readModel(model, id, error), "拒绝截断的 ONNX");
+    !vision::engine_cache::readModel(model, id, error), "拒绝截断的 ONNX");
 }
 
 std::string read(const fs::path & path)

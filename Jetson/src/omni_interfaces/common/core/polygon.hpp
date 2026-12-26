@@ -14,7 +14,7 @@
 
 // 容差按自身对角线归一化，
 // 不依赖外部图像尺寸，也不混用像素和鸟瞰坐标的尺度。
-namespace PolygonValidation
+namespace polygon_validation
 {
 /// 纯几何点，坐标已转成 double。
 struct Point2

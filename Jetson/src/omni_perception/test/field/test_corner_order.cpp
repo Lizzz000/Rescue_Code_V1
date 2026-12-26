@@ -5,7 +5,10 @@
 #include <cmath>
 
 namespace {
-struct Point {double x, y;};
+struct Point {
+  double x, y;
+  bool operator==(const Point & other) const {return x == other.x && y == other.y;}
+};
 using Quad = std::vector<Point>;
 
 bool sameOrder(const Quad & actual, const Quad & expected)
@@ -48,7 +51,7 @@ void permutations(const Quad & expected)
   do {
     Quad input;
     for (int i : order) {input.push_back(expected[i]);}
-    const auto result = field_detail::orderCorners(input);
+    const auto result = vision_field::detail::orderCorners(input);
     CHECK(sameOrder(result, expected));
     CHECK(clockwiseRing(result));
   } while (std::next_permutation(order.begin(), order.end()));
@@ -58,6 +61,12 @@ void permutations(const Quad & expected)
 int main()
 {
   Group group("corner order");
+  CHECK(vision_field::detail::orderCorners(Quad{}).empty());
+  CHECK(vision_field::detail::orderCorners(Quad{{0, 0}, {1, 0}, {1, 1}, {NAN, 1}}).empty());
+  const Quad rotated_quad{{1, 0}, {1, 1}, {0, 1}, {0, 0}};
+  int edges[]{1, 2, 3, 0};
+  vision_field::detail::reorderEdges(rotated_quad, vision_field::detail::orderCorners(rotated_quad), edges);
+  CHECK(edges[0] == 0 && edges[1] == 1 && edges[2] == 2 && edges[3] == 3);
   permutations(rotated(10, 2, 0));
   permutations(rotated(2, 10, 20));
   permutations(rotated(2, 10, -20));
@@ -69,7 +78,7 @@ int main()
   permutations(after_diagonal);
   // 精确 45° 的对称正方形没有唯一物理宽边；只要求确定性、环绕顺序及两种合法方向之一。
   const auto diagonal = rotated(10, 10, 45);
-  const auto diagonal_order = field_detail::orderCorners(diagonal);
+  const auto diagonal_order = vision_field::detail::orderCorners(diagonal);
   auto alternative = diagonal;
   std::rotate(alternative.begin(), alternative.begin() + 3, alternative.end());
   CHECK(sameOrder(diagonal_order, diagonal) || sameOrder(diagonal_order, alternative));
@@ -79,7 +88,7 @@ int main()
     const auto expected = rotated(2, 10, 20 + i * 0.01);
     auto shuffled = expected;
     std::rotate(shuffled.begin(), shuffled.begin() + (i + 12) % 4, shuffled.end());
-    CHECK(sameOrder(field_detail::orderCorners(shuffled), expected));
+    CHECK(sameOrder(vision_field::detail::orderCorners(shuffled), expected));
   }
   return finishTests("field corner order");
 }

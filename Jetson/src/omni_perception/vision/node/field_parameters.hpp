@@ -6,8 +6,8 @@
 // Copyright 2026 li
 // SPDX-License-Identifier: Apache-2.0
 // ROS 适配只维护字段名和类型；默认值来自统一配置，纯场地核心不读取配置文件。
-#include <omni_interfaces/common/core.hpp>
 #include <omni_interfaces/common/ros/ros.hpp>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -67,6 +67,9 @@ inline FieldConfig readFieldParameters(const NodeT & node)
   // 地面向量仅用相对位置，原点取相机正下方。
   camera.x_m = camera.y_m = 0.0;
   if (camera.image_width_px <= 0 || camera.image_height_px <= 0 ||
+    !std::isfinite(camera.fx_px) || !std::isfinite(camera.fy_px) ||
+    !std::isfinite(camera.cx_px) || !std::isfinite(camera.cy_px) ||
+    !std::isfinite(camera.z_m) || !std::isfinite(camera.pitch_rad) ||
     !(camera.fx_px > 0 && camera.fy_px > 0 && camera.z_m > 0))
   {
     throw rescue::ConfigurationError("field projection requires image dimensions, focal lengths and height");

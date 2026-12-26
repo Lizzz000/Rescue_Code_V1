@@ -295,7 +295,7 @@ def robot_to_world(point, pose):
 
 
 def projective_center(points):
-    """四边形对角线交点，与 FieldGeometry::projectiveCenter 相同。"""
+    """四边形对角线交点，与 field_geometry::projectiveCenter 相同。"""
     if len(points) != 4:
         return None
     ax = points[2][0] - points[0][0]

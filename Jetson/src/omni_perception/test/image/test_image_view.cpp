@@ -36,7 +36,7 @@ void labelPacking()
   source.at<std::uint8_t>(1, 0) = 128;
   source.at<std::uint8_t>(1, 1) = 255;
   sensor_msgs::msg::Image packed;
-  vision_ros::image_detail::packPixels(source.colRange(0, 2), packed);
+  vision_ros::detail::packPixels(source.colRange(0, 2), packed);
   CHECK(packed.height == 2 && packed.width == 2 && packed.step == 2);
   CHECK((packed.data == std::vector<std::uint8_t>{0, 1, 128, 255}));
 }

@@ -23,17 +23,29 @@ class GroundCamera:
             raise ValueError('相机内参、俯角或高度无效')
 
     def project(self, pixels, shape):
-        # 对齐 camera_projection.hpp 的 imageToBodyAt，地面高度为 0。
-        source = (pixels + 0.5) * (np.array(self.size) / shape[::-1]) - 0.5
-        # 只矫正光流跟踪点，避免对整帧执行去畸变。
+        ground, _ = self._project_valid(pixels, shape)
+        return ground
+
+    def _project_valid(self, pixels, shape):
+        # 保留原索引，前后两帧必须使用同一组有效地标。
+        pixels = np.asarray(pixels, dtype=float)
+        height, width = shape[:2]
+        valid = np.isfinite(pixels).all(axis=1)
+        valid &= (pixels >= 0).all(axis=1) & (pixels < [width, height]).all(axis=1)
+        indices = np.flatnonzero(valid)
+        source = (pixels[indices] + 0.5) * (np.array(self.size) / [width, height]) - 0.5
         if self.distortion.size and len(source):
             source = cv2.undistortPoints(source, self.intrinsics, self.distortion,
                                          P=self.intrinsics).reshape(-1, 2)
         u, v = source.T
         down = (v - self.cy) / self.fy
-        depth = self.xyz[2] / (self.s + self.c * down)
-        return self.xyz[:2] + np.column_stack((
-            depth * (self.c - self.s * down), -depth * (u - self.cx) / self.fx))
+        denom = self.s + self.c * down
+        valid = np.isfinite(source).all(axis=1) & (denom > 1e-6)
+        depth = self.xyz[2] / denom[valid]
+        ground = self.xyz[:2] + np.column_stack((
+            depth * (self.c - self.s * down[valid]), -depth * (u[valid] - self.cx) / self.fx))
+        finite = np.isfinite(ground).all(axis=1)
+        return ground[finite], indices[valid][finite]
 
     def corners(self, frame):
         h, w = frame.shape
@@ -49,8 +61,10 @@ class GroundCamera:
         points = self.corners(before)
         tracked, status, _ = cv2.calcOpticalFlowPyrLK(before, after, points, None)
         valid = status.ravel().astype(bool)
-        old = self.project(points[valid, 0], before.shape)
-        new = self.project(tracked[valid, 0], after.shape)
+        old, old_ids = self._project_valid(points[valid, 0], before.shape)
+        new, new_ids = self._project_valid(tracked[valid, 0], after.shape)
+        _, old_rows, new_rows = np.intersect1d(old_ids, new_ids, assume_unique=True, return_indices=True)
+        old, new = old[old_rows], new[new_rows]
         # 静止地标在前一车体系中的位置 = 平移 + R(yaw) * 新坐标。
         c, s = np.cos(yaw), np.sin(yaw)
         offsets = old - new @ np.array([[c, s], [-s, c]])

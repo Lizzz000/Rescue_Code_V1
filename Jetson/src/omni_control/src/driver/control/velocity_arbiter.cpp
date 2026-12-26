@@ -252,7 +252,8 @@ Twist2D VelocityArbiter::applyMinSpeedFloor(const Twist2D & in) const
   Twist2D out = in;
   double lin = std::hypot(out.vx, out.vy);
   const double wz_abs = std::fabs(out.wz);
-  const bool wz_moving = limits_.min_wz_rad_s > 0.0 && wz_abs >= limits_.min_wz_rad_s;
+  const bool wz_moving = wz_abs >=
+    (limits_.min_wz_rad_s > 0.0 ? limits_.min_wz_rad_s : kMotionEps);
   // 仅在底盘尚未克服静摩擦滚动时按原方向抬升最小线速度/角速度，避免直行微调纠偏时左右摆动。
   if (limits_.min_linear_mps > 0.0 && lin > kMotionEps && lin < limits_.min_linear_mps &&
     !wz_moving)
@@ -265,7 +266,8 @@ Twist2D VelocityArbiter::applyMinSpeedFloor(const Twist2D & in) const
       lin = floor_lin;
     }
   }
-  const bool lin_moving = limits_.min_linear_mps > 0.0 && lin >= limits_.min_linear_mps;
+  const bool lin_moving = lin >=
+    (limits_.min_linear_mps > 0.0 ? limits_.min_linear_mps : kMotionEps);
   if (limits_.min_wz_rad_s > 0.0 && wz_abs > kMotionEps && wz_abs < limits_.min_wz_rad_s &&
     !lin_moving)
   {

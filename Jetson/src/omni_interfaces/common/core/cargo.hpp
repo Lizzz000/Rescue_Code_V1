@@ -46,7 +46,7 @@ constexpr const char * pickupRejection(
     if (counts.orange > 0 || edge.orange > 0 || counts.black > 0 || edge.black > 0) {
       return "first trip only green";
     }
-    if (single_green && (counts.green + edge.green) != 1) {
+    if (single_green && static_cast<std::uint64_t>(counts.green) + edge.green != 1U) {
       return "first trip requires one green";
     }
   }

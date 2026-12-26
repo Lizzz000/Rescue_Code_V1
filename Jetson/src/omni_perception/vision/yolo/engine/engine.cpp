@@ -2,9 +2,10 @@
 // 缓存身份和内嵌 ONNX 读取在 engine_cache.cpp。
 // 逐帧推理不经过这里。生产启动只加载已经建好的引擎。
 #include "yolo/engine/engine.hpp"
-#include "yolo/tensorrt/tensorrt.hpp"
+#include "yolo/tensorrt/int8_calibrator.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -377,12 +378,13 @@ std::vector<char> readBinary(const std::filesystem::path & path)
 {
   std::ifstream f(path, std::ios::binary);
   if (!f) {return std::vector<char>();}
-  return std::vector<char>(std::istreambuf_iterator<char>(f),
-                           std::istreambuf_iterator<char>());
+  std::vector<char> data(std::istreambuf_iterator<char>(f), {});
+  if (f.bad()) {return {};}
+  return data;
 }
 
 static bool buildOnce(
-  const std::filesystem::path & onnx, const EngineCache::Paths & paths,
+  const std::filesystem::path & onnx, const vision::engine_cache::Paths & paths,
   const BuildOptions & options,
   const std::string & precision, std::string & error_out,
   BuildCancellation & cancellation)
@@ -508,7 +510,7 @@ static bool buildOnce(
 
     calibrator = std::make_unique<ImageFolderCalibrator>(
       options.int8_calib_dir, input_size, paths.calibration.string(),
-      network->getInput(0)->getName(), &cancellation);
+      inputs.front().name, &cancellation);
     if (cancelled()) {return false;}
     if (calibrator->imageCount() == 0) {
       error_out = "no calibration images in " + options.int8_calib_dir;
@@ -576,11 +578,11 @@ bool isEnginePath(const std::string & path)
 
 static bool cacheIdentity(
   const std::filesystem::path & model, const BuildOptions & options,
-  EngineCache::Identity & identity, std::string & error)
+  vision::engine_cache::Identity & identity, std::string & error)
 {
   const auto precision = buildPrecision(options, NV_TENSORRT_MAJOR, error);
   if (precision.empty()) {return false;}
-  if (!EngineCache::readModel(model, identity, error)) {return false;}
+  if (!vision::engine_cache::readModel(model, identity, error)) {return false;}
   identity.precision = precision;
   identity.dla_core = options.dla_core;
   identity.gpu = deviceSignature();
@@ -595,12 +597,12 @@ static bool cacheIdentity(
 
 std::string cacheKey(const std::string & onnx_path, const BuildOptions & options)
 {
-  EngineCache::Identity identity;
+  vision::engine_cache::Identity identity;
   std::string error;
   if (!cacheIdentity(std::filesystem::canonical(onnx_path), options, identity, error)) {
     throw std::runtime_error("cannot create engine cache identity: " + error);
   }
-  return EngineCache::key(identity);
+  return vision::engine_cache::key(identity);
 }
 
 
@@ -647,13 +649,13 @@ BuildResult resolveEngine(const std::string & model_path, const BuildOptions & o
   std::error_code ec;
   const auto real_model = std::filesystem::canonical(model_path, ec);
   if (ec) {result.error = "cannot resolve ONNX path: " + ec.message(); return result;}
-  EngineCache::Identity identity;
+  vision::engine_cache::Identity identity;
   if (!cacheIdentity(real_model, options, identity, result.error) || cancelled()) {return result;}
 
   // 默认写入真实模型所在目录，避免符号链接把缓存引向临时安装目录。
   const auto directory = options.cache_dir.empty() ?
     real_model.parent_path() : std::filesystem::path(options.cache_dir);
-  const auto current = EngineCache::paths(directory, identity);
+  const auto current = vision::engine_cache::paths(directory, identity);
   const bool cached = std::filesystem::exists(current.engine, ec);
   if (ec) {result.error = "cannot inspect engine cache: " + ec.message(); return result;}
 

@@ -173,7 +173,7 @@ private:
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
 // 离线缓存由完整模型内容、运行环境和构建条件共同确定，不依赖文件时间戳。
-namespace EngineCache
+namespace vision::engine_cache
 {
 struct Identity
 {
@@ -193,7 +193,7 @@ struct Paths
 };
 
 Paths paths(const std::filesystem::path & directory, const Identity & identity);
-}  // namespace EngineCache
+}  // namespace vision::engine_cache
 
 
 // Copyright 2026 jetson_yolo integration

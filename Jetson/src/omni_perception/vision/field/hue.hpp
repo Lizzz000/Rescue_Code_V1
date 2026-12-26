@@ -2,7 +2,7 @@
 
 struct FieldConfig;
 
-namespace field_detail {
+namespace vision_field::detail {
 
 // OpenCV 八位 Lab 的 a/b 偏移、相对色度定点移位和 NEON 可表示的色度上限。
 constexpr int kLabOffset = 128;
@@ -27,7 +27,7 @@ struct HueSector
     const int light = lab[0];
     const int chroma = (a < 0 ? -a : a) + (b < 0 ? -b : b);
     // 像素须在下界逆时针侧、上界顺时针侧，并满足相对色度与亮度门槛。
-    const bool inside = lo_a * b - lo_b * a >= 0 && a * hi_b - b * hi_a >= 0;
+    const bool inside = chroma != 0 && lo_a * b - lo_b * a >= 0 && a * hi_b - b * hi_a >= 0;
     const bool vivid = (chroma << kChromaShift) >= ratio_q * light;
     return inside && vivid && light >= light_lo && light <= light_hi ? 255 : 0;
   }
@@ -37,4 +37,4 @@ struct HueSector
   unsigned char light_lo, light_hi;
 };
 
-}  // namespace field_detail
+}  // namespace vision_field::detail

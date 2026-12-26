@@ -5,10 +5,11 @@
 #include "field/cuda/kernels.cuh"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
-namespace field_detail {
+namespace vision_field::detail {
 namespace {
 
 void check(cudaError_t status, const char * operation)
@@ -41,20 +42,41 @@ public:
 
   void segment(const cv::Mat & lab, const FieldConfig & config, cv::Mat & purple, cv::Mat & interior)
   {
+    if (lab.empty()) {
+      purple.release();
+      interior.release();
+      return;
+    }
+    if (lab.dims != 2 || lab.type() != CV_8UC3) {
+      throw std::invalid_argument("field CUDA evidence requires a 2D CV_8UC3 Lab image");
+    }
+    if (config.interior_open_ksize < 1 || config.interior_open_ksize % 2 == 0) {
+      throw std::invalid_argument("interior_open_ksize must be positive and odd");
+    }
     const int width = lab.cols;
     const int height = lab.rows;
     const size_t area = lab.total();
     if (area > capacity_) {
+      check(cudaStreamSynchronize(stream_), "finish field CUDA transfers before resize");
       capacity_ = 0;
+      mapped_host_ = nullptr;
       check(cudaFree(std::exchange(device_, nullptr)), "release field CUDA buffers");
       if (host_) {check(cudaFreeHost(std::exchange(host_, nullptr)), "release field transfer buffers");}
       // Orin 的输入和输出共享页锁定内存。独立显卡可把静态内色输出复用为形态学工作掩膜。
       check(cudaMalloc(&device_, (mapped_ ? 2 : 6) * area), "allocate field CUDA buffers");
-      check(cudaHostAlloc(&host_, 5 * area, mapped_ ? cudaHostAllocMapped : cudaHostAllocDefault),
+      unsigned char * host = nullptr;
+      check(cudaHostAlloc(&host, 5 * area, mapped_ ? cudaHostAllocMapped : cudaHostAllocDefault),
         "allocate field transfer buffers");
       if (mapped_) {
-        check(cudaHostGetDevicePointer(&mapped_host_, host_, 0), "map field CUDA transfer buffers");
+        unsigned char * mapped = nullptr;
+        const auto status = cudaHostGetDevicePointer(&mapped, host, 0);
+        if (status != cudaSuccess) {
+          cudaFreeHost(host);
+          check(status, "map field CUDA transfer buffers");
+        }
+        mapped_host_ = mapped;
       }
+      host_ = host;
       capacity_ = area;
     }
     auto * device_lab = mapped_ ? mapped_host_ : device_ + area;
@@ -115,4 +137,4 @@ FieldLocator::SegmentEvidence makeCudaEvidence()
     };
 }
 
-}  // namespace field_detail
+}  // namespace vision_field::detail

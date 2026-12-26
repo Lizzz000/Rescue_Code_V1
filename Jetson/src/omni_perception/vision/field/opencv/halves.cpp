@@ -8,7 +8,7 @@
 #include <limits>
 #include <optional>
 
-namespace field_detail {
+namespace vision_field::detail {
 namespace {
 
 // 半区候选的两条色边界先校直到单位四边形。近墙挡住的地面仍沿两侧直线延伸。
@@ -103,6 +103,7 @@ std::optional<double> bandMiddle(const cv::Mat & lab, const cv::Mat & floor, con
     if (pixel.x < 0) {return std::nullopt;}
     const auto value = lab.at<cv::Vec3b>(pixel);
     const bool dark = chroma(value) <= max_chroma && value[0] <= max_light;
+    if (i == 0 && dark) {return std::nullopt;}
     if (dark && first < 0) {first = i;}
     if (dark || first < 0) {continue;}
     const double width = (i - first) * kStep;
@@ -151,46 +152,6 @@ struct HalfCandidate
   double confidence = 0;
   bool near_clipped = false;
 };
-
-// 投放时近墙底边会先出画。只从本帧实测远端内沿与黑带在地面上的交点和方向恢复深度，
-// 不把画面下沿当作墙底。半区实际宽度、黑带方向、近墙确实出画三项须同时吻合。
-bool clippedGroundEdge(const rescue::CameraProjection & camera, const FieldConfig & cfg,
-  cv::Size size, bool left, const cv::Point2f & outside_far, const std::vector<cv::Point2f> & divider,
-  cv::Point2f & outside_near, cv::Point2f & divider_near)
-{
-  const auto ground = [&](const cv::Point2f & pixel, cv::Point2d & xy) {
-      return camera.imageToBodyAt(pixel.x / size.width, pixel.y / size.height, 0, xy.x, xy.y);
-    };
-  cv::Point2d outer, start, end;
-  if (!ground(outside_far, outer) || !ground(divider[0], start) || !ground(divider[1], end)) {
-    return false;
-  }
-  const auto across = left ? start - outer : outer - start;
-  const double width = cv::norm(across);
-  const double depth = cfg.field_h_m - 2.0 * cfg.wall_thickness_m;
-  const double expected = cfg.field_w_m * 0.5 - cfg.wall_thickness_m;
-  if (width <= 0 || std::abs(width - expected) > cfg.black_width_m) {return false;}
-  const cv::Point2d toward(across.y / width, -across.x / width);
-  const double measured = (end - start).dot(toward);
-  if (measured < depth * 0.5 || measured > depth + cfg.black_width_m ||
-    std::abs((end - start).cross(toward)) > cfg.black_width_m * 0.5) {return false;}
-
-  const auto pixelAt = [&](const cv::Point2d & xy, cv::Point2f & pixel) {
-      double x, y;
-      if (!camera.bodyToImageAt(xy.x, xy.y, 0, x, y)) {return false;}
-      pixel = {float(x * size.width), float(y * size.height)};
-      return true;
-    };
-  // 近墙底边刚进入画面时，其下方仍不足 nearWallEnd 确认整段紫墙所需的采样长度。
-  cv::Point2f last_sample;
-  const auto mid = (start + outer) * 0.5;
-  const double evidence_depth = depth + cfg.wall_thickness_m + measured * kNearStep * kNearGap;
-  if (!pixelAt(mid + toward * evidence_depth, last_sample) || last_sample.y < size.height - 1) {
-    return false;
-  }
-  return pixelAt(outer + toward * depth, outside_near) &&
-         pixelAt(start + toward * depth, divider_near);
-}
 
 HalfCandidate measureHalf(const cv::Mat & lab, const cv::Mat & purple, const cv::Mat & floor,
   const std::vector<cv::Point2f> & visible, bool left, double width, const FieldConfig & cfg,
@@ -383,6 +344,46 @@ bool sameDivider(const HalfCandidate & a, const HalfCandidate & b)
 
 }  // namespace
 
+// 投放时近墙底边会先出画。只从本帧实测远端内沿与黑带在地面上的交点和方向恢复深度，
+// 不把画面下沿当作墙底。半区实际宽度、黑带方向、近墙确实出画三项须同时吻合。
+bool clippedGroundEdge(const rescue::CameraProjection & camera, const FieldConfig & cfg,
+  cv::Size size, bool left, const cv::Point2f & outside_far, const std::vector<cv::Point2f> & divider,
+  cv::Point2f & outside_near, cv::Point2f & divider_near)
+{
+  const auto ground = [&](const cv::Point2f & pixel, cv::Point2d & xy) {
+      return camera.imageToBodyAt(pixel.x / size.width, pixel.y / size.height, 0, xy.x, xy.y);
+    };
+  cv::Point2d outer, start, end;
+  if (!ground(outside_far, outer) || !ground(divider[0], start) || !ground(divider[1], end)) {
+    return false;
+  }
+  const auto across = left ? start - outer : outer - start;
+  const double width = cv::norm(across);
+  const double depth = cfg.field_h_m - 2.0 * cfg.wall_thickness_m;
+  const double expected = cfg.field_w_m * 0.5 - cfg.wall_thickness_m;
+  if (width <= 0 || std::abs(width - expected) > cfg.black_width_m) {return false;}
+  const cv::Point2d toward(across.y / width, -across.x / width);
+  const double measured = (end - start).dot(toward);
+  if (measured < depth * 0.5 || measured > depth + cfg.black_width_m ||
+    std::abs((end - start).cross(toward)) > cfg.black_width_m * 0.5) {return false;}
+
+  const auto pixelAt = [&](const cv::Point2d & xy, cv::Point2f & pixel) {
+      double x, y;
+      if (!camera.bodyToImageAt(xy.x, xy.y, 0, x, y)) {return false;}
+      pixel = {float(x * size.width), float(y * size.height)};
+      return true;
+    };
+  // 近墙底边刚进入画面时，其下方仍不足 nearWallEnd 确认整段紫墙所需的采样长度。
+  cv::Point2f last_sample;
+  const auto mid = (start + outer) * 0.5;
+  const double evidence_depth = depth + cfg.wall_thickness_m + measured * kNearStep * kNearGap;
+  if (pixelAt(mid + toward * evidence_depth, last_sample) && last_sample.y < size.height - 1) {
+    return false;
+  }
+  return pixelAt(outer + toward * depth, outside_near) &&
+         pixelAt(start + toward * depth, divider_near);
+}
+
 VisibleHalves findVisibleHalves(const cv::Mat & lab, const cv::Mat & walls, const cv::Mat & ground,
   const FieldConfig & cfg)
 {
@@ -401,7 +402,7 @@ VisibleHalves findVisibleHalves(const cv::Mat & lab, const cv::Mat & walls, cons
   });
 
   std::array<HalfCandidate, 2> halves;
-  std::array<bool, 2> ambiguous{};
+  std::array<std::vector<HalfCandidate>, 2> candidates;
   const auto limit = std::min(floors.size(), std::size_t(cfg.max_candidates_try));
   for (std::size_t i = 0; i < limit; ++i) {
     const auto [contour_index, area] = floors[i];
@@ -419,26 +420,25 @@ VisibleHalves findVisibleHalves(const cv::Mat & lab, const cv::Mat & walls, cons
         }
       }
       if (candidate.region.empty()) {continue;}
-      auto & best = halves[side];
-      if (best.region.empty() || candidate.confidence > best.confidence + 0.08) {
-        best = std::move(candidate);
-        ambiguous[side] = false;
-      } else if (std::abs(candidate.confidence - best.confidence) <= 0.08 &&
-        !sameDivider(candidate, best)) {
-        ambiguous[side] = true;
-      }
+      candidates[side].push_back(std::move(candidate));
     }
   }
   for (std::size_t side = 0; side < halves.size(); ++side) {
-    if (ambiguous[side]) {halves[side] = {};}
+    auto & options = candidates[side];
+    if (options.empty()) {continue;}
+    const auto best = std::max_element(options.begin(), options.end(),
+      [](const auto & a, const auto & b) {return a.confidence < b.confidence;});
+    const bool ambiguous = std::any_of(options.begin(), options.end(), [&](const auto & other) {
+      return best->confidence - other.confidence <= 0.08 && !sameDivider(*best, other);
+    });
+    if (!ambiguous) {halves[side] = std::move(*best);}
   }
   auto & left = halves[0];
   auto & right = halves[1];
   if (left.region.empty() && right.region.empty()) {return {};}
   if (!left.region.empty() && !right.region.empty() && !sameDivider(left, right)) {return {};}
   auto & divider = left.confidence >= right.confidence ? left.divider : right.divider;
-  VisibleHalves answer{std::move(left.region), std::move(right.region), std::move(divider),
-    std::max(left.confidence, right.confidence), left.near_clipped || right.near_clipped};
+  VisibleHalves answer{std::move(left.region), std::move(right.region), std::move(divider)};
   if (!answer.left.empty()) {
     answer.left[1] = answer.divider[0];
     answer.left[2] = answer.divider[1];
@@ -450,7 +450,11 @@ VisibleHalves findVisibleHalves(const cv::Mat & lab, const cv::Mat & walls, cons
     if (!isConvexQuad(answer.right)) {answer.right.clear();}
   }
   if (answer.left.empty() && answer.right.empty()) {return {};}
+  answer.confidence = std::max(answer.left.empty() ? 0.0 : left.confidence,
+    answer.right.empty() ? 0.0 : right.confidence);
+  answer.near_clipped = (!answer.left.empty() && left.near_clipped) ||
+    (!answer.right.empty() && right.near_clipped);
   return answer;
 }
 
-}  // namespace field_detail
+}  // namespace vision_field::detail

@@ -1,11 +1,15 @@
 #pragma once
-#include <omni_interfaces/common/core/core.hpp>
+#include <omni_interfaces/common/core/cargo.hpp>
+#include <omni_interfaces/common/core/recognition.hpp>
+#include <omni_interfaces/common/core/frame_gate.hpp>
+#include <omni_interfaces/common/core/polygon.hpp>
 #include <omni_interfaces/common/core/camera_projection.hpp>
 // ---- 识别 ROS 边界 ----
 // 职责：把 ROS 消息转成纯值，不代替业务准入。
 // Copyright 2026 li
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -150,6 +154,20 @@ void declarePickupGeometry(
 
 namespace qos
 {
+// 进程内订阅可能也已被 DDS 发现，取较大值避免重复计数。
+template<class Publisher>
+std::size_t subscriberCount(const Publisher & publisher)
+{
+  return publisher ? std::max(publisher->get_subscription_count(),
+    publisher->get_intra_process_subscription_count()) : 0;
+}
+
+template<class Publisher>
+bool hasSubscribers(const Publisher & publisher)
+{
+  return publisher && publisher->is_activated() && subscriberCount(publisher) > 0;
+}
+
 inline rclcpp::QoS transientLocalQos(std::size_t depth = 1)
 {
   return rclcpp::QoS(depth).reliable().transient_local();
@@ -310,10 +328,17 @@ int runStandaloneLifecycleNode(int argc, char ** argv)
   for (int i = 1; i < argc; ++i) {
     const std::string argument(argv[i]);
     if (argument == "--ros-args") {ros_section = true;}
+    if (!ros_section && (argument == "-h" || argument == "--help")) {
+      std::cout << "Usage: " << argv[0] << " [--managed] [--ros-args ...]\n";
+      return 0;
+    }
     if (!ros_section && argument == "--managed") {
       managed = true;
-    } else {
+    } else if (ros_section) {
       ros_arguments.push_back(argv[i]);
+    } else {
+      std::cerr << "Unknown argument: " << argument << '\n';
+      return 2;
     }
   }
   std::signal(SIGINT, SIG_DFL);

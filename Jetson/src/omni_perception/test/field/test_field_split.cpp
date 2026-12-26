@@ -37,7 +37,7 @@ int main()
         if (top < bottom) {
           bev(cv::Rect((size.width - width) / 2, top, width, bottom - top)).setTo(field_test::kBlack);
         }
-        return field_detail::detectSplitBlack(bev, config);
+        return vision_field::detail::detectSplitBlack(bev, config);
       };
     const auto measured = floor(0, floor_end, band, field_test::kPurple);
     CHECK(measured.valid);
@@ -69,19 +69,26 @@ int main()
       field.inner_measured_edges = pose.edges;
       for (auto & state : field.edge_state) {state = EdgeState::MEASURED;}
       field.outline = pose.outline;
+      field.corners = {{0, 90}, {251, 90}, {251, 221}, {0, 221}};
       field.homography = cv::Mat::eye(3, 3, CV_64F);
       field.homography.at<double>(1, 2) = -90;
       auto measure = [&](const cv::Mat & image) {
           field.bev = image.rowRange(90, image.rows);
-          return field_detail::detectSplitBlack(field.bev, site, image, &field);
+          return vision_field::detail::detectSplitBlack(field.bev, site, image, &field);
         };
-      CHECK(!field_detail::detectSplitBlack(observed.rowRange(90, observed.rows), site).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(observed.rowRange(90, observed.rows), site).valid);
       const auto split = measure(observed);
       CHECK(split.valid);
       if (split.valid) {
         CHECK(std::abs(split.top_x - pose.center) < 2.0);
         CHECK(std::abs(split.bottom_x - pose.center) < 2.0);
       }
+      // 地面与墙顶处在投影地平线两侧时，不能借远墙确认地面黑带。
+      field.homography.at<double>(2, 1) = 1;
+      field.homography.at<double>(2, 2) = -60;
+      CHECK(!measure(observed).valid);
+      field.homography.at<double>(2, 1) = 0;
+      field.homography.at<double>(2, 2) = 1;
       cv::Mat absent = observed.clone();
       observed.colRange(75, 107).copyTo(absent.colRange(114, 146));
       CHECK(!measure(absent).valid);
@@ -114,7 +121,7 @@ int main()
     const cv::Mat observed = cv::imread(std::string(FIELD_DATA_DIR) + "/site-20261123-divider.png");
     CHECK(observed.size() == cv::Size(252, 132));
     if (!observed.empty()) {
-      const auto split = field_detail::detectSplitBlack(observed, site);
+      const auto split = vision_field::detail::detectSplitBlack(observed, site);
       CHECK(split.valid);
       CHECK(std::abs(split.top_x - 126.0) < 2.0);
       CHECK(std::abs(split.bottom_x - 125.0) < 2.0);
@@ -122,45 +129,45 @@ int main()
       // 邻近地面替掉整条分界，保留该帧的噪声、光照与围栏。
       cv::Mat absent = observed.clone();
       observed.colRange(83, 113).copyTo(absent.colRange(110, 140));
-      CHECK(!field_detail::detectSplitBlack(absent, site).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(absent, site).valid);
       for (const int width : {12, 13}) {
         cv::Mat solid = absent.clone();
         const int left = (solid.cols - width) / 2;
         solid.colRange(left, left + width).setTo(cv::Scalar(35, 35, 35));
-        CHECK(!field_detail::detectSplitBlack(solid, site).valid);
+        CHECK(!vision_field::detail::detectSplitBlack(solid, site).valid);
       }
       // 仅中间一段能见到实际带宽时，两端的宽暗条不能借中段通过。
       cv::Mat partly_visible = absent.clone();
       partly_visible.colRange(120, 133).setTo(cv::Scalar(35, 35, 35));
       observed.rowRange(45, 70).copyTo(partly_visible.rowRange(45, 70));
-      CHECK(!field_detail::detectSplitBlack(partly_visible, site).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(partly_visible, site).valid);
     }
   }
   {
     Group group("Only a divider near the calibrated center and width is accepted");
-    const auto size = field_detail::bevSize(config);
+    const auto size = vision_field::detail::bevSize(config);
     const int band = cvRound(config.black_width_m * (size.width - 1) /
       (config.field_w_m - 2 * config.wall_thickness_m));
     const int center = (size.width - band) / 2;
     const int decoy = size.width / 4;
     cv::Mat bev(size, CV_8UC3, field_test::kRed);
     cv::rectangle(bev, {decoy, 0, band, size.height}, field_test::kBlack, cv::FILLED);
-    const auto off_center = field_detail::detectSplitBlack(bev, config);
+    const auto off_center = vision_field::detail::detectSplitBlack(bev, config);
     CHECK(!off_center.valid && off_center.suspect);
     cv::rectangle(bev, {center, 0, band, size.height}, field_test::kBlack, cv::FILLED);
-    const auto actual = field_detail::detectSplitBlack(bev, config);
+    const auto actual = vision_field::detail::detectSplitBlack(bev, config);
     CHECK(actual.valid && !actual.suspect);
     CHECK(std::abs(actual.top_x - 0.5 * (size.width - 1)) < 1.5);
     for (const int false_width : {2, band + 5}) {
       bev.setTo(field_test::kRed);
       cv::rectangle(bev, {(size.width - false_width) / 2, 0, false_width, size.height},
         field_test::kBlack, cv::FILLED);
-      CHECK(!field_detail::detectSplitBlack(bev, config).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(bev, config).valid);
     }
   }
   {
     Group group("A separate wide dark strip does not hide the measured divider");
-    const auto size = field_detail::bevSize(config);
+    const auto size = vision_field::detail::bevSize(config);
     const int band = cvRound(config.black_width_m * (size.width - 1) /
       (config.field_w_m - 2 * config.wall_thickness_m));
     for (const bool mirror : {false, true}) {
@@ -173,7 +180,7 @@ int main()
           const int dark_left = cvRound(0.5 * (size.width - dark_width) + 8);
           bev.colRange(dark_left, dark_left + dark_width).setTo(field_test::kBlack);
           if (mirror) {cv::flip(bev, bev, 1);}
-          return field_detail::detectSplitBlack(bev, config);
+          return vision_field::detail::detectSplitBlack(bev, config);
         };
       // 宽深色条也可得高分，但只有浅灰带符合物理宽度。
       const auto measured = scene(true, band + 5);
@@ -202,7 +209,7 @@ int main()
           {config.proc_width, config.proc_height}, truth));
         if (frame < 4) {continue;}
         const auto bev = groundBev(scene, config);
-        const auto split = field_detail::detectSplitBlack(bev, config);
+        const auto split = vision_field::detail::detectSplitBlack(bev, config);
         if (!result.split_valid || !split.valid) {
           std::printf("tall block case%u frame%d actual%d ideal%d\n", scenarios[test], frame,
             result.split_valid, split.valid);
@@ -227,7 +234,7 @@ int main()
         bev.row(y).colRange(left, left + band).setTo(cv::Scalar(32, 32, 35));
         bev.row(y).colRange(left + band, left + band + 40).setTo(field_test::kBlack);
       }
-      const auto split = field_detail::detectSplitBlack(bev, config);
+      const auto split = vision_field::detail::detectSplitBlack(bev, config);
       CHECK(split.valid);
       if (split.valid) {
         CHECK(std::abs(split.top_x - (125.5 - slope * 65.5)) < 1.5);
@@ -249,7 +256,7 @@ int main()
         }
       }
       if (mode == 3) {bev.row(65).colRange(124, 146).setTo(cv::Scalar(20, 20, 22));}
-      CHECK(!field_detail::detectSplitBlack(bev, config).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(bev, config).valid);
     }
     // 两级灰度阶梯之间的平坦像素不是材质边界。平台跨四像素求差会把它拼成
     // 标定宽度的假黑带；各真实阶梯附近的另一阶梯则是原有局部噪声判据的反证。
@@ -260,7 +267,7 @@ int main()
         const int value = rising ? 68 - level : level;
         stepped.col(x).setTo(cv::Scalar::all(value));
       }
-      CHECK(!field_detail::detectSplitBlack(stepped, config).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(stepped, config).valid);
     }
   }
   {
@@ -270,7 +277,7 @@ int main()
         field_scene::Scene scene;
         scene.blocks = {{field_test::kBlockOffsets[1], y, field_test::kBlockSize, 0.01, colour}};
         const auto bev = groundBev(scene, config);
-        const auto split = field_detail::detectSplitBlack(bev, config);
+        const auto split = vision_field::detail::detectSplitBlack(bev, config);
         if (!split.valid) {std::printf("touch block BGR %.0f/%.0f/%.0f y=%.2f rejected\n", colour[0], colour[1], colour[2], y);}
         CHECK(split.valid);
         if (split.valid) {
@@ -294,7 +301,7 @@ int main()
     for (int frame : {4, 7}) {
       scene.seed = (7919u + 11u) * 31u + frame;
       const auto bev = groundBev(scene, config);
-      const auto split = field_detail::detectSplitBlack(bev, config);
+      const auto split = vision_field::detail::detectSplitBlack(bev, config);
       CHECK(split.valid);
       if (split.valid) {
         CHECK(std::abs(split.top_x - 0.5 * (bev.cols - 1)) < 1.5);
@@ -312,7 +319,7 @@ int main()
       for (int frame = 4; frame < 8; ++frame) {
         scene.seed = (unsigned(seed + 1) * 7919u + 10u) * 31u + frame;
         const auto bev = groundBev(scene, config);
-        const auto split = field_detail::detectSplitBlack(bev, config);
+        const auto split = vision_field::detail::detectSplitBlack(bev, config);
         CHECK(split.valid);
         if (split.valid) {
           CHECK(std::abs(split.top_x - 0.5 * (bev.cols - 1)) < 1.5);
@@ -333,7 +340,7 @@ int main()
             sign * slope * (y - 0.5 * (single.rows - 1)));
           single.row(y).colRange(left, left + band_width).setTo(field_test::kBlack);
         }
-        const auto split = field_detail::detectSplitBlack(single, config);
+        const auto split = vision_field::detail::detectSplitBlack(single, config);
         CHECK(split.valid);
         if (split.valid) {
           CHECK(std::abs(split.top_x - (125.5 - sign * slope * 65.5)) < 1.5);
@@ -348,7 +355,7 @@ int main()
           bev.row(y).colRange(left, left + band_width).setTo(field_test::kBlack);
         }
       }
-      CHECK(!field_detail::detectSplitBlack(bev, config).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(bev, config).valid);
     }
   }
   {
@@ -365,7 +372,7 @@ int main()
         for (int frame = 4; frame < 8; ++frame) {
           scene.seed = (unsigned(seed + 1) * 7919u + scenario) * 31u + frame;
           const auto bev = groundBev(scene, config);
-          const auto split = field_detail::detectSplitBlack(bev, config);
+          const auto split = vision_field::detail::detectSplitBlack(bev, config);
           CHECK(split.valid);
           if (split.valid) {
             CHECK(std::abs(split.top_x - 0.5 * (bev.cols - 1)) < 1.5);
@@ -392,7 +399,7 @@ int main()
           cv::rectangle(bev, {band_left, 0, band_width, bev.rows}, field_test::kBlack, cv::FILLED);
           if (shadow) {bev(cv::Rect(0, 40, bev.cols, 45)) *= 0.45;}
           bev.convertTo(bev, -1, exposure);
-          const auto split = field_detail::detectSplitBlack(bev, colours);
+          const auto split = vision_field::detail::detectSplitBlack(bev, colours);
           CHECK(split.valid);
           if (split.valid) {
             CHECK(std::abs(split.top_x - band_center) < 1.5);
@@ -412,7 +419,7 @@ int main()
           }
         }
       }
-      const auto split = field_detail::detectSplitBlack(bev, colours);
+      const auto split = vision_field::detail::detectSplitBlack(bev, colours);
       CHECK(split.valid);
       if (split.valid) {
         CHECK(std::abs(split.top_x - band_center) < 1.5);
@@ -420,11 +427,11 @@ int main()
       }
       cv::Mat hidden(132, 252, CV_8UC3, interior);
       cv::rectangle(hidden, {115, 0, 22, hidden.rows}, field_test::kBlack, cv::FILLED);
-      CHECK(!field_detail::detectSplitBlack(hidden, colours).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(hidden, colours).valid);
       cv::Mat ambiguous(132, 252, CV_8UC3, interior);
       cv::rectangle(ambiguous, {90, 0, band_width, ambiguous.rows}, field_test::kBlack, cv::FILLED);
       cv::rectangle(ambiguous, {150, 0, band_width, ambiguous.rows}, field_test::kBlack, cv::FILLED);
-      CHECK(!field_detail::detectSplitBlack(ambiguous, colours).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(ambiguous, colours).valid);
     }
   }
   {
@@ -442,7 +449,7 @@ int main()
       const int block_top = int(sized.black_row_lo * bev.rows) + 3;
       cv::rectangle(bev, {left + band, block_top, 3 * band, bev.rows - block_top},
         field_test::kBlack, cv::FILLED);
-      const auto split = field_detail::detectSplitBlack(bev, sized);
+      const auto split = vision_field::detail::detectSplitBlack(bev, sized);
       CHECK(split.valid);
       if (split.valid) {
         const double center = left + 0.5 * (band - 1);
@@ -456,7 +463,7 @@ int main()
       cv::rectangle(broad, {left, 0, broad_band, broad.rows}, field_test::kBlack, cv::FILLED);
       cv::rectangle(broad, {left + broad_band, block_top, 3 * broad_band, broad.rows - block_top},
         field_test::kBlack, cv::FILLED);
-      CHECK(!field_detail::detectSplitBlack(broad, sized).valid);
+      CHECK(!vision_field::detail::detectSplitBlack(broad, sized).valid);
     }
   }
   {
@@ -472,7 +479,7 @@ int main()
         const auto result = locator.update(field_scene::render(scene,
           {config.proc_width, config.proc_height}, truth));
         if (frame < 4) {continue;}
-        CHECK(!field_detail::detectSplitBlack(groundBev(scene, config), config).valid);
+        CHECK(!vision_field::detail::detectSplitBlack(groundBev(scene, config), config).valid);
         CHECK(!result.split_valid);
       }
       scenario += 9;
@@ -497,7 +504,7 @@ int main()
             {config.proc_width, config.proc_height}, truth));
           if (frame < 4) {continue;}
           CHECK(!result.split_valid);
-          CHECK(!field_detail::detectSplitBlack(groundBev(scene, config), config).valid);
+          CHECK(!vision_field::detail::detectSplitBlack(groundBev(scene, config), config).valid);
         }
       }
     }
@@ -521,7 +528,7 @@ int main()
         const auto result = locator.update(field_scene::render(scene,
           {config.proc_width, config.proc_height}, truth));
         if (frame < 4) {continue;}
-        const auto ground = field_detail::detectSplitBlack(groundBev(scene, config), config);
+        const auto ground = vision_field::detail::detectSplitBlack(groundBev(scene, config), config);
         if (ground.valid) {std::printf("occluded seed%d frame%d ground split %.2f:%.2f\n", seed, frame, ground.top_x, ground.bottom_x);}
         CHECK(!ground.valid);
         CHECK(!result.split_valid);

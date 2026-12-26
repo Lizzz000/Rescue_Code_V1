@@ -14,7 +14,7 @@
 #include <vector>
 
 namespace vision_ros {
-namespace preview_detail {
+namespace detail {
 
 inline cv::Mat previewImage(const cv::Mat & bgr)
 {
@@ -30,7 +30,7 @@ inline std::vector<std::uint8_t> encodeJpeg(const cv::Mat & image)
 {
   const std::vector<int> options{cv::IMWRITE_JPEG_QUALITY, 75};
   std::vector<std::uint8_t> jpeg;
-  cv::imencode(".jpg", image, jpeg, options);
+  if (!cv::imencode(".jpg", image, jpeg, options)) {jpeg.clear();}
   return jpeg;
 }
 
@@ -81,13 +81,14 @@ inline void drawCenter(
   drawLabel(image, name, point + cv::Point(7, 0), color);
 }
 
-}  // namespace preview_detail
+}  // namespace detail
 
 // 两个入口均把当前帧和对应识别结果画在同一张 JPEG 上。
 inline std::vector<std::uint8_t> encodePreview(
   const cv::Mat & bgr, const std::vector<SegDetection> & detections)
 {
-  auto image = preview_detail::previewImage(bgr);
+  if (bgr.empty()) {return {};}
+  auto image = detail::previewImage(bgr);
   const double sx = double(image.cols) / bgr.cols;
   const double sy = double(image.rows) / bgr.rows;
   const cv::Rect bounds({0, 0}, image.size());
@@ -104,31 +105,32 @@ inline std::vector<std::uint8_t> encodePreview(
     std::snprintf(confidence, sizeof(confidence), "%.0f%%", detection.confidence * 100.0);
     const auto name = detection.class_name.empty() ? std::to_string(detection.class_id) :
       detection.class_name;
-    preview_detail::drawLabel(image, name + " " + confidence, clipped.tl(), color);
+    detail::drawLabel(image, name + " " + confidence, clipped.tl(), color);
   }
-  return preview_detail::encodeJpeg(image);
+  return detail::encodeJpeg(image);
 }
 
 inline std::vector<std::uint8_t> encodePreview(
   const cv::Mat & bgr, const omni_interfaces::msg::FieldObservation & observation)
 {
-  auto image = preview_detail::previewImage(bgr);
+  if (bgr.empty()) {return {};}
+  auto image = detail::previewImage(bgr);
   if (observation.valid && observation.committed) {
     const cv::Scalar whole(55, 225, 255), left(215, 235, 70), right(240, 130, 245);
-    preview_detail::drawRegion(image, observation.corners, whole, 4);
-    preview_detail::drawRegion(image, observation.left_region, left, 2);
-    preview_detail::drawRegion(image, observation.right_region, right, 2);
+    detail::drawRegion(image, observation.corners, whole, 4);
+    detail::drawRegion(image, observation.left_region, left, 2);
+    detail::drawRegion(image, observation.right_region, right, 2);
     const auto & split = observation.split_line;
     if (split.size() == 2) {
-      cv::line(image, preview_detail::previewPoint(split[0].x, split[0].y, image),
-        preview_detail::previewPoint(split[1].x, split[1].y, image), cv::Scalar(255, 255, 255),
+      cv::line(image, detail::previewPoint(split[0].x, split[0].y, image),
+        detail::previewPoint(split[1].x, split[1].y, image), cv::Scalar(255, 255, 255),
         2, cv::LINE_AA);
     }
-    preview_detail::drawCenter(image, observation.whole_center, "ALL", whole);
-    preview_detail::drawCenter(image, observation.left_center, "LEFT", left);
-    preview_detail::drawCenter(image, observation.right_center, "RIGHT", right);
+    detail::drawCenter(image, observation.whole_center, "ALL", whole);
+    detail::drawCenter(image, observation.left_center, "LEFT", left);
+    detail::drawCenter(image, observation.right_center, "RIGHT", right);
   }
-  return preview_detail::encodeJpeg(image);
+  return detail::encodeJpeg(image);
 }
 
 }  // namespace vision_ros

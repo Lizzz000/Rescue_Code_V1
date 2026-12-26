@@ -1,4 +1,4 @@
-#include "node/seg_ros.hpp"
+#include "node/seg_ros_convert.hpp"
 #include "node/image_message.hpp"
 // Copyright 2026 jetson_yolo integration
 // SPDX-License-Identifier: AGPL-3.0
@@ -51,7 +51,7 @@ sensor_msgs::msg::Image toLabelMaskImage(
   msg.is_bigendian = 0;
 
   if (!label_mask.empty() && label_mask.type() == CV_8UC1) {
-    vision_ros::image_detail::packPixels(label_mask, msg);
+    vision_ros::detail::packPixels(label_mask, msg);
   }
   return msg;
 }

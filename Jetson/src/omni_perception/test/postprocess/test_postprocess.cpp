@@ -78,6 +78,58 @@ std::vector<SegDetection> compare(SegPostprocessor & processor, Frame & frame, c
   return actual;
 }
 
+void legacyTransformAndInvalidMasks()
+{
+  Frame frame(false, 1, {32, 32}, {64, 64}, 1);
+  frame.view.gain = 1.25f;
+  frame.view.pad_x = 4;
+  frame.view.pad_y = 12;
+  frame.row(0, 4, 12, 40, 40, .9f, 0);
+  frame.detection.back() = 1;
+  SegOptions options;
+  options.want_instance_masks = true;
+  SegPostprocessor processor;
+  const auto result = compare(processor, frame, options);
+  CHECK(result.size() == 1 && !result.front().mask.empty());
+  cv::Mat labels;
+  for (const auto size : {cv::Size(0, 16), cv::Size(16, -1), cv::Size(65536, 65536)}) {
+    auto view = frame.input();
+    view.prototype_size = size;
+    const auto boxes = processor.run(view, options, frame.names, labels);
+    CHECK(boxes.size() == 1 && boxes.front().mask.empty());
+  }
+  auto view = frame.input();
+  view.input_size = {};
+  const auto boxes = processor.run(view, options, frame.names, labels);
+  CHECK(boxes.size() == 1 && boxes.front().mask.empty());
+}
+
+void fractionalMaskCoordinates()
+{
+  Frame frame(true, 1, {32, 32}, {64, 64}, 1);
+  frame.view.gain = 1.5f;
+  frame.view.pad_x = 3.5f;
+  frame.view.pad_y = 6.5f;
+  frame.row(0, 5.0f, 8.0f, 6.0f, 6.0f, .9f, 0);
+  frame.detection[6] = 1.0f;
+  for (int i = 0; i < 256; ++i) {
+    frame.prototype[i] = i % 16 < 2 ? -8.0f : 8.0f;
+  }
+  SegOptions options;
+  options.mask_scale = 1;
+  options.want_instance_masks = true;
+  SegPostprocessor processor;
+  const auto result = compare(processor, frame, options);
+  CHECK(result.size() == 1);
+  if (!result.empty()) {
+    const auto & mask = result.front().mask;
+    CHECK(mask.at<std::uint8_t>(1, 2) == 0);
+    CHECK(mask.at<std::uint8_t>(1, 3) == 255);
+  }
+  options.max_detections = 0;
+  CHECK(compare(processor, frame, options).empty());
+}
+
 void geometryAndNms()
 {
   SegPostprocessor processor;
@@ -242,6 +294,8 @@ void randomizedEquivalence()
 int main()
 {
   cv::setNumThreads(1);
+  legacyTransformAndInvalidMasks();
+  fractionalMaskCoordinates();
   geometryAndNms();
   masksAndOwnership();
   emptyAndUnknownClass();

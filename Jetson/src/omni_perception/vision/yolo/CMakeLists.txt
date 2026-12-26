@@ -1,7 +1,7 @@
 # Local integration sources retain their original AGPL-3.0 notices.
 # 编出纯 OpenCV vision_postprocess、CUDA/TensorRT vision_yolo 和 vision_engine_build。
 # 要 CUDA 或 TensorRT 的源进 vision_yolo。
-# OpenCV 与 Threads 已由包入口找到；ROS 消息转换在 node/seg_ros.cpp。
+# OpenCV 与 Threads 已由包入口找到；ROS 消息转换在 node/seg_ros_convert.cpp。
 
 # CPU 后处理单独编译，节点 DTO 不再传递 TensorRT/ROS 头依赖。
 add_library(vision_yolo_headers INTERFACE)
@@ -13,15 +13,7 @@ set_target_properties(vision_postprocess PROPERTIES POSITION_INDEPENDENT_CODE ON
 target_link_libraries(vision_postprocess PUBLIC vision_yolo_headers)
 
 # 支持 TensorRT 10.x 和 11.x，其他主版本在配置阶段拒绝。
-find_path(TENSORRT_INCLUDE_DIR NvInfer.h
-  HINTS ${TENSORRT_DIR}/include $ENV{TENSORRT_DIR}/include
-        /usr/include/aarch64-linux-gnu /usr/include)
-find_library(NVINFER_LIB nvinfer
-  HINTS ${TENSORRT_DIR}/lib $ENV{TENSORRT_DIR}/lib
-        /usr/lib/aarch64-linux-gnu)
-find_library(NVONNXPARSER_LIB nvonnxparser
-  HINTS ${TENSORRT_DIR}/lib $ENV{TENSORRT_DIR}/lib
-        /usr/lib/aarch64-linux-gnu)
+include(../cmake/vision_dependencies.cmake)
 if(NOT TENSORRT_INCLUDE_DIR OR NOT NVINFER_LIB OR NOT NVONNXPARSER_LIB)
   message(FATAL_ERROR "TensorRT headers, nvinfer and nvonnxparser are required. Set TENSORRT_DIR.")
 endif()
@@ -87,11 +79,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/patch_host_outputs.cmake")
 
 # H13：推理只接受 NVMM 帧，经 EGLImage 映射给 CUDA，融合核直接写 TRT 输入。头文件来自 jetson_multimedia_api。
 # vision_nvmm 同时给 camera（CPU 映射 NvBufSurface）和 yolo（CUDA 映射）使用。
-find_path(NVBUFSURFACE_INCLUDE_DIR nvbufsurface.h
-  HINTS /usr/src/jetson_multimedia_api/include /opt/nvidia/deepstream/deepstream/sources/includes)
-find_library(NVBUFSURFACE_LIB nvbufsurface
-  HINTS /usr/lib/aarch64-linux-gnu/nvidia /usr/lib/aarch64-linux-gnu/tegra)
-find_library(EGL_LIB EGL)
 if(NOT NVBUFSURFACE_INCLUDE_DIR OR NOT NVBUFSURFACE_LIB OR NOT EGL_LIB)
   message(FATAL_ERROR "TensorRT build needs nvbufsurface.h (jetson_multimedia_api), libnvbufsurface and libEGL")
 endif()
@@ -102,7 +89,7 @@ target_link_libraries(vision_nvmm INTERFACE ${NVBUFSURFACE_LIB} ${EGL_LIB} CUDA:
 
 # 需要 CUDA 或 TensorRT 的源文件进 vision_yolo（推理侧 NVMM 前处理在 cuda/）。
 add_library(vision_yolo STATIC
-  cuda/nvmm_preprocess.cu yolo.cpp tensorrt/tensorrt.cpp engine/engine.cpp
+  cuda/nvmm_preprocess.cu fast_segmentor.cpp tensorrt/int8_calibrator.cpp engine/engine.cpp
   engine/engine_cache.cpp)
 target_compile_features(vision_yolo PUBLIC cxx_std_17)
 set_target_properties(vision_yolo PROPERTIES

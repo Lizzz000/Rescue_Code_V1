@@ -13,7 +13,7 @@ bool OmniMissionStateMachine::driveToPatrolPoint(MissionOutput & out)
   if (!driveTo(out, arena_pose_, x, y, yaw, true)) {
     return false;
   }
-  patrol_slot_ = (patrol_slot_ + 1U) % 3U;
+  search_.patrol_slot = (search_.patrol_slot + 1U) % 3U;
   return true;
 }
 
@@ -21,12 +21,12 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
 {
   out.desired_vision_task = "seg";
   const auto stale_servo_lock = [&]() {
-    if (servo_lock_start_s_ < 0.0 || cargo_lost_since_s_ < 0.0) {
+    if (search_.servo_lock_start_s < 0.0 || search_.cargo_lost_since_s < 0.0) {
       return false;
     }
-    const double lost_for = in.now_s - cargo_lost_since_s_;
+    const double lost_for = in.now_s - search_.cargo_lost_since_s;
     return lost_for >= cfg_.cargo_servo_timeout_s ||
-           (lost_for >= 1.0 && (in.now_s - servo_lock_start_s_) >= cfg_.cargo_servo_timeout_s);
+           (lost_for >= 1.0 && (in.now_s - search_.servo_lock_start_s) >= cfg_.cargo_servo_timeout_s);
   };
   const bool vision_ready = in.active_vision_task == "seg" && in.target_valid;
   CargoDecision decision{};
@@ -34,22 +34,22 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     decision = evaluateCargoPolicy(in.target_class_id, cfg_.cargo_ids, trip_phase_);
   }
   if (!vision_ready || !decision.accepted) {
-    align_streak_ = 0U;
+    delivery_.align_confirm_count = 0U;
     // 空检测帧仍可巡查。相机断流时停车，恢复后先在当前位置重新观察。
     if (in.active_vision_task != "seg" || !in.raw_detections_fresh) {
-      patrol_active_ = false;
-      scan_idle_start_s_ = -1.0;
-      servo_lock_start_s_ = -1.0;
-      cargo_lost_since_s_ = -1.0;
+      search_.patrol_active = false;
+      search_.scan_idle_start_s = -1.0;
+      search_.servo_lock_start_s = -1.0;
+      search_.cargo_lost_since_s = -1.0;
       out.publish_twist = true;
       out.detail = "waiting_for_seg";
       return;
     }
-    if (!patrol_active_ && servo_lock_start_s_ >= 0.0) {
-      if (cargo_lost_since_s_ < 0.0) {
-        cargo_lost_since_s_ = in.now_s;
+    if (!search_.patrol_active && search_.servo_lock_start_s >= 0.0) {
+      if (search_.cargo_lost_since_s < 0.0) {
+        search_.cargo_lost_since_s = in.now_s;
       }
-      if ((in.now_s - cargo_lost_since_s_) < 0.15) {
+      if ((in.now_s - search_.cargo_lost_since_s) < 0.15) {
         out.publish_twist = true;
         out.twist = {};
         out.detail = "cargo_lost_grace";
@@ -57,31 +57,30 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
       }
       // 结束停车等待后可以扫描。持续丢失满一轮或失锁 >= 1 s 且总锁定已超限时放弃本次计时，避免新目标触发假超时。
       if (stale_servo_lock()) {
-        servo_lock_start_s_ = -1.0;
-        cargo_lost_since_s_ = -1.0;
+        search_.servo_lock_start_s = -1.0;
+        search_.cargo_lost_since_s = -1.0;
       }
     }
-    if (!arena_pose_.valid) {patrol_active_ = false;}
-    if (patrol_active_) {
-      if (driveToPatrolPoint(out)) {
-        patrol_active_ = false;
-        scan_idle_start_s_ = in.now_s;
-        out.detail = "patrol_arrived";
-      } else {
-        out.detail = "search_patrol";
+    if (!arena_pose_.valid) {search_.patrol_active = false;}
+    if (!search_.patrol_active) {
+      if (search_.scan_idle_start_s < 0.0) {search_.scan_idle_start_s = in.now_s;}
+      if (arena_pose_.valid && in.now_s - search_.scan_idle_start_s >= cfg_.search_patrol_period_s) {
+        search_.servo_lock_start_s = -1.0;
+        search_.cargo_lost_since_s = -1.0;
+        search_.patrol_active = true;
+        search_.patrol_start_s = in.now_s;
       }
-      return;
     }
-    if (scan_idle_start_s_ < 0.0) {
-      scan_idle_start_s_ = in.now_s;
-    }
-    if (arena_pose_.valid && (in.now_s - scan_idle_start_s_) >= cfg_.search_patrol_period_s) {
-      servo_lock_start_s_ = -1.0;
-      cargo_lost_since_s_ = -1.0;
-      patrol_active_ = true;
-      if (driveToPatrolPoint(out)) {
-        patrol_active_ = false;
-        scan_idle_start_s_ = in.now_s;
+    if (search_.patrol_active) {
+      if (in.now_s - search_.patrol_start_s >= cfg_.cargo_servo_timeout_s) {
+        search_.patrol_active = false;
+        search_.patrol_slot = (search_.patrol_slot + 1U) % 3U;
+        search_.scan_idle_start_s = in.now_s;
+        applyCargoScan(out, arena_pose_);
+        out.detail = "patrol_timeout";
+      } else if (driveToPatrolPoint(out)) {
+        search_.patrol_active = false;
+        search_.scan_idle_start_s = in.now_s;
         out.detail = "patrol_arrived";
       } else {
         out.detail = "search_patrol";
@@ -92,23 +91,23 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     out.detail = vision_ready ? "skipping_ineligible" : "scanning";
     return;
   }
-  patrol_active_ = false;
-  scan_idle_start_s_ = -1.0;
+  search_.patrol_active = false;
+  search_.scan_idle_start_s = -1.0;
   if (stale_servo_lock()) {
-    servo_lock_start_s_ = -1.0;
+    search_.servo_lock_start_s = -1.0;
   }
-  cargo_lost_since_s_ = -1.0;
+  search_.cargo_lost_since_s = -1.0;
   // 换轨只清空连续对准帧。交替追逐相邻目标时不能反复延长本轮伺服时限。
-  if (servo_track_id_ != in.target_track_id) {
-    servo_track_id_ = in.target_track_id;
-    align_streak_ = 0U;
+  if (search_.servo_track_id != in.target_track_id) {
+    search_.servo_track_id = in.target_track_id;
+    delivery_.align_confirm_count = 0U;
   }
   // 第一帧就落在容差内时也已开始锁定，短暂遮挡不能马上转入旋转搜索。
-  if (servo_lock_start_s_ < 0.0) {
-    servo_lock_start_s_ = in.now_s;
+  if (search_.servo_lock_start_s < 0.0) {
+    search_.servo_lock_start_s = in.now_s;
   }
   locked_cargo_ = in.target_class_id;
-  drop_side_ = decision.drop_side;
+  delivery_.drop_side = decision.drop_side;
   const double ex = in.target_norm_x - cfg_.cargo_target_x;
   const double ey = cfg_.cargo_target_y - in.target_norm_y;
   const bool aligned = std::fabs(ex) <= cfg_.cargo_align_tol_x &&
@@ -120,7 +119,7 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     out.detail = "cargo_aligned";
     return;
   }
-  if ((in.now_s - servo_lock_start_s_) >= cfg_.cargo_servo_timeout_s) {
+  if ((in.now_s - search_.servo_lock_start_s) >= cfg_.cargo_servo_timeout_s) {
     enterState(MissionState::RoiFailRecovery, in.now_s);
     out.publish_twist = true;
     out.twist = {};
@@ -128,11 +127,12 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     return;
   }
   out.publish_twist = true;
+  out.detail = aligned ? "confirm_cargo_align" : "cargo_servo";
   if (aligned) {
     out.twist = {};
     return;
   }
-  align_streak_ = 0U;
+  delivery_.align_confirm_count = 0U;
   // 物块与夹取参考点在同一高度平面。以米为单位闭环，远近处的相同横移用同一增益。
   double forward, left, target_forward, target_left;
   if (!cfg_.camera.imageToBody(in.target_norm_x, in.target_norm_y, forward, left) ||
@@ -166,37 +166,37 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
 void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput & out)
 {
   out.desired_vision_task = "seg";
-  if (grasp_step_ == GraspStep::OpenBeforeGrasp) {
-    if (gripper_waiting_ && !gripper_wants_open_) {
+  if (gripper_.grasp_step == GraspStep::OpenBeforeGrasp) {
+    if (gripper_.waiting && !gripper_.wants_open) {
       const auto cruise = runGripper(out, in, false);
       if (cruise == GripperWait::Success) {
-        gripper_is_closed_ = true;
-        gripper_attempts_ = 0U;
-        gripper_waiting_ = false;
+        gripper_.is_closed = true;
+        gripper_.attempts = 0U;
+        gripper_.waiting = false;
       } else if (cruise == GripperWait::Failed) {
-        gripper_is_closed_ = false;
-        gripper_requires_open_ = true;
-        gripper_attempts_ = 0U;
-        gripper_waiting_ = false;
+        gripper_.is_closed = false;
+        gripper_.requires_open = true;
+        gripper_.attempts = 0U;
+        gripper_.waiting = false;
       } else {
         out.detail = "closing_for_cruise";
         return;
       }
     }
-    if (!gripper_is_closed_ && !gripper_requires_open_) {
-      grasp_step_ = GraspStep::AdvanceIngest;
+    if (!gripper_.is_closed && !gripper_.requires_open) {
+      gripper_.grasp_step = GraspStep::AdvanceIngest;
       phase_start_s_ = in.now_s;
-      gripper_attempts_ = 0U;
-      gripper_waiting_ = false;
+      gripper_.attempts = 0U;
+      gripper_.waiting = false;
     } else {
       const auto result = runGripper(out, in, true);
       if (result == GripperWait::Success) {
-        gripper_is_closed_ = false;
-        gripper_requires_open_ = false;
-        grasp_step_ = GraspStep::AdvanceIngest;
+        gripper_.is_closed = false;
+        gripper_.requires_open = false;
+        gripper_.grasp_step = GraspStep::AdvanceIngest;
         phase_start_s_ = in.now_s;
-        gripper_attempts_ = 0U;
-        gripper_waiting_ = false;
+        gripper_.attempts = 0U;
+        gripper_.waiting = false;
         out.detail = "grasp_advance";
       } else if (result == GripperWait::Failed) {
         latchFault(out, "grasp_open_failed");
@@ -206,7 +206,7 @@ void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput 
       return;
     }
   }
-  if (grasp_step_ == GraspStep::AdvanceIngest) {
+  if (gripper_.grasp_step == GraspStep::AdvanceIngest) {
     if (cfg_.grasp_advance_duration_s > 0.0 &&
       (in.now_s - phase_start_s_) < cfg_.grasp_advance_duration_s)
     {
@@ -215,14 +215,15 @@ void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput 
       out.detail = "grasp_advance";
       return;
     }
-    grasp_step_ = GraspStep::CloseJaws;
-    gripper_attempts_ = 0U;
-    gripper_waiting_ = false;
+    gripper_.grasp_step = GraspStep::CloseJaws;
+    gripper_.attempts = 0U;
+    gripper_.waiting = false;
   }
-  if (grasp_step_ == GraspStep::CloseJaws) {
+  if (gripper_.grasp_step == GraspStep::CloseJaws) {
+    gripper_.unverified_grasp = true;
     const auto result = runGripper(out, in, false);
     if (result == GripperWait::Success) {
-      gripper_is_closed_ = true;
+      gripper_.is_closed = true;
       enterState(MissionState::ConfirmCargoRoi, in.now_s);
       roi_confirmation_.reset(in.raw_detections_seq);
       out.detail = "confirm_roi";
@@ -271,7 +272,7 @@ void OmniMissionStateMachine::confirmCargo(const MissionInput & in, MissionOutpu
 void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutput & out, const Pose2D & raw)
 {
   out.desired_vision_task = "seg";
-  if (recover_step_ == RecoverStep::Reposition) {
+  if (search_.recover_step == RecoverStep::Reposition) {
     if (arena_pose_.valid && in.now_s - phase_start_s_ < cfg_.cargo_servo_timeout_s) {
       out.detail = "cargo_reposition";
       if (driveToPatrolPoint(out)) {
@@ -280,16 +281,18 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
       }
       return;
     }
-    recover_step_ = RecoverStep::TurnAway;
+    search_.recover_step = RecoverStep::TurnAway;
   }
-  if (recover_step_ == RecoverStep::OpenJaws) {
+  if (search_.recover_step == RecoverStep::OpenJaws) {
     const auto result = runGripper(out, in, true);
     if (result == GripperWait::Success) {
-      gripper_is_closed_ = false;
-      recover_step_ = RecoverStep::Retreat;
+      gripper_.is_closed = false;
+      gripper_.requires_open = false;
+      gripper_.unverified_grasp = false;
+      search_.recover_step = RecoverStep::Retreat;
       phase_start_s_ = in.now_s;
-      gripper_attempts_ = 0U;
-      gripper_waiting_ = false;
+      gripper_.attempts = 0U;
+      gripper_.waiting = false;
       out.detail = "roi_fail_retreat";
     } else if (result == GripperWait::Failed) {
       latchFault(out, "roi_recover_open_failed");
@@ -298,26 +301,26 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
     }
     return;
   }
-  if (recover_step_ == RecoverStep::Retreat) {
+  if (search_.recover_step == RecoverStep::Retreat) {
     out.publish_twist = true;
     if ((in.now_s - phase_start_s_) >= cfg_.roi_fail_retreat_duration_s) {
       out.twist = {};
-      recover_step_ = RecoverStep::CloseJaws;
-      gripper_attempts_ = 0U;
-      gripper_waiting_ = false;
+      search_.recover_step = RecoverStep::CloseJaws;
+      gripper_.attempts = 0U;
+      gripper_.waiting = false;
       out.detail = "roi_fail_close";
     } else {
-      const double side = (consecutive_roi_failures_ % 2U == 1U) ? 1.0 : -1.0;
+      const double side = (search_.consecutive_roi_failures % 2U == 1U) ? 1.0 : -1.0;
       out.twist.vx = -cfg_.roi_fail_retreat_speed_mps;
       out.twist.vy = side * cfg_.roi_fail_strafe_speed_mps;
       out.detail = "roi_fail_retreat";
     }
     return;
   }
-  if (recover_step_ == RecoverStep::CloseJaws) {
+  if (search_.recover_step == RecoverStep::CloseJaws) {
     if (!cfg_.keep_closed_while_moving) {
-      gripper_is_closed_ = false;
-      recover_step_ = RecoverStep::TurnAway;
+      gripper_.is_closed = false;
+      search_.recover_step = RecoverStep::TurnAway;
       turn_inited_ = false;
       accum_turn_rad_ = 0.0;
       phase_start_s_ = in.now_s;
@@ -325,16 +328,16 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
     } else {
       const auto result = runGripper(out, in, false);
       if (result == GripperWait::Success) {
-        gripper_is_closed_ = true;
-        recover_step_ = RecoverStep::TurnAway;
+        gripper_.is_closed = true;
+        search_.recover_step = RecoverStep::TurnAway;
         turn_inited_ = false;
         accum_turn_rad_ = 0.0;
         phase_start_s_ = in.now_s;
-        gripper_waiting_ = false;
+        gripper_.waiting = false;
         out.detail = "roi_fail_turn";
       } else if (result == GripperWait::Failed) {
-        gripper_is_closed_ = false;
-        gripper_requires_open_ = true;
+        gripper_.is_closed = false;
+        gripper_.requires_open = true;
         latchFault(out, "roi_recover_close_failed");
       } else {
         out.detail = "roi_fail_close";
@@ -342,7 +345,7 @@ void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutpu
       return;
     }
   }
-  if (recover_step_ == RecoverStep::TurnAway) {
+  if (search_.recover_step == RecoverStep::TurnAway) {
     if (std::fabs(cfg_.roi_fail_turn_away_rad) <= 1e-3) {
       finishRecoveryToSearch(in.now_s);
       out.detail = "roi_fail_search";

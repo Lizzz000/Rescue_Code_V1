@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "camera/camera.hpp"
+#include "node/detect_params.hpp"
 #include "node/detector.hpp"
 #include "runtime/frame_rate_limiter.hpp"
 #include "runtime/runtime_log.hpp"
@@ -52,9 +52,6 @@ public:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override;
 
 private:
-  void declareParameters();
-  void loadParameters();
-  DetectorConfig loadDetectorConfig() const;
   std::optional<DetectorConfig> initializeDetector();
   void createRosOutputs();
   void createStageService();
@@ -78,17 +75,7 @@ private:
   void applyModeParameters();
   void publishTaskState(int mask, std::int64_t stamp_ns, std::uint64_t epoch);
 
-  bool parameters_declared_{false};
-  bool publish_masks_{false};
-  bool publish_field_results_{true};
-  bool publish_raw_{true};
-  bool publish_processed_{true};
-  double raw_max_fps_{120.0};
-  CameraConfig camera_config_;
-  bool publish_timing_{true};
-  bool publish_status_{true};
-  std::string frame_id_{"camera"};
-
+  DetectParams params_;
   rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::Image>::SharedPtr raw_pub_;
   rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::Image>::SharedPtr processed_pub_;
   rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::CompressedImage>::SharedPtr preview_pub_;
@@ -104,6 +91,7 @@ private:
   rclcpp_lifecycle::LifecyclePublisher<omni_interfaces::msg::DetectorStatus>::SharedPtr status_pub_;
   rclcpp_lifecycle::LifecyclePublisher<omni_interfaces::msg::VisionTaskState>::SharedPtr mode_pub_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr set_field_service_;
+  bool failure_handled_{false};
   rclcpp::TimerBase::SharedPtr status_timer_;
 
   RuntimeLog runtime_log_;

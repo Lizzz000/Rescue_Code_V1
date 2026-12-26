@@ -6,7 +6,7 @@ namespace {
 // Solve linear assignment on an IoU/GIoU matrix and return (det_idx, trk_idx) pairs >= threshold.
 std::vector<std::pair<int, int>> lapMatch(const Eigen::MatrixXf& iou_left, float iou_threshold) {
     std::vector<std::pair<int, int>> matches;
-    if (iou_left.size() == 0 || iou_left.maxCoeff() <= iou_threshold) {
+    if (iou_left.size() == 0 || iou_left.maxCoeff() < iou_threshold) {
         return matches;
     }
     std::vector<std::vector<float>> cost_matrix(
@@ -202,8 +202,7 @@ std::vector<std::pair<int, int>> lapMatch(const Eigen::MatrixXf& iou_left, float
         }
         for (int i = trackers.size() - 1; i >= 0; i--) {
             Eigen::Matrix<float, 1, 4> d;
-            const float last_observation_sum = trackers.at(i).last_observation.sum();
-            if (last_observation_sum < 0.0f) {
+            if (trackers.at(i).last_observation(4) < 0.0f) {
                 d = trackers.at(i).get_state();
             }
             else {

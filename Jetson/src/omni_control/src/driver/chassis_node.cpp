@@ -62,7 +62,7 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
     loop_hz_ = rescue::declareRequired<double>(*this, "loop_hz");
 
     // 校验限速、防静摩擦、加加速度与超时参数范围
-    if (!std::isfinite(loop_hz_) || loop_hz_ <= 0.0 ||
+    if (!std::isfinite(loop_hz_) || loop_hz_ <= 1.0 || loop_hz_ > 1000.0 ||
       !std::isfinite(cfg.arbiter_limits.max_linear_mps) || cfg.arbiter_limits.max_linear_mps < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.max_wz_rad_s) || cfg.arbiter_limits.max_wz_rad_s < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.min_linear_mps) || cfg.arbiter_limits.min_linear_mps < 0.0 ||
@@ -159,7 +159,8 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
           ChassisSession::Clock::now());
         res->accepted = (req_id != 0U);
         res->req_id = req_id;
-        res->message = res->accepted ? "queued" : "link offline, estop latched or invalid target_deg";
+        res->message = res->accepted ? "queued" :
+          "link offline / imu not ready / watchdog or motor fault / estop latched / invalid target_deg";
       });
 
     clear_wd_srv_ = create_service<std_srvs::srv::Trigger>(
@@ -199,8 +200,9 @@ ChassisNode::CallbackReturn ChassisNode::on_activate(const rclcpp_lifecycle::Sta
   if (ret != CallbackReturn::SUCCESS) {
     return ret;
   }
+  publishSnapshot();
   const auto period_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-    std::chrono::duration<double>(1.0 / (loop_hz_ > 1.0 ? loop_hz_ : 100.0)));
+    std::chrono::duration<double>(1.0 / loop_hz_));
   loop_timer_ = create_wall_timer(period_ns, [this]() { onControlTick(); });
   RCLCPP_INFO(get_logger(), "chassis_node activated");
   return CallbackReturn::SUCCESS;
@@ -211,6 +213,7 @@ ChassisNode::CallbackReturn ChassisNode::on_deactivate(const rclcpp_lifecycle::S
   loop_timer_.reset();
   if (session_) {
     session_->shutdownSafe();
+    publishSnapshot();
   }
   tick_count_ = 0U;
   RCLCPP_INFO(get_logger(), "chassis_node deactivated");
@@ -233,11 +236,6 @@ ChassisNode::CallbackReturn ChassisNode::on_shutdown(const rclcpp_lifecycle::Sta
 void ChassisNode::releaseResources()
 {
   loop_timer_.reset();
-  if (session_) {
-    operator_mode_ = session_->operatorOverride() ? session_->driveMode() : DriveMode::Auto;
-    session_->shutdownSafe();
-    session_.reset();
-  }
   mode_srv_.reset();
   mission_mode_srv_.reset();
   clear_estop_srv_.reset();
@@ -245,6 +243,12 @@ void ChassisNode::releaseResources()
   clear_wd_srv_.reset();
   teleop_sub_.reset();
   autonomy_sub_.reset();
+  if (session_) {
+    operator_mode_ = session_->operatorOverride() ? session_->driveMode() : DriveMode::Auto;
+    session_->shutdownSafe();
+    publishSnapshot();
+    session_.reset();
+  }
   tf_broadcaster_.reset();
   odom_pub_.reset();
   imu_pub_.reset();
@@ -352,18 +356,20 @@ void ChassisNode::publishTelemetry(const Stm32Telemetry & st)
     joint_pub_->publish(js);
   }
 
-  publishSnapshot();
+  publishSnapshot(stamp);
 }
 
-void ChassisNode::publishSnapshot()
+void ChassisNode::publishSnapshot(std::optional<rclcpp::Time> stamp)
 {
-  if (!session_ || !telemetry_pub_ || !telemetry_pub_->is_activated()) {
+  if (!rclcpp::ok(get_node_base_interface()->get_context()) ||
+    !session_ || !telemetry_pub_ || !telemetry_pub_->is_activated())
+  {
     return;
   }
   const auto & st = session_->latestTelemetry();
   const auto stats = session_->stats();
   omni_interfaces::msg::ChassisTelemetry msg;
-  msg.header.stamp = now();
+  msg.header.stamp = stamp ? *stamp : now();
   msg.header.frame_id = "base_link";
   msg.stm32_stamp_ms = st.stamp_ms;
   msg.wheels_valid = st.wheels.has_value();

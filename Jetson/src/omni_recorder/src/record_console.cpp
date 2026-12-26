@@ -175,7 +175,10 @@ void RecordConsole::tick() {
     latest_.reset(); stream_error_ = "相机画面已超时，正在重连";
     if (job_ && !job_->stopping) fail_locked("相机画面超时，本次录像已结束", "camera_timeout");
   }
-  if (disk_error) fail_locked(disk_error.message(), "disk_error");
+  if (disk_error) {
+    free_bytes_ = 0;
+    fail_locked(disk_error.message(), "disk_error");
+  }
   else {
     free_bytes_ = available;
     if (free_bytes_ < std::uint64_t(options_.min_free_mib) * 1024 * 1024) fail_locked("电脑磁盘剩余空间不足", "low_disk_space");

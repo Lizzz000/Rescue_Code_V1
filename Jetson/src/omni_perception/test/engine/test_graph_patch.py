@@ -32,12 +32,15 @@ def check_patch(archive: Path, upstream: Path) -> None:
         raise AssertionError('构造阶段必须先预热再捕获')
     if session.count('context_->enqueueV3(') != 2:
         raise AssertionError('只有预热和图捕获可以提交 TensorRT 推理')
-    for removed in ('graphCaptured_', 'DLA not available, using GPU', 'setInputShape(', 'fallback'):
+    for removed in ('DLA not available, using GPU', 'setInputShape(', 'fallback'):
         if removed in session:
             raise AssertionError(f'仍存在旧路径 {removed}')
-    online = (YOLO / 'yolo.cpp').read_text(encoding='utf-8')
-    if 'enqueueV3(' in online or 'cudaGraphLaunch(graphExec_, stream_.get())' not in online:
-        raise AssertionError('在线 NVMM 推理必须只启动构造时捕获的图')
+    online = (YOLO / 'fast_segmentor.cpp').read_text(encoding='utf-8')
+    if 'if (dlaCore < 0) {\n            captureInferenceGraph();\n            graphCaptured_ = true;' not in session:
+        raise AssertionError('仅 GPU 应在预热后捕获推理图')
+    if ('if (graphCaptured_)' not in online or 'cudaGraphLaunch(graphExec_, stream_.get())' not in online
+            or 'requireBackendSubmission(context_->enqueueV3(stream_.get()), "DLA inference")' not in online):
+        raise AssertionError('GPU 使用已捕获的图，DLA 直接提交推理')
 
 
 if __name__ == '__main__':

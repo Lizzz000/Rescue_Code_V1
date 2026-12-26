@@ -1,4 +1,4 @@
-#include "yolo/tensorrt/tensorrt.hpp"
+#include "yolo/tensorrt/int8_calibrator.hpp"
 
 #if NV_TENSORRT_MAJOR < 11
 #include "yolo/postprocess.hpp"
@@ -127,7 +127,7 @@ bool ImageFolderCalibrator::getBatch(
   try {
     if (bindings != nullptr && nb_bindings > 0) {bindings[0] = nullptr;}
     // 资源/绑定失败锁存至构建结束，TensorRT 再次询问批次也不能清掉失败证据。
-    if (!error_.empty()) {return false;}
+    if (failed_ || !error_.empty()) {return false;}
     if (nb_bindings != 1 || bindings == nullptr || names == nullptr ||
       names[0] == nullptr || input_name_ != names[0])
     {
@@ -154,7 +154,7 @@ bool ImageFolderCalibrator::getBatch(
       ++next_;
     }
     if (next_ >= files_.size()) {
-      // 没有剩余可解码图片，按批次结束返回；绑定仍为空，不残留上一张图。
+      if (delivered_batches_ == 0) {error_ = "no decodable calibration images";}
       return false;
     }
 
@@ -182,29 +182,46 @@ bool ImageFolderCalibrator::getBatch(
     if (stopped()) {return false;}
     bindings[0] = device_blob_;
     ++next_;
+    ++delivered_batches_;
     return true;
   } catch (const std::exception & e) {
-    error_ = std::string("calibrator exception: ") + e.what();
-    std::cerr << "[engine][calib] " << error_ << std::endl;
-    return false;
+    failed_ = true;
+    try {
+      error_ = std::string("calibrator exception: ") + e.what();
+    } catch (...) {
+      // noexcept 回调中连错误文本分配也可能失败。
+    }
+  } catch (...) {
+    failed_ = true;
+    try {
+      error_ = "unknown calibrator exception";
+    } catch (...) {
+    }
   }
+  return false;
 }
 
 void const * ImageFolderCalibrator::readCalibrationCache(std::size_t & length) noexcept
 {
   length = 0;
-  if (stopped()) {return nullptr;}
-  cache_.clear();
-  if (cache_file_.empty()) {return nullptr;}
+  try {
+    if (stopped()) {return nullptr;}
+    cache_.clear();
+    if (cache_file_.empty()) {return nullptr;}
 
-  std::ifstream f(cache_file_, std::ios::binary);
-  if (!f) {return nullptr;}
-  cache_.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-  if (stopped() || cache_.empty()) {return nullptr;}
+    std::ifstream f(cache_file_, std::ios::binary);
+    if (!f) {return nullptr;}
+    cache_.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    if (f.bad() || stopped() || cache_.empty()) {return nullptr;}
 
-  std::cout << "[engine] calibration cache hit: " << cache_file_ << std::endl;
-  length = cache_.size();
-  return cache_.data();
+    std::cout << "[engine] calibration cache hit: " << cache_file_ << std::endl;
+    length = cache_.size();
+    return cache_.data();
+  } catch (...) {
+    failed_ = true;
+    length = 0;
+    return nullptr;
+  }
 }
 
 void ImageFolderCalibrator::writeCalibrationCache(

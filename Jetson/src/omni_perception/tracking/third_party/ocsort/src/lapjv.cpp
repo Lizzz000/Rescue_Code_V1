@@ -1,4 +1,5 @@
 #include "lapjv.hpp"
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <stdio.h>
@@ -338,114 +339,54 @@ int lapjv_internal(
 }
 float execLapjv(const std::vector<std::vector<float>>& cost, std::vector<int>& rowsol,
     std::vector<int>& colsol, bool extend_cost, float cost_limit, bool return_cost) {
-    std::vector<std::vector<float>> cost_c;
-    cost_c.assign(cost.begin(), cost.end());
-    std::vector<std::vector<float>> cost_c_extended;
-    int n_rows = cost.size();
-    int n_cols = cost[0].size();
-    rowsol.resize(n_rows);
-    colsol.resize(n_cols);
-    int n = 0;
-    if (n_rows == n_cols) {
-        n = n_rows;
+    const int n_rows = static_cast<int>(cost.size());
+    const int n_cols = cost.empty() ? 0 : static_cast<int>(cost.front().size());
+    for (const auto& row : cost) {
+        if (row.size() != static_cast<size_t>(n_cols)) {
+            throw std::invalid_argument("lapjv requires a rectangular cost matrix");
+        }
     }
-    else {
-        if (!extend_cost) {
-            throw std::runtime_error("The `extend_cost` variable should set True");
+    if (n_rows != n_cols && !extend_cost) {
+        throw std::runtime_error("The `extend_cost` variable should set True");
+    }
+    rowsol.assign(n_rows, -1);
+    colsol.assign(n_cols, -1);
+    if (n_rows == 0 || n_cols == 0) return 0.0f;
+
+    const bool limited = cost_limit < std::numeric_limits<float>::max();
+    const bool extended = extend_cost || limited;
+    const int n = extended ? n_rows + n_cols : n_rows;
+    float padding = limited ? cost_limit / 2.0f : 0.0f;
+    if (extended && !limited) {
+        float maximum = -1.0f;
+        for (const auto& row : cost) {
+            maximum = std::max(maximum, *std::max_element(row.begin(), row.end()));
+        }
+        padding = maximum + 1.0f;
+    }
+    std::vector<float> matrix(static_cast<size_t>(n) * n, padding);
+    std::vector<float*> rows(n);
+    for (int i = 0; i < n; ++i) {
+        rows[i] = matrix.data() + static_cast<size_t>(i) * n;
+        if (i < n_rows) {
+            std::copy(cost[i].begin(), cost[i].end(), rows[i]);
+        } else {
+            std::fill(rows[i] + n_cols, rows[i] + n, 0.0f);
         }
     }
 
-    if (extend_cost || cost_limit < std::numeric_limits<float>::max()) {
-        n = n_rows + n_cols;
-        cost_c_extended.resize(n);
-        for (size_t i = 0; i < cost_c_extended.size(); i++)
-            cost_c_extended[i].resize(n);
-
-        if (cost_limit < std::numeric_limits<float>::max()) {
-            for (size_t i = 0; i < cost_c_extended.size(); i++) {
-                for (size_t j = 0; j < cost_c_extended[i].size(); j++) {
-                    cost_c_extended[i][j] = cost_limit / 2.0;
-                }
-            }
-        }
-        else {
-            float cost_max = -1;
-            for (size_t i = 0; i < cost_c.size(); i++) {
-                for (size_t j = 0; j < cost_c[i].size(); j++) {
-                    if (cost_c[i][j] > cost_max)
-                        cost_max = cost_c[i][j];
-                }
-            }
-            for (size_t i = 0; i < cost_c_extended.size(); i++) {
-                for (size_t j = 0; j < cost_c_extended[i].size(); j++) {
-                    cost_c_extended[i][j] = cost_max + 1;
-                }
-            }
-        }
-
-        for (size_t i = n_rows; i < cost_c_extended.size(); i++) {
-            for (size_t j = n_cols; j < cost_c_extended[i].size(); j++) {
-                cost_c_extended[i][j] = 0;
-            }
-        }
-        for (int i = 0; i < n_rows; i++) {
-            for (int j = 0; j < n_cols; j++) {
-                cost_c_extended[i][j] = cost_c[i][j];
-            }
-        }
-
-        cost_c.clear();
-        cost_c.assign(cost_c_extended.begin(), cost_c_extended.end());
-    }
-    float** cost_ptr;
-    cost_ptr = new float* [sizeof(float*) * n];
-    for (int i = 0; i < n; i++)
-        cost_ptr[i] = new float[sizeof(float) * n];
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            cost_ptr[i][j] = cost_c[i][j];
-        }
-    }
-    int* x_c = new int[sizeof(int) * n];
-    int* y_c = new int[sizeof(int) * n];
-    int ret = lapjv_internal(n, cost_ptr, x_c, y_c);
-    if (ret != 0) {
+    std::vector<int> x(n), y(n);
+    if (lapjv_internal(n, rows.data(), x.data(), y.data()) != 0) {
         throw std::runtime_error("The result of lapjv_internal() is invalid.");
     }
-    float opt = 0.0;
-    if (n != n_rows) {
-        for (int i = 0; i < n; i++) {
-            if (x_c[i] >= n_cols)
-                x_c[i] = -1;
-            if (y_c[i] >= n_rows)
-                y_c[i] = -1;
-        }
-        for (int i = 0; i < n_rows; i++) {
-            rowsol[i] = x_c[i];
-        }
-        for (int i = 0; i < n_cols; i++) {
-            colsol[i] = y_c[i];
-        }
-
-        if (return_cost) {
-            for (size_t i = 0; i < rowsol.size(); i++) {
-                if (rowsol[i] != -1) {
-                    opt += cost_ptr[i][rowsol[i]];
-                }
-            }
-        }
+    float opt = 0.0f;
+    for (int i = 0; i < n_rows; ++i) {
+        if (x[i] < 0 || x[i] >= n_cols) continue;
+        rowsol[i] = x[i];
+        if (return_cost) opt += cost[i][x[i]];
     }
-    else if (return_cost) {
-        for (size_t i = 0; i < rowsol.size(); i++) {
-            opt += cost_ptr[i][rowsol[i]];
-        }
+    for (int j = 0; j < n_cols; ++j) {
+        if (y[j] >= 0 && y[j] < n_rows) colsol[j] = y[j];
     }
-
-    for (int i = 0; i < n; i++) {
-        delete[] cost_ptr[i];
-    }
-    delete[] cost_ptr;
-    delete[] x_c;
-    delete[] y_c;
     return opt;
 }

@@ -36,18 +36,18 @@ flowchart LR
   VIS -->|"/detect_node/field/results"| MIS
   TRK -->|"/target_tracker_node/target"| MIS
   MIS -->|"/cmd_vel/autonomy"| DRV["omni_control::ChassisNode (Lifecycle)"]
-  CON["omni_system console_node (Web Teleop + JPEG)"] -->|"/cmd_vel/teleop (lease only)"| DRV
+  CON["omni_system system_console_node (Web Teleop + JPEG)"] -->|"/cmd_vel/teleop (lease only)"| DRV
   LCM["omni_system lifecycle_manager"] -.->|"configure / activate / deactivate"| DRV & VIS & TRK & MIS
   DRV <-->|"USB-to-Serial v2 921600bps"| STM["STM32 Chassis + IMU"]
   DRV -->|"/chassis/telemetry"| MIS
   DRV -->|"/chassis/telemetry"| CON
 ```
 
-`omni_system` 的 `bringup.launch.py` 是唯一启动入口，profile 为 `observe`、`teleop`、`autonomy`。`autonomy` 拉起 `chassis_node`、`console_node`、`detect_node`、`target_tracker_node`、`mission_node`、`robot_state_publisher` 及 `lifecycle_manager`。`use_composable:=true` 时 4 个 C++ `LifecycleNode` 全部进入 `omni_pipeline_container`（`transient_local` 话题统一关闭进程内投递以兼容容器外订阅）。
+`omni_system` 的 `bringup.launch.py` 是唯一启动入口，profile 为 `observe`、`teleop`、`autonomy`、`calibration`。`autonomy` 拉起 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node`、`robot_state_publisher` 及 `lifecycle_manager_node`。默认关闭控制台，使用 `enable_console:=true` 启动 `system_console_node`。`use_composable:=true` 时 4 个 C++ `LifecycleNode` 全部进入 `omni_pipeline_container`（`transient_local` 话题统一关闭进程内投递以兼容容器外订阅）。
 
 ### 2.1 模块定位
 
-- `omni_control`：`src/mission/node/mission_node.cpp` 负责 ROS 参数/话题/服务与 **20 ms（50 Hz）** 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变），支持 STM32 重启/里程计跳变触发 `odom_reset`、物块闪烁宽限与 smoothstep 横向门控；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、视觉投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
+- `omni_control`：`src/mission/node/mission_node.cpp` 配合 `mission_params.cpp`、`mission_io.cpp` 负责 ROS 参数/话题/服务与 **20 ms（50 Hz）** 调度（无 `use_sim_time` 时使用单调时钟免疫 NTP 跳变），支持 STM32 重启/里程计跳变触发 `odom_reset`、物块闪烁宽限与 smoothstep 横向门控；`src/mission/fsm/mission_fsm.cpp` 管状态分派、暂停/故障和通用运动；`src/mission/fsm/cargo_steps.cpp` 管物块搜索、抓取、ROI 确认与误夹恢复；`src/mission/fsm/delivery_steps.cpp` 管安全区导航/绕行、半区对准、视觉投放、同侧复位和返程；`src/driver/` 负责 `ChassisNode`、`ChassisSession` 与 `VelocityArbiter`。
 - `omni_perception`：`vision/` 负责 GStreamer NVMM 采集、TensorRT 分割与 CUDA/OpenCV 场地识别；`tracking/` 负责 OC-SORT 跟踪与 `TargetSelector` 单目标选择，并在 `TargetTrackerNode` 中同步完成，不经过额外 ROS 序列化跳转。
 - `omni_system`：`config_loader.py` 把 yaml 编译成各节点参数及 URDF xacro 参数（归一化出发区与安全区名称、按 `schema.json` 与波特率白名单/底盘 `min <= max` 校验参数、同步内场颜色，并向 `system_console_node` 同步 `departure_zone` 与 `safe_zone`）；`lifecycle_manager.py` 按 `chassis_node -> detect_node -> target_tracker_node -> mission_node` 顺序激活并在退出时逆序停用清理；`console_node.py` 提供 Web 控制台（含按需 JPEG 预览、遥测与 Lifecycle 控制）。
 - `tools/sim/ros2_sim_harness.py` 提供路线预览、自检和 WSL2 闭环，输出 trajectory、events 与 summary。
@@ -58,11 +58,11 @@ flowchart LR
 
 相机采集由 `vision/camera/gstreamer/gstreamer.cpp` 管理管线、首帧、取消和 EOS。`sample_pixels.cpp` 负责校验格式、映射像素和转换 BGR，分割直接用 NVMM 帧做 CUDA 预处理。只需要目标框或标签时不读回整帧 BGR。原图先限帧，预览与处理图按需求共享转色结果。控制台仅在浏览器拉图时订阅预览，超过 2 秒无人请求就释放订阅。AArch64 上，I420 色转合并定点移位与饱和窄化，回放上传每次处理 16 个 BGR 像素，行尾逐像素处理。
 
-YOLO 分割由 `vision/yolo/yolo.cpp` 通过 CUDA Graph 提交推理，`candidates.cpp` 解码 end-to-end 和 legacy 输出，按类别执行 NMS。候选数不超过检测预算时稳定排序，超出时按置信度从索引堆取框，同分按输入顺序处理。被抑制的框不占预算。`postprocess.cpp` 只为掩膜预算内的实例合成掩膜，尺寸相同时省去插值和中间复制。
+YOLO 分割由 `vision/yolo/fast_segmentor.cpp` 通过 CUDA Graph 提交推理，`candidates.cpp` 解码 end-to-end 和 legacy 输出，按类别执行 NMS。候选数不超过检测预算时稳定排序，超出时按置信度从索引堆取框，同分按输入顺序处理。被抑制的框不占预算。`postprocess.cpp` 只为掩膜预算内的实例合成掩膜，尺寸相同时省去插值和中间复制。
 
-场地识别由 `vision/field/opencv/score.cpp` 评估候选区，按列分批投影近墙采样点，遇到非墙区域或画外点就停止该列。通过评分后，`split.cpp` 在鸟瞰图中检测黑色分隔带。跟踪由 `tracking/tracking.cpp` 按类别管理轨迹。OC-SORT 的 `Overlap.cpp` 负责框重叠计算，`Association.cpp` 结合运动方向分配检测与轨迹。
+场地识别由 `vision/field/opencv/score.cpp` 评估候选区，按列分批投影近墙采样点，遇到非墙区域或画外点就停止该列。通过评分后，`split_measure.cpp` 在鸟瞰图中检测黑色分隔带。跟踪由 `tracking/seg_tracker.cpp` 按类别管理轨迹。OC-SORT 的 `Overlap.cpp` 负责框重叠计算，`Association.cpp` 结合运动方向分配检测与轨迹。
 
-选块器与控制器共用相机内外参、夹口几何和抓取参考点。`tracking/selector.cpp` 将本帧轨迹投到物块中心平面，预测从对准到进爪结束期间哪些邻块会进入夹口。中心越过画面下沿但仍部分可见的邻块也参与判断，不能作为伺服目标。`cargo::pickupRejection` 同时用于预测和闭爪后验收。首抓混夹、橙块不独占或绿黑超容量时排除该候选。蓝块首次出现即检查接近路线和预计闭爪图像窗口，无需等 OC-SORT 确认。
+选块器与控制器共用相机内外参、夹口几何和抓取参考点。`tracking/target_selector.cpp` 将本帧轨迹投到物块中心平面，预测从对准到进爪结束期间哪些邻块会进入夹口。中心越过画面下沿但仍部分可见的邻块也参与判断，不能作为伺服目标。`cargo::pickupRejection` 同时用于预测和闭爪后验收。首抓混夹、橙块不独占或绿黑超容量时排除该候选。蓝块首次出现即检查接近路线和预计闭爪图像窗口，无需等 OC-SORT 确认。
 
 在合规候选中，比较车体实际移动距离、夹口内的邻块间距和置信度加权分值。分值折算的收益最多一个夹口纵深。锁定后逐帧复核可夹性，不因相邻高分块突然出现而来回切换。失去资格时当帧重选，单纯遮挡时等待两帧且不发旧框。换 ID 后重新累计对准帧，伺服时限不会因切换目标而反复延长。
 
