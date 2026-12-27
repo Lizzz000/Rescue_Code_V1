@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from omni_system.teleop_state import DriveMode
 
 MAX_POST_BYTES = 65536
+CHASSIS_TIMEOUT_S = 0.250
 PREVIEW_LEASE_S = 2.0
 PREVIEW_MAX_AGE_S = 1.0
 
@@ -72,6 +73,8 @@ class ConsoleWebServer:
         self.web_root = Path(web_root)
         self._preview_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
+        self._chassis_deadline = 0.0
+        self._manual_session = 0
         self._actions: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self._latest_jpeg: bytes = b''
         self._preview_requested_at = float('-inf')
@@ -133,8 +136,23 @@ class ConsoleWebServer:
 
     _NESTED_DICTS = ('odom', 'lifecycle', 'arena_pose', 'field')
 
+    def _revoke_manual(self, now: float) -> None:
+        # 调用方持有遥测锁。重连后也不能再执行上次接管期间排队的夹爪动作。
+        self._manual_session += 1
+        self.telemetry['manual_enabled'] = False
+        self.teleop_state.release(now)
+
+    def _expire_chassis(self, now: float) -> None:
+        if self.telemetry['link_online'] and now >= self._chassis_deadline:
+            self.telemetry['link_online'] = False
+            self._revoke_manual(now)
+
     def update_telemetry(self, patch: dict) -> None:
         with self._telemetry_lock:
+            now = time.monotonic()
+            self._expire_chassis(now)
+            if 'link_online' in patch:
+                self._chassis_deadline = now + CHASSIS_TIMEOUT_S
             for key, value in patch.items():
                 if key in self._NESTED_DICTS and isinstance(value, dict):
                     self.telemetry[key] = dict(value)
@@ -148,15 +166,17 @@ class ConsoleWebServer:
                 enabled = self.telemetry['link_online'] and (
                     mode == DriveMode.TELEOP_ONLY or (self._teleop_profile and mode == DriveMode.AUTO))
                 if not enabled and self.telemetry['manual_enabled']:
-                    self.teleop_state.release(time.monotonic())
+                    self._revoke_manual(now)
                 self.telemetry['manual_enabled'] = enabled
 
     def manual_enabled(self) -> bool:
         with self._telemetry_lock:
+            self._expire_chassis(time.monotonic())
             return self.telemetry['manual_enabled']
 
     def snapshot_telemetry(self) -> dict:
         with self._telemetry_lock:
+            self._expire_chassis(time.monotonic())
             snap = dict(self.telemetry)
             for nested in self._NESTED_DICTS:
                 if isinstance(snap.get(nested), dict):
@@ -175,8 +195,13 @@ class ConsoleWebServer:
             except queue.Empty:
                 return items
             # 请求入队后，底盘可能已切回自动或急停。
-            if item[0] == 'gripper' and not self.manual_enabled():
-                continue
+            if item[0] == 'gripper':
+                session, command = item[1]
+                with self._telemetry_lock:
+                    self._expire_chassis(time.monotonic())
+                    if not self.telemetry['manual_enabled'] or session != self._manual_session:
+                        continue
+                item = ('gripper', command)
             items.append(item)
 
     def start(self) -> None:
@@ -260,6 +285,7 @@ class ConsoleWebServer:
                         vy = _optional_number(data, 'vy', 0.0)
                         wz = _optional_number(data, 'wz', 0.0)
                         with parent._telemetry_lock:
+                            parent._expire_chassis(time.monotonic())
                             if not parent.telemetry['manual_enabled']:
                                 raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
                             cmd = parent.teleop_state.set_command(vx, vy, wz, now)
@@ -271,22 +297,22 @@ class ConsoleWebServer:
                         mode = _required_int(data, 'mode', 0, 3)
                         if mode != DriveMode.TELEOP_ONLY:
                             with parent._telemetry_lock:
-                                parent.telemetry['manual_enabled'] = False
-                                parent.teleop_state.release(now)
+                                parent._revoke_manual(now)
                         parent._actions.put(('drive_mode', mode))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/clear_estop':
                         with parent._telemetry_lock:
-                            parent.telemetry['manual_enabled'] = False
-                            parent.teleop_state.release(now)
+                            parent._revoke_manual(now)
                         parent._actions.put(('clear_estop', None))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/gripper':
                         action = _required_int(data, 'action', 0, 3)
                         target_deg = _optional_number(data, 'target_deg', 0.0)
-                        if not parent.manual_enabled():
-                            raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
-                        parent._actions.put(('gripper', (action, target_deg)))
+                        with parent._telemetry_lock:
+                            parent._expire_chassis(time.monotonic())
+                            if not parent.telemetry['manual_enabled']:
+                                raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
+                            parent._actions.put(('gripper', (parent._manual_session, (action, target_deg))))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/clear_watchdog':
                         parent._actions.put(('clear_watchdog', None))
@@ -305,7 +331,7 @@ class ConsoleWebServer:
                         self._send_json(404, {'error': 'not found'})
                 except PermissionError as exc:
                     self._send_json(409, {'error': str(exc)})
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     self._send_json(400, {'error': str(exc)})
 
         return Handler

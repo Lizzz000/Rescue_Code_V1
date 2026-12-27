@@ -485,6 +485,34 @@ void testGripperTransferOfControl()
   }
 }
 
+void testMissionDisableStopsGripperRetries()
+{
+  using namespace std::chrono_literals;
+  for (bool sent : {false, true}) {
+    auto mock = std::make_unique<MockSerialPort>();
+    auto * raw = mock.get();
+    ChassisSession session(std::move(mock), SessionConfig{});
+    const auto t = ChassisSession::Clock::now();
+    session.step(t, nullptr, nullptr);
+    raw->pushRx(telemetryFrame(0));
+    session.step(t + 1ms, nullptr, nullptr);
+    const auto id = session.requestGripper(GripperAction::Close, -50, 1500, t + 2ms);
+    assert(id != 0U);
+    if (sent) {session.step(t + 10ms, nullptr, nullptr);}
+    assert(session.requestMissionMode(DriveMode::Disabled));
+    session.step(t + 70ms, nullptr, nullptr);
+    assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == (sent ? 1U : 0U));
+    if (sent) {
+      raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Stalled)));
+      session.step(t + 80ms, nullptr, nullptr);
+      assert(session.stats().last_gripper_ack_status == GripperState::Stalled);
+    } else {
+      assert(session.stats().last_gripper_ack_status == GripperState::Rejected);
+    }
+    assert(session.requestMissionMode(DriveMode::Auto));
+  }
+}
+
 void testFaultClearsVelocity()
 {
   using namespace std::chrono_literals;
@@ -963,6 +991,7 @@ int main()
   testStopDiscardsCommands();
   testGripperRequiresFreshLinkAndSentRequest();
   testGripperTransferOfControl();
+  testMissionDisableStopsGripperRetries();
   testFaultClearsVelocity();
   testShutdownCancelsGripper();
   testIdleAckDoesNotCancelTimeout();

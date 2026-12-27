@@ -3,7 +3,7 @@
 
 void can_filter_init(void)
 {
-    CAN_FilterTypeDef can_filter_st;
+    CAN_FilterTypeDef can_filter_st = {.FilterBank = 0U};
 
     can_filter_st.FilterActivation = ENABLE;
     /* 只收三个标准反馈 ID，第四个槽重复最后一项。 */

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import signal
 import time
 
 from omni_system.teleop_state import DriveMode, TeleopState
@@ -25,6 +26,7 @@ def _resolve_web_root() -> Path:
 try:
     import rclpy
     from rclpy.node import Node
+    from rclpy.signals import SignalHandlerOptions
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
     from geometry_msgs.msg import Twist
     from sensor_msgs.msg import CompressedImage
@@ -322,16 +324,32 @@ class OmniConsoleNode(Node):
 
 
 def main(args=None) -> None:
-    rclpy.init(args=args)
-    node = OmniConsoleNode()
+    if hasattr(signal, 'sigpending') and signal.SIGINT in signal.sigpending():
+        return
+    # 终端和 launch 可能先后发送 SIGINT。清理 HTTP 线程时仍只记录退出请求。
+    stopping = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    previous_int = signal.signal(signal.SIGINT, request_stop)
+    previous_term = signal.signal(signal.SIGTERM, request_stop)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        node = OmniConsoleNode()
+        try:
+            while rclpy.ok() and not stopping:
+                if hasattr(signal, 'sigpending') and signal.SIGINT in signal.sigpending():
+                    break
+                rclpy.spin_once(node, timeout_sec=0.1)
+        finally:
+            node.destroy_node()
     finally:
-        node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 if __name__ == '__main__':

@@ -115,6 +115,7 @@ def test_web_server_validation_and_actions() -> None:
             ('/api/drive_mode', {'mode': -1}),
             ('/api/drive_mode', {'mode': 999}),
             ('/api/gripper', {'action': 9}),
+            ('/api/teleop', {'vx': 10**400}),
             ('/api/mission', {'command': 0}),
             ('/api/lifecycle', {'command': 7}),
         ):
@@ -188,6 +189,37 @@ def test_manual_control_requires_takeover() -> None:
             assert srv.poll_actions() == [('mission', 2), ('drive_mode', 3)]
         finally:
             srv.stop()
+
+
+def test_chassis_silence_revokes_manual_control() -> None:
+    teleop = TeleopState(lease_s=1.0)
+    srv = ConsoleWebServer(teleop, ROOT / 'web', port=0)
+    srv.start()
+    try:
+        base = f'http://127.0.0.1:{srv.port}/api'
+        online = {'link_online': True, 'drive_mode': DriveMode.TELEOP_ONLY}
+        with patch('omni_system.web_server.time') as clock:
+            clock.monotonic.return_value = 10.0
+            srv.update_telemetry(online)
+            assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == 200
+            assert _post_json(f'{base}/gripper', {'action': 1})[0] == 200
+            clock.monotonic.return_value = 10.24
+            srv.update_telemetry({'mission_state': 'IDLE'})
+            assert srv.manual_enabled()
+            clock.monotonic.return_value = 10.25
+            assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == 409
+            assert _post_json(f'{base}/gripper', {'action': 2})[0] == 409
+            assert not srv.snapshot_telemetry()['link_online']
+            assert teleop.sample_to_publish(10.25).vx == 0.0
+            srv.update_telemetry(online)
+            assert srv.manual_enabled() and not srv.poll_actions()
+            assert _post_json(f'{base}/teleop', {'vx': 0.2})[0] == 200
+            clock.monotonic.return_value = 10.60
+            # 遥测线程先恢复，期间没有 HTTP 轮询，也必须丢弃旧租约。
+            srv.update_telemetry(online)
+            assert teleop.sample_to_publish(10.60).vx == 0.0
+    finally:
+        srv.stop()
 
 
 def test_preview_subscription_demand() -> None:
@@ -324,6 +356,14 @@ def test_lifecycle_coordinator() -> None:
     assert coord.states['chassis_node'] == STATE_ACTIVE
     assert coord.states['detect_node'] == STATE_INACTIVE
 
+    # 组件进程仍在，但原来激活的组件已失去生命周期服务。
+    fake_node._lost_node = threading.Event()
+    fake_node.get_logger = Mock()
+    fake_node._call_get_state = lambda name, timeout_limit_s: 0
+    fake_node._on_poll_tick()
+    assert fake_node._lost_node.is_set()
+    fake_node.get_logger().error.assert_called_once_with('Active lifecycle node lost: chassis_node')
+
 
 def test_lifecycle_control_runtime_error() -> None:
     node = object.__new__(LifecycleManagerNode)
@@ -422,6 +462,7 @@ if __name__ == '__main__':
     test_drive_mode_lease_release()
     test_web_server_validation_and_actions()
     test_manual_control_requires_takeover()
+    test_chassis_silence_revokes_manual_control()
     test_preview_subscription_demand()
     test_lifecycle_coordinator()
     print('test_console_and_lifecycle PASSED')

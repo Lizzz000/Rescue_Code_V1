@@ -16,9 +16,9 @@ struct GripperBridge
 
   void dispatch(std::uint32_t seq, MissionInput & input)
   {
+    // 底盘重启可能复用请求号，只缓存本次分发后到达的遥测。
+    *this = {};
     dispatched_seq = seq;
-    active_req_id = 0;
-    saw_active_req = false;
     input.gripper_ack_seq = 0;
     input.gripper_state = GripperFeedback::Moving;
   }

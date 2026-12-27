@@ -192,6 +192,13 @@ try {
   require(closed == 1, "重连没有先关闭旧相机");
   runtime.setTask(1);
   segment();
+  raw = true;
+  segment();  // 让下一次 read 在原图订阅生效后开始。
+  sync_failed = true;
+  segment();
+  require(errors == 2 && raw_images == 2 && closed == 1,
+    "原图读回失败不应发布空图、丢掉分割结果或重连相机");
+  sync_failed = false;
   fail_seg = true;
   ++issued;
   waitFor([&] {return runtime.hasFailed();}, "未锁存推理故障");

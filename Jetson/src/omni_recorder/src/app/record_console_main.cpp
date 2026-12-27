@@ -44,11 +44,16 @@ int option_number(const std::string& text, int low, int high) {
  * @param[in] argv 非空参数数组，元素不得为空指针。
  * @return 0 正常退出；2 参数错误；1 运行失败并完成线程与录像收尾。
  */
+#ifdef _WIN32
+// Windows 窄字符 argv 使用本机代码页，无法可靠传递中文录像目录。
+int wmain(int argc, wchar_t** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
   try {
     record::ConsoleOptions options;
     for (int i = 1; i < argc; ++i) {
-      const std::string key = argv[i];
+      const auto key = std::filesystem::path(argv[i]).u8string();
       if (key == "--help") {
         std::cout << "record_console: PC preview and H264 MP4 recording (libx264)\n"
           "--output-dir recordings --port 8090\n"
@@ -56,9 +61,13 @@ int main(int argc, char** argv) {
         return 0;
       }
       if (i + 1 == argc) throw std::invalid_argument("missing value for " + key);
-      const std::string value = argv[++i];
-      if (key == "--output-dir") options.output_dir = std::filesystem::u8path(value);
-      else if (key == "--camera-host") options.camera_host = value;
+      ++i;
+      if (key == "--output-dir") {
+        options.output_dir = argv[i];
+        continue;
+      }
+      const auto value = std::filesystem::path(argv[i]).u8string();
+      if (key == "--camera-host") options.camera_host = value;
       else if (key == "--camera-port") options.camera_port = option_number(value, 1, 65535);
       else if (key == "--port") options.port = option_number(value, 1024, 65535);
       else if (key == "--min-free-mib") options.min_free_mib = option_number(value, 1, 1048576);

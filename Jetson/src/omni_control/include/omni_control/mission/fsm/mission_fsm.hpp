@@ -404,7 +404,7 @@ private:
     bool paused{false};
     MissionState resume_state{MissionState::Idle};
     double pause_started_s{-1.0};
-    bool latched_software_fault{false};
+    std::string software_fault;
     bool clear_fault_requested{false};
     double fault_healthy_since_s{-1.0};
 

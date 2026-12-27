@@ -186,8 +186,11 @@ void EXTI9_5_IRQHandler(void)
     if (accel_ready && (++temp_div >= 10U))
     {
         temp_div = 0U;
+        uint8_t id = 0U;
         uint8_t tbuf[4] = {(uint8_t)(BMI088_TEMP_M | 0x80U), 0U, 0U, 0U};
-        if (transfer_cs(GPIOA, GPIO_PIN_4, tbuf, sizeof(tbuf)))
+        /* MISO 断线时全零或全一也能完成传输，先核对温度传感器所在芯片的 ID。 */
+        if (accel_read_reg(BMI088_ACC_CHIP_ID, &id) && id == BMI088_ACC_CHIP_ID_VALUE &&
+            transfer_cs(GPIOA, GPIO_PIN_4, tbuf, sizeof(tbuf)))
         {
             last_temp_c = Gyro_DecodeTempC(tbuf[2], tbuf[3]);
             imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, last_temp_c, 0.01f));
@@ -208,7 +211,10 @@ bool BMI088_ins_read(uint32_t now_ms, InsSample *out)
 {
     if (!out) {return false;}
     const InsSample sample = samples[active];
-    const bool fresh = sample.ready && (now_ms - sample.stamp_ms < INS_STALE_MS);
+    const bool stale = now_ms - sample.stamp_ms >= INS_STALE_MS;
+    /* EXTI 停止时温控也停了，由独立的 TIM3 控制拍关断残留加热输出。 */
+    if (stale) {imu_pwm_set(0U);}
+    const bool fresh = sample.ready && !stale;
     *out = sample;
     out->ready = fresh;
     return fresh;

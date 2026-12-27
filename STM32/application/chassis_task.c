@@ -50,6 +50,7 @@ typedef struct
     uint32_t last_report_ms;
     uint32_t last_aux_ms;
     uint32_t enable_ms;
+    uint32_t rx_count_at_enable[num];
     bool send_failed;
     bool fault_reported;
 } chassis_move_t;
@@ -181,10 +182,13 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
     for (unsigned i = 0; i < num; ++i)
     {
         const motor_fbpara_t *fb = &motor[i].para;
-        if (fb->state != DM_STATE_ENABLE) {*enabled = false;}
+        const bool enabling = chassis_move.state == CHASSIS_DRV_ENABLING;
+        const bool confirmed = fb->state == DM_STATE_ENABLE &&
+            (!enabling || fb->rx_cnt != chassis_move.rx_count_at_enable[i]);
+        if (!confirmed) {*enabled = false;}
         /* 12 位对称量化的两个中间码都代表静止，避免停靠时积累虚假偏航。 */
         const float vel = (fb->v_int == 2047 || fb->v_int == 2048) ? 0.0f : fb->vel;
-        if (chassis_move.state != CHASSIS_DRV_ENABLING || fb->state == DM_STATE_ENABLE)
+        if (!enabling || confirmed)
         {
             sample_wheel(i, fb->last_rx_tick, wheel_sign[i] * vel);
         }
@@ -313,6 +317,8 @@ static void chassis_control_loop(uint32_t now, bool healthy, bool enabled)
     {
         for (unsigned i = 0; i < num; ++i)
         {
+            /* 同一毫秒可有多帧，按接收次数排除上次使能留下的反馈。 */
+            chassis_move.rx_count_at_enable[i] = motor[i].para.rx_cnt;
             chassis_move.send_failed |= enable_motor_mode(&hcan1, motor[i].id, SPD_MODE) != 0U;
         }
         /* 失能查询与使能后的高速反馈跨越不同采样周期，首帧只建立积分起点。 */

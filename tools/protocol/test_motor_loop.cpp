@@ -208,6 +208,28 @@ void testFaults()
   checkSpecial(0xfd);
 }
 
+void testReenableRequiresNewFeedback()
+{
+  boot();
+  command(ChassisMode::Enable, 0.4);
+  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+  // 失能回包丢失。前次使能状态仍在 30 ms 在线窗口内。
+  command(ChassisMode::Enable, 0.4);
+  checkSpecial(0xfc);
+  for (int i = 0; i < 2; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  checkSpeed({0, 0, 0});
+  feedback(2, DM_STATE_ENABLE, 0);
+  tick();
+  tick();
+  checkSpeed({0, 400 * std::sqrt(0.75) / 35, -400 * std::sqrt(0.75) / 35});
+}
+
 void testWatchdog()
 {
   boot();
@@ -448,6 +470,7 @@ int main()
 {
   runLoaded();
   testFaults();
+  testReenableRequiresNewFeedback();
   testWatchdog();
   testLimitsAndStall();
   testArbitrationTimeout();

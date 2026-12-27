@@ -265,6 +265,34 @@ static void test_kinematics_odometry_and_watchdog(void)
     assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) == 0U);
 }
 
+static void test_watchdog_before_receive(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd cmd = {0};
+    assert(ChassisCore_Init(&st, nominal));
+    cmd.mode = CHASSIS_MODE_ENABLE;
+    cmd.vx_mmps = 200;
+    ChassisCore_ApplyVelocity(&st, &cmd, UINT32_MAX - 249U);
+    ChassisCore_ApplyVelocity(&st, &cmd, 0U);
+    assert(st.mode == CHASSIS_MODE_ENABLE);
+
+    /* 控制拍先处理串口。第 251 ms 到达的使能不能覆盖上一次超时。 */
+    ChassisCore_Tick1kHz(&st, 250U, NULL, true, 0);
+    ChassisCore_ApplyVelocity(&st, &cmd, 251U);
+    ChassisCore_Tick1kHz(&st, 251U, NULL, true, 0);
+    assert(st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED);
+    assert(st.mode == CHASSIS_MODE_DISABLE && st.cmd_vx_mmps == 0.0f);
+
+    cmd.mode = CHASSIS_MODE_DISABLE;
+    ChassisCore_ApplyVelocity(&st, &cmd, 252U);
+    ChassisCore_ApplyVelocity(&st, &cmd, 253U);
+    ChassisCore_ApplyVelocity(&st, &cmd, 504U);
+    assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) && st.disable_streak == 1U);
+    ChassisCore_ApplyVelocity(&st, &cmd, 505U);
+    ChassisCore_ApplyVelocity(&st, &cmd, 506U);
+    assert(!(st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED));
+}
+
 static void test_calibrated_wheel_geometry(void)
 {
     ChassisCoreState st;
@@ -886,6 +914,7 @@ int main(void)
     test_golden_roundtrip();
     test_half_sticky_and_crc_resync();
     test_kinematics_odometry_and_watchdog();
+    test_watchdog_before_receive();
     test_calibrated_wheel_geometry();
     test_realtime_yaw_feedback();
     test_missing_feedback_stops_odometry();

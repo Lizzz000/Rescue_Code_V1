@@ -42,6 +42,10 @@ bool ChassisSession::requestMissionMode(DriveMode mode)
   if (operator_override_ || (mode != DriveMode::Auto && mode != DriveMode::Disabled)) {
     return false;
   }
+  if (mode == DriveMode::Disabled) {
+    active_source_ = CommandSource::None;
+    stopGripperRetries();
+  }
   return arbiter_.setDriveMode(mode);
 }
 

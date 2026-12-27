@@ -1,7 +1,8 @@
 import math
 import runpy
+import signal
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import re
 import sys
 import tempfile
@@ -554,7 +555,10 @@ def test_bringup_dry_run() -> None:
         'ament_index_python.packages': SimpleNamespace(
             get_package_share_directory=package_share, PackageNotFoundError=LookupError),
         'launch': SimpleNamespace(LaunchDescription=action),
-        'launch.actions': SimpleNamespace(DeclareLaunchArgument=action, LogInfo=action, OpaqueFunction=action),
+        'launch.actions': SimpleNamespace(
+            DeclareLaunchArgument=action, EmitEvent=action, LogInfo=action, OpaqueFunction=action),
+        'launch.events': SimpleNamespace(Shutdown=action),
+        'launch.events.process': SimpleNamespace(SignalProcess=action),
         'launch.substitutions': SimpleNamespace(
             Command=action, LaunchConfiguration=LaunchConfiguration),
         'launch_ros.actions': SimpleNamespace(ComposableNodeContainer=action, Node=action),
@@ -562,7 +566,26 @@ def test_bringup_dry_run() -> None:
         'launch_ros.parameter_descriptions': SimpleNamespace(ParameterValue=action),
     }
     with patch.dict(sys.modules, modules):
-        setup = runpy.run_path(str(ROOT / 'launch' / 'bringup.launch.py'))['_launch_setup']
+        launch = runpy.run_path(str(ROOT / 'launch' / 'bringup.launch.py'))
+        setup = launch['_launch_setup']
+    # 模拟管理器先正常发送心跳，再冻结。启动器应先通知停车，再关停整组。
+    receiver = Mock()
+    receiver.recv.side_effect = [BlockingIOError, b'1', BlockingIOError, BlockingIOError]
+    loop = Mock()
+    loop.time.return_value = 0.0
+    context = SimpleNamespace(asyncio_loop=loop, is_shutdown=False, emit_event_sync=Mock())
+    stop_processes = object()
+    with patch('socket.AF_UNIX', create=True), patch('socket.socket', return_value=receiver):
+        launch['_watch_manager'](context, 'test', stop_processes)
+    check = loop.call_later.call_args.args[1]
+    loop.time.return_value = 1.0
+    check()
+    context.emit_event_sync.assert_not_called()
+    loop.time.return_value = 1.8
+    check()
+    halt, shutdown = context.emit_event_sync.call_args_list
+    assert halt.args[0] is stop_processes and 'heartbeat' in shutdown.args[0].reason
+    receiver.close.assert_called_once()
     args = dict(profile='autonomy', use_composable='false', preview='true', enable_console='auto')
     with tempfile.TemporaryDirectory() as tmp:
         override = Path(tmp) / 'override.yaml'
@@ -571,11 +594,31 @@ def test_bringup_dry_run() -> None:
         assert 'zone_2' in route.msg and 'omni_perception' in route.msg
         calibration, = setup(dict(args, profile='calibration'))
         assert '标定模式' in calibration.msg and '出发区' not in calibration.msg and '缺失' not in calibration.msg
+        teleop, = setup(dict(args, profile='teleop', serial_device='/dev/pts/7'))
+        assert '/dev/pts/7' in teleop.msg and '921600' in teleop.msg
+        assert 'auto_start' not in teleop.msg and '缺失' not in teleop.msg
     for value in ('true', 'false', 'auto'):
         actions = setup(dict(args, enable_console=value, preview='false'))
         names = {getattr(item, 'name', None) for item in actions}
         assert ('system_console_node' in names) == (value == 'true')
         assert 'mission_node' in names
+    for composed in ('false', 'true'):
+        actions = setup(dict(args, use_composable=composed, enable_console='true', preview='false'))
+        nodes = {item.name: item for item in actions if hasattr(item, 'name')}
+        event = SimpleNamespace(process_name='test', returncode=-9)
+        stopping = SimpleNamespace(is_shutdown=True)
+        running = SimpleNamespace(is_shutdown=False)
+        stop, = nodes['lifecycle_manager_node'].on_exit(event, stopping)
+        assert stop.event.signal_number == signal.SIGTERM
+        expected = {'omni_pipeline_container'} if composed == 'true' else set(MANAGED_LIFECYCLE_ORDER)
+        expected.add('robot_state_publisher')
+        assert {name for name, node in nodes.items() if stop.event.process_matcher(node)} == expected
+        for name, node in nodes.items():
+            assert node.prefix == 'env --block-signal=INT'
+            halt, shutdown = node.on_exit(event, running)
+            assert halt.event is stop.event and '-9' in shutdown.event.reason
+            if name != 'lifecycle_manager_node':
+                assert not node.on_exit(event, stopping)
     try:
         setup(dict(args, use_composable='ture'))
     except RuntimeError as error:

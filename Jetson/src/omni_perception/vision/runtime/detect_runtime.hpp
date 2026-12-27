@@ -93,6 +93,7 @@ private:
   void inferenceLoop();
   void rawLoop();
   void resultLoop();
+  void readOptionalBgr(void * surface, cv::Mat & image);
   void wakeWaiters();
   void clearPendingFrames();
   bool frameIsCurrent(const DetectFrame & frame, int task_bit) const;
@@ -107,11 +108,12 @@ private:
   struct InferenceFrame
   {
     InferenceFrame(
-      DetectFrame image, NvmmLifetime & lifetime, std::shared_ptr<void> surface)
-    : frame(std::move(image)), nvmm(lifetime, std::move(surface)) {}
+      DetectFrame image, NvmmLifetime & lifetime, std::shared_ptr<void> surface, bool raw_requested)
+    : frame(std::move(image)), nvmm(lifetime, std::move(surface)), raw_requested(raw_requested) {}
 
     DetectFrame frame;
     NvmmLifetime::Lease nvmm;
+    bool raw_requested;
   };
   NvmmLifetime nvmm_;
   LatestSlot<InferenceFrame> inference_slot_;

@@ -120,9 +120,11 @@ void RecordConsole::receive(FramePtr frame) {
   }
   // 队列最多60帧/64 MiB JPEG（不含已出队帧及编码器内存）；默认30 FPS约容纳2秒抖动。
   if (job_->queue.size() >= 60 || frame->jpeg.size() > 64ULL * 1024 * 1024 - job_->queued_bytes) { fail_locked("电脑编码或磁盘跟不上相机，本次录像已结束", "writer_overload"); return; }
-  job_->sequence = frame->sequence;
   job_->queued_bytes += frame->jpeg.size();
   job_->queue.push_back(std::move(frame));
+  // 源序号允许跳帧，收据只统计实际入队的帧，含后续解码失败的帧。
+  auto& received = job_->receipt["frames_received"];
+  received = received.get<std::uint64_t>() + 1;
   job_->queue_peak = std::max(job_->queue_peak, job_->queue.size());
   changed_.notify_all();
 }
@@ -147,7 +149,7 @@ void RecordConsole::start(const std::string& request_id, std::uint64_t generatio
   job->final = options_.output_dir / (name + ".mp4");
   job->receipt_path = options_.output_dir / (name + ".session.json");
   job->source_id = latest_->source_id; job->first_ns = latest_->capture_ns;
-  job->sequence = latest_->sequence; job->queue.push_back(latest_); job->queued_bytes = latest_->jpeg.size();
+  job->queue.push_back(latest_); job->queued_bytes = latest_->jpeg.size();
   job->receipt = {{"run_id", id}, {"state", "starting"}, {"status", "starting"}, {"file", job->partial.filename().u8string()},
     {"frames", 0}, {"frames_received", 1}, {"bad_jpeg_frames", 0}, {"warning", ""}, {"elapsed_seconds", 0.0}, {"bytes", 0}, {"error", ""}, {"reason", ""}, {"finalized", false},
     {"source_id", job->source_id}, {"first_capture_ns", job->first_ns},
@@ -234,8 +236,6 @@ void RecordConsole::writer_loop() {
           const auto bad = job->receipt["bad_jpeg_frames"].get<unsigned>() + 1;
           job->receipt["bad_jpeg_frames"] = bad;
           job->receipt["warning"] = "已跳过 " + std::to_string(bad) + " 个无法完整解码的JPEG帧，保留原采集时间间隔";
-          job->receipt["frames_received"] =
-            job->sequence >= first->sequence ? (job->sequence - first->sequence + 1) : count;
           if (++consecutive_bad >= 3) throw std::runtime_error(std::string("连续3个JPEG帧无法解码: ") + e.what());
           continue;
         }
@@ -246,8 +246,6 @@ void RecordConsole::writer_loop() {
         const auto size = count % first->fps == 0 ? fs::file_size(job->partial, size_error) : 0;
         { std::lock_guard<std::mutex> lock(mutex_);
           job->receipt["frames"] = count;
-          job->receipt["frames_received"] =
-            job->sequence >= first->sequence ? (job->sequence - first->sequence + 1) : count;
           job->receipt["first_encoded_capture_ns"] = first_encoded_ns;
           job->receipt["elapsed_seconds"] = double(frame->capture_ns - first_encoded_ns) / 1e9;
           job->receipt["last_capture_ns"] = frame->capture_ns;

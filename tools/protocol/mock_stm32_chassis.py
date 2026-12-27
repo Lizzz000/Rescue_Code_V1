@@ -132,12 +132,15 @@ class MockChassis:
         self.vx = self.vy = self.wz = 0.0
 
     def _apply_velocity(self, frame: dict) -> None:
+        if frame['mode'] not in (0, 1, 2):
+            return
+        # 看门狗按有效帧到达时间计时，模拟的电机响应延迟不能续期。
+        self.last_cmd_s = self.now_s
         # 仅延迟使能速度。失能、急停和看门狗必须同步丢弃在途指令。
         if self.chassis_stress and not self.latched and int(frame['mode']) == 1:
             due = self.now_s + STRESS_PROFILE['command_delay_s']
             self.pending_velocity.append((due, frame))
             return
-        self.last_cmd_s = self.now_s
         if self.latched:
             if int(frame['mode']) == 0:
                 self.disable_streak += 1
@@ -188,18 +191,22 @@ class MockChassis:
     def integrate(self, dt_s: float) -> None:
         if dt_s <= 0.0 or self.latched:
             return
+        start = self.now_s - dt_s
+        end = self.now_s
+        if self.last_cmd_s is not None:
+            end = min(end, self.last_cmd_s + WATCHDOG_S)
+        if end <= start:
+            return
         if self.chassis_stress:
-            start = self.now_s - dt_s
-            while self.pending_velocity and self.pending_velocity[0][0] <= self.now_s:
+            while self.pending_velocity and self.pending_velocity[0][0] <= end:
                 due, frame = self.pending_velocity.popleft()
                 self._integrate_response(max(0.0, due - start))
                 start = max(start, due)
                 self.enabled = True
-                self.last_cmd_s = due
                 self.target = (frame['vx_mps'], frame['vy_mps'], frame['wz_rad_s'])
-            self._integrate_response(self.now_s - start)
+            self._integrate_response(end - start)
         else:
-            self._integrate_pose(dt_s, self.vx, self.vy, self.wz)
+            self._integrate_pose(end - start, self.vx, self.vy, self.wz)
 
     def _integrate_response(self, dt_s: float) -> None:
         if not self.enabled or dt_s <= 0.0:
@@ -228,11 +235,14 @@ class MockChassis:
         self.y += (sine * vx + cosine * vy) * dt_s
         self.yaw = _wrap_angle(self.yaw + dpsi)
 
-    def poll(self) -> bytes:
-        if self.last_cmd_s is not None and (self.now_s - self.last_cmd_s) > WATCHDOG_S:
+    def _check_watchdog(self) -> None:
+        if self.last_cmd_s is not None and self.now_s > self.last_cmd_s + WATCHDOG_S:
             self.latched = True
             self._stop()
             self.disable_streak = 0
+
+    def poll(self) -> bytes:
+        self._check_watchdog()
         if self.gripper_state == 1 and self.gripper_done_s is not None:
             deadline = getattr(self, 'gripper_deadline_s', self.gripper_done_s)
             if self.now_s >= deadline and deadline < self.gripper_done_s:
@@ -250,6 +260,7 @@ class MockChassis:
 
     def feed(self, data: bytes, now_s: float) -> bytes:
         self.now_s = now_s
+        self._check_watchdog()
         reply = bytearray()
         for frame in self.pump.feed(data):
             if frame['type'] == 'velocity':
@@ -286,6 +297,23 @@ def self_test() -> None:
         chassis.feed(frame, chassis.now_s)
     assert not chassis.latched
     assert disable[0] == 0xA5
+
+    for delayed in (False, True):
+        probe = MockChassis(chassis_stress=delayed)
+        probe.feed(velocity, 0.0)
+        probe.advance(WATCHDOG_S)
+        assert not probe.latched
+        distance = probe.y
+        probe.feed(velocity, WATCHDOG_S + 0.001)
+        assert probe.latched and not probe.enabled and not probe.pending_velocity
+        probe.feed(disable * 2, 0.26)
+        assert probe.latched
+        probe.feed(disable, 0.27)
+        assert not probe.latched
+        probe = MockChassis(chassis_stress=delayed)
+        probe.feed(velocity, 0.0)
+        probe.advance(1.0)
+        assert probe.latched and math.isclose(probe.y, distance)
 
     close = pack_frame(0x02, struct.pack('<IBhH', 7, 2, -500, 1500))
     immediate = chassis.feed(close, chassis.now_s)
@@ -396,6 +424,8 @@ def serve_pty(gazebo_imu=False, chassis_stress=False) -> int:
             ready, _, _ = select.select([master], [], [], timeout)
             mono = time.monotonic()
             chassis.now_s = mono
+            # 先用上次指令积分已经过去的时间，再处理本次串口输入。
+            chassis.integrate(min(0.05, max(0.0, mono - last)))
             if ready:
                 try:
                     raw = os.read(master, 256)
@@ -404,7 +434,6 @@ def serve_pty(gazebo_imu=False, chassis_stress=False) -> int:
                 reply = chassis.feed(raw, mono)
                 if reply:
                     _safe_write(master, reply)
-            chassis.integrate(min(0.05, max(0.0, mono - last)))
             if imu_yaw is not None:
                 chassis.yaw = imu_yaw
             if gazebo_imu and chassis.gripper_state == 1:

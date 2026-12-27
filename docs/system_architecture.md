@@ -82,7 +82,7 @@ YOLO 分割由 `vision/yolo/fast_segmentor.cpp` 通过 CUDA Graph 提交推理�
 
 投放后沿车身纵轴直退。优先用同侧半区，其次用整框，以对应停靠点减去当前车心到停靠点的位移，得到实际车心坐标。只允许原地纠偏，丢框时停车等候，复位最多使用场地等帧时间与对准时限中较短的一项。两种观测分别确认，切换时重置计数，超时不更新里程计。默认保留 IMU 航向，开启 `drop.realign_update_yaw` 后才用视觉更新航向。复位完成后直接返回物块堆附近的搜索点。
 
-暂停只把对外状态切到 `IDLE`，保留原状态、子步骤、ROI 票数和在途夹爪回执，恢复时从暂停前的阶段计时继续。空闲时暂停会取消本次自动启动；重复暂停不覆盖恢复状态。`FAULT_RECOVERY` 中拒绝暂停，软件故障锁存必须先清除，遥控通道不经过状态机。
+正常任务暂停时对外显示 `IDLE`，保留恢复步骤、ROI 票数和已发出的夹爪回执，阶段计时冻结。底盘进入禁用模式后取消未发出的夹爪命令，停止重试。空闲时暂停会取消本次自动启动，重复暂停不覆盖恢复状态。`FAULT_RECOVERY` 中接受暂停并保留故障，满足恢复条件后停在 `IDLE`，等待 START。遥控通道不经过状态机。
 
 ```mermaid
 stateDiagram-v2
@@ -134,7 +134,7 @@ stateDiagram-v2
 
 `match.max_targets_per_trip` 默认限制单爪绿黑合计最多 3 件。首抓默认恰好一块绿，关闭 `match.first_trip_single_green` 后首抓也只能是绿块。后续绿黑送左侧，橙色单独送右侧。蓝块和未知类别不能随车投放。每次闭爪均须通过新帧验收。
 
-启动夹爪失败会进入故障状态。`operator_clear_required` 为真时必须先清除软件锁存，健康保持 0.5 秒后才能恢复。`ClearFault` 只在故障状态接受。急停仍须显式解除。
+启动夹爪失败会进入故障状态。`operator_clear_required` 为真时，锁存的软件故障必须同时满足人工清除和连续健康 0.5 秒两个条件才能恢复。`ClearFault` 只在故障状态接受。急停仍须显式解除。
 
 `omni_system.config_loader` 使用 PyYAML 读取 `robot.yaml` 和 `robot_advanced.yaml`，依照 `schema.json` 校验并向跟踪和任务节点下发同一组几何参数。旧配置迁移见[部署指南](deployment_and_tuning.md)。
 

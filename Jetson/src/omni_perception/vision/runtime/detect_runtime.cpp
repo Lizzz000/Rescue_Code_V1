@@ -204,7 +204,7 @@ void DetectRuntime::captureLoop()
     }
     const bool raw = ports_.wants_raw() &&
       raw_limiter.allow(std::chrono::steady_clock::now(), raw_max_fps_);
-    const bool received = camera_->read(camera_frame, raw || !segActive());
+    const bool received = camera_->read(camera_frame, !segActive());
     if (!workers_.isRunning()) {break;}
     if (!received) {
       if (!camera_->lastError().empty()) {
@@ -231,6 +231,10 @@ void DetectRuntime::captureLoop()
 
     DetectFrame frame;
     frame.image = std::move(camera_frame.image);
+    // 分割只需要 NVMM，调试原图转色失败时仍保留该帧供推理。
+    if (raw && frame.image.empty()) {
+      readOptionalBgr(camera_frame.nvmm.get(), frame.image);
+    }
     // 用 camera_frame.at 的 steady_clock 间隔回推 ROS 源时间；该时刻由各后端定义，不是曝光时间。
     // 只扣除该时刻之后的耗时，GStreamer 管线内解码不计入；无法回推时沿用当前 ROS 时间。
     {
@@ -254,13 +258,25 @@ void DetectRuntime::captureLoop()
         if (!segmentation && frame.image.empty()) {return;}
         frame.generation = admitted_generation;
         auto surface = segmentation ? std::move(camera_frame.nvmm) : nullptr;
-        if (raw) {
+        if (raw && !frame.image.empty()) {
           raw_slot_.set(std::make_shared<DetectFrame>(frame));
         }
         inference_slot_.set(std::make_shared<InferenceFrame>(
-          std::move(frame), nvmm_, std::move(surface)));
+          std::move(frame), nvmm_, std::move(surface), raw));
       });
   }
+}
+
+void DetectRuntime::readOptionalBgr(void * surface, cv::Mat & image)
+{
+  std::string error;
+  try {
+    if (vision_camera::copyNvmmBgr(surface, image, error)) {return;}
+  } catch (const cv::Exception & e) {
+    error = e.what();
+  }
+  image.release();
+  ports_.log(Log::ReadFailed, error);
 }
 
 void DetectRuntime::inferenceLoop()
@@ -297,15 +313,8 @@ void DetectRuntime::inferenceLoop()
     // 预览只消耗已准入推理帧的额度，避免和相机采样、推理节流错相。
     frame.preview = ports_.take_preview();
     if (segmentation && frame.image.empty() && (frame.preview || ports_.wants_processed())) {
-      std::string error;
-      try {
-        if (!vision_camera::copyNvmmBgr(item->nvmm.get(), frame.image, error)) {
-          ports_.log(Log::ReadFailed, error);
-        }
-      } catch (const cv::Exception & e) {
-        frame.image.release();
-        ports_.log(Log::ReadFailed, e.what());
-      }
+      // 采集端已经为原图尝试过读回时，不在同一帧上重复映射。
+      if (!item->raw_requested) {readOptionalBgr(item->nvmm.get(), frame.image);}
       // 可选图像读回失败不应吞掉 NVMM 检测框和标签掩膜。
       if (frame.image.empty()) {frame.preview = false;}
     }

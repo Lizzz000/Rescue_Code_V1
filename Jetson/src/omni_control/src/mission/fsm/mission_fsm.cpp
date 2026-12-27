@@ -14,7 +14,7 @@ OmniMissionStateMachine::OmniMissionStateMachine(MissionConfig cfg)
 
 void OmniMissionStateMachine::latchFault(MissionOutput & out, const char * why)
 {
-  fault_.latched_software_fault = true;
+  fault_.software_fault = why;
   fault_.fault_healthy_since_s = -1.0;
   gripper_.waiting = false;
   state_ = MissionState::FaultRecovery;
@@ -278,6 +278,7 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
 
   if (in.operator_override) {
     handleControl(MissionControlCmd::Pause, in.now_s);
+    fault_.fault_healthy_since_s = -1.0;
     out.desired_drive_mode = 0U;
     out.desired_vision_task = in.active_vision_task.empty() ? "seg" : in.active_vision_task;
     out.detail = "operator_override";
@@ -370,6 +371,11 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
       returnToCenter(in, out);
       break;
     case MissionState::FaultRecovery:
+      if (!online || fault) {
+        out.detail = !online ? "link_offline" : fault_detail;
+      } else {
+        out.detail = fault_.software_fault.empty() ? "waiting_for_recovery" : fault_.software_fault;
+      }
       recoverFault(in, out, online);
       break;
   }
@@ -395,11 +401,12 @@ void OmniMissionStateMachine::recoverFault(const MissionInput & in, MissionOutpu
       fault_.fault_healthy_since_s = in.now_s;
     }
     const bool hold_done = (in.now_s - fault_.fault_healthy_since_s) >= cfg_.fault_clear_hold_s;
-    const bool may_leave = fault_.clear_fault_requested ||
-      ((!fault_.latched_software_fault || !cfg_.operator_clear_required) && hold_done);
+    const bool needs_clear = !fault_.software_fault.empty() && cfg_.operator_clear_required;
+    const bool may_leave = needs_clear ? (fault_.clear_fault_requested && hold_done) :
+      (fault_.clear_fault_requested || hold_done);
     if (may_leave) {
       fault_.clear_fault_requested = false;
-      fault_.latched_software_fault = false;
+      fault_.software_fault.clear();
       fault_.fault_healthy_since_s = -1.0;
       out.desired_drive_mode = 2U;
       if (holding_cargo_) {

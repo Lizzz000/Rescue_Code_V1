@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import signal
+import socket
 import threading
 import time
 from typing import Callable
@@ -190,6 +192,7 @@ class LifecycleManagerNode(Node):
         self._timeout_s = float(self.declare_parameter('service_timeout_s', 5.0).value)
         self._configure_timeout_s = float(self.declare_parameter('configure_timeout_s', 30.0).value)
         self._stopping = threading.Event()
+        self._lost_node = threading.Event()
         self.coordinator = LifecycleCoordinator(managed)
         self._lock = threading.Lock()
         self._cb_group = ReentrantCallbackGroup()
@@ -324,7 +327,7 @@ class LifecycleManagerNode(Node):
                     self._call_change_state, self._call_get_state)
                 if ok:
                     self.get_logger().info(f'Lifecycle autostart complete: {msg}')
-                else:
+                elif not self._stopping.is_set():
                     self.get_logger().error(f'Lifecycle autostart failed: {msg}')
             self._publish_summary()
 
@@ -335,11 +338,18 @@ class LifecycleManagerNode(Node):
             for name in self.coordinator.managed_nodes:
                 if self._stopping.is_set():
                     return
+                was_active = self.coordinator.states[name] == STATE_ACTIVE
                 try:
                     self.coordinator.set_state(name, self._call_get_state(name, timeout_limit_s=0.5))
                 except Exception as exc:
                     self.coordinator.set_state(name, 0)
                     self.get_logger().error(f'Lifecycle /{name}/get_state failed: {exc}')
+                # 组件被卸载时容器进程仍在，launch 无法收到该组件的退出事件。
+                if was_active and self.coordinator.states[name] in (0, STATE_FINALIZED):
+                    if not self._stopping.is_set():
+                        self.get_logger().error(f'Active lifecycle node lost: {name}')
+                        self._lost_node.set()
+                    return
             self._publish_summary()
         finally:
             self._lock.release()
@@ -383,6 +393,9 @@ class LifecycleManagerNode(Node):
 
 
 def main(args=None) -> None:
+    # 导入期间收到的 Ctrl+C 在创建 DDS 线程前处理，避免初始化后再抢占服务。
+    if hasattr(signal, 'sigpending') and signal.SIGINT in signal.sigpending():
+        return
     if SignalHandlerOptions is not None:
         rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     else:
@@ -391,17 +404,35 @@ def main(args=None) -> None:
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     node.attach_executor(executor)
-    stop_event = threading.Event()
+    stopping = False
 
     def _request_stop(_signum, _frame) -> None:
-        stop_event.set()
-        if hasattr(executor, 'wake'):
-            executor.wake()
+        nonlocal stopping
+        stopping = True
 
     prev_sigint = signal.signal(signal.SIGINT, _request_stop)
     prev_sigterm = signal.signal(signal.SIGTERM, _request_stop)
+    address = os.environ.get('OMNI_MANAGER_HEARTBEAT')
+    heartbeat = None
     try:
-        while rclpy.ok() and not stop_event.is_set():
+        if address:
+            heartbeat = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            heartbeat.setblocking(False)
+
+            def send_heartbeat():
+                nonlocal stopping
+                try:
+                    heartbeat.sendto(b'1', '\0' + address)
+                except BlockingIOError:
+                    return  # 已有心跳等待启动器读取。
+                except ConnectionRefusedError:
+                    stopping = True
+
+            node.create_timer(0.1, send_heartbeat)
+        while rclpy.ok() and not stopping and not node._lost_node.is_set():
+            # launch 屏蔽的 SIGINT 留在待处理集合中，重复信号不能打断清理。
+            if hasattr(signal, 'sigpending') and signal.SIGINT in signal.sigpending():
+                break
             executor.spin_once(timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
@@ -409,14 +440,15 @@ def main(args=None) -> None:
         try:
             if rclpy.ok():
                 node.shutdown_managed()
-        except Exception:
-            pass
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        executor.shutdown()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        finally:
+            executor.shutdown()
+            if heartbeat is not None:
+                heartbeat.close()
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == '__main__':

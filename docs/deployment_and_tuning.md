@@ -31,6 +31,12 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true
 
 `robot_advanced.yaml` 中生命周期服务默认等待 5 秒，配置节点的响应单独等待 30 秒，给模型加载和预热留出时间。启动时检查节点实际状态，关停时按逆序逐一尝试，单个节点失败不会跳过底盘。退出时单次服务等待上限为 1.5 秒。
 
+在 Ubuntu 上使用 `ros2 launch` 时，启动器通过 GNU Coreutils 的 `env --block-signal=INT` 暂缓直接送达的 SIGINT。管理器和控制台检查待处理信号，避免 Ctrl+C 打断 Python 导入或资源清理。正常关停时管理器逆序停用并清理节点，退出后由 launch 向独立进程或组件容器及状态发布器发送 SIGTERM。
+
+管理器每 100 ms 通过本机 Linux 抽象域套接字发送心跳。启动器等待首个心跳最多 10 秒，此后每 100 ms 检查一次。连续 750 ms 没有心跳，或任一启动进程意外退出时，启动器请求终止受管进程并关停整组。已激活组件丢失生命周期服务时，管理器也会触发关停。按 Ctrl+C 后若管理器无法完成清理，launch 在 0.8 秒后开始对受管进程升级信号。上述时间是软件超时设置，实际响应还受系统调度影响。
+
+若底盘进程或所在容器被强制杀死，无法再发送停车帧。此时由 STM32 在有效速度命令中断超过 250 ms 后锁存看门狗。调试时需区分正常关停的失能帧、急停状态的主动制动帧，以及进程崩溃后的串口断流。故障退出时保留异常及超时日志。
+
 ### 自动搬运与调试
 
 默认配置 `auto_start: true`，任务节点在底盘在线且无故障时自动启动搬运，无需打开控制台或手动点击 START。TELEOP_ONLY 仅用于调试。需要先检查底盘时，启动参数使用 `auto_start:=false`。
@@ -43,12 +49,12 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true
 
 ### 上车前核对路线
 
-在仓库根目录运行第一条打印配置，在 `Jetson/` 下运行后两条启动节点并等待控制台的 START。
+在仓库根目录运行第一条打印四条路线。加载 ROS 工作区后，第二条只预览配置，第三条启动节点并等待控制台的 START。
 
 ```bash
 python3 tools/sim/ros2_sim_harness.py --preview
 ros2 launch omni_system bringup.launch.py preview:=true departure_zone:=2 safe_zone:=blue
-ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false
+ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false enable_console:=true
 ```
 
 | 想调整的项 | 临时启动参数 | [robot.yaml](../Jetson/src/omni_system/config/robot.yaml) 中的默认配置 |
@@ -59,7 +65,9 @@ ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto
 
 启动参数优先，留空使用 YAML。手选安全区会同时改变搜区方向、停靠位、对方围栏和视觉内场颜色，起点与直行时长保持不变。对侧组合用于单独调试。预览中的转角相对摆车航向，实际搜区还要扣除找块时已转过的角度。Python 预览读取源码，ROS 默认读取安装目录。现场改源码后可传 `config:=$PWD/src/omni_system/config/robot.yaml`。
 
-`profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘和夹爪（不依赖 `omni_perception` 构建），`profile:=autonomy` 运行全流程。`use_composable:=true` 将 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node` 放入同一容器进程并由 `lifecycle_manager` 有序激活。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
+`profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘（不依赖 `omni_perception` 构建），`profile:=autonomy` 运行全流程。当前 STM32 固件未接夹爪，返回 `REJECTED`，自主启动检查将报 `startup_gripper_failed`。要验证完整搬运流程可使用下方虚拟底盘。`use_composable:=true` 将 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node` 放入同一容器进程并由 `lifecycle_manager` 有序激活。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
+
+控制台连续 250 ms 未收到底盘遥测时会显示离线，释放遥控租约并丢弃上次接管期间排队的夹爪动作。任务和视觉消息不会延长底盘在线时间。
 
 控制台默认在 `http://127.0.0.1:8092`。启动时即显示 `departure_zone` 与 `safe_zone`，顶部同时展示投放侧、已投数和 IMU，并保留最近 6 次任务步骤；视觉卡显示当前任务以及 field 的整框/左区/右区、实测边数和原因。出现停滞时，先看这些摘要，再对照 `/mission/status` 的 `state_name`、`detail`、`active_vision_task` 和对应输入。
 
@@ -87,7 +95,7 @@ ros2 bag record /mission/status /cmd_vel/autonomy /chassis/telemetry \
 ```bash
 python3 tools/protocol/mock_stm32_chassis.py
 # 终端会打印从设备路径，例如 /dev/pts/4
-ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/pts/4
+ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/pts/4 enable_console:=true
 ```
 
 然后打开 Web 控制台和 RViz。模拟器按 100 Hz 积分三轮全向里程计，250 ms 无速度指令会锁存看门狗，连续 3 帧 `DISABLE` 解锁；夹爪先回 `MOVING`，约 250 ms 后张开回 `REACHED`、闭合抓物回 `STALLED`。Windows 上没有 pty，用 `python tools/protocol/mock_stm32_chassis.py --self-test` 做内存环回。
@@ -116,7 +124,7 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/
 - **视觉投放与后退**。移除旧配置中的 `drop.blind_push_speed_mps`、`drop.blind_push_duration_s`。按停靠点与实际投放点的前向距离设置 `drop.release_advance_m`（默认 0.25 m），`drop.release_speed_mps` 限制前进速度（默认 0.25 m/s）。在实车上确认从停靠到投放都能观测到目标半区。半区消失时停车，姿态偏斜时停止前进，位置与平行度连续达标才开爪。超过 `drop.zone_align_timeout_s` 仍未到位会带货重新定位，日志为 `release_reacquire`。从停靠 `|x|=0.80` 起，车体中心预计停在 `|x|=1.05`，距坡道唇 `|x|=1.14` 约 0.09 m。现场要同时核对刹停位置和物块落点。后退用 `drop.retreat_speed_mps` 0.25 与 `drop.retreat_duration_s` 1.10，退 0.275 m，会退过停靠点。退坡保持开爪前确认的航向。释放后沿原半区直退，观察 `realign_half` 和 `odom_realigned`。看到同侧半区时直接从半区中心反算车身位置。只见整框时 `realign_whole` 也直接反算车身位置，不横移回中心。无观测时 `realign_seek_frame` 原地等帧。复位默认最多 0.80 s，超时沿用现有校准返程。默认 `drop.realign_update_yaw` 为 false，保留 IMU 航向。开启后同时用视觉更新航向。`realign_timeout` 表示本趟未写回校准。
 - **夹爪 ROI**：`gripper.roi.xywh_norm` 是源图像归一化框（x 向右、y 向下，宽高分别除以图像宽高）；默认 `[0.35, 0.66, 0.30, 0.32]` 对应 1920×1080 的 x 672–1248、y 713–1058。绿/黑/橙目标必须同时满足像素框中心在窗口内、且框中心投影落在物理夹区；蓝块和未知类按“中心在窗口内或与窗口交集占自身面积 ≥25%”判定，因此蓝块贴边仍会判失败。`confirm_frames` 是闭爪后采样的新帧数，同一投放侧和补给件数的票数达到 `min_pass_frames` 即可提前通过。误夹后先张开、后退并横移，再按 `gripper.roi_fail_recovery.turn_away_deg` 转开 45°，减少重复夹回同一组物块。`gripper.wait_timeout_s` 为 2.5，每次尝试最多等 2.5 s，失败后补发一次；编译到 `mission_node` 的参数名是 `gripper_wait_timeout_s`。
 - **现场调试观察点**：先看控制台的路线、最近步骤和 field 面板，再看 `/mission/status` 的 `state_name`/`detail`、`active_vision_task`、`drop_side`、计数和 `arena_*`。场地定位只认 `/detect_node/field/results` 中 `valid && committed` 的结果：核对整框/左/右中心、远边两端点、`measured_edges`、`edge_states`、`reason`/`hold_reason`。首次定位看仿真 summary 的 `first_search_duration_s`/`first_fix_error_m` 与任务 `half_aligned`；运送观察 `waiting_for_seg`、`avoid_blue_side`/`avoid_blue_pass`、`safe_wait_field`、`waiting_for_field_safe`；复位观察 `odom_realigned`/`realign_timeout`。仿真复盘用 `--log-dir` 生成的 `trajectory.csv`、`events.jsonl`、`summary.json`；`event=roi` 在进入 `CONFIRM_CARGO_ROI` 时记录 `held`（已夹物块 class 列表）和 `loose`（按像素 ROI 抓到的爪外物块，含 `class_id/body_m/image_norm`）；`loose` 只作诊断，计件仍看“像素窗口+物理夹区”双条件。
-- **暂停与继续**：暂停时只显示 `IDLE`，保留原状态、子步骤、ROI 票数和在途夹爪回执，阶段计时冻结。继续时恢复原状态和子步骤，不会重走开局、重发已分发的夹爪命令或重复投放。空闲时暂停会取消本次自动启动；再次暂停不覆盖已保存的恢复状态。`FaultRecovery` 中不接受暂停，软件故障必须先清除锁存；遥控通道不受暂停影响。
+- **暂停与继续**　普通暂停显示 `IDLE`，保留恢复步骤、ROI 票数和已发出的夹爪回执，阶段计时冻结。禁用底盘时取消未发出的夹爪命令，停止重试。空闲时暂停会取消本次自动启动，再次暂停不覆盖已保存的恢复状态。在 `FAULT_RECOVERY` 中按 PAUSE 会保留故障，满足恢复条件后停在 `IDLE`，需按 START 才会继续。遥控通道不受暂停影响。
 
 ## 5. 2027 场地、出发区与地理围栏
 

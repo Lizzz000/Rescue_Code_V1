@@ -385,6 +385,37 @@ void testMotionGuards()
   assert(std::fabs(patrol_out.twist.wz) > 0.0);
 }
 
+void testRejectedGripperFaultHold()
+{
+  MissionConfig cfg;
+  cfg.operator_clear_required = true;
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  const auto first = fsm.step(in);
+  in.gripper_ack_seq = first.gripper_cmd_seq;
+  in.gripper_state = GripperFeedback::Rejected;
+  const auto retry = fsm.step(in);
+  in.gripper_ack_seq = retry.gripper_cmd_seq;
+  assert(fsm.step(in).detail == "startup_gripper_failed");
+  in.now_s += kDt;
+  assert(fsm.step(in).detail == "startup_gripper_failed");
+  in.now_s += cfg.fault_clear_hold_s + kDt;
+  assert(fsm.step(in).desired_drive_mode == 0U);
+  assert(fsm.state() == MissionState::FaultRecovery);
+
+  // 健康窗口被故障打断后，即使已经请求清除也必须重新计时。
+  in.motor_fault = true;
+  assert(fsm.step(in).detail == "motor_fault");
+  assert(fsm.handleControl(MissionControlCmd::ClearFault, in.now_s));
+  in.motor_fault = false;
+  in.now_s += kDt;
+  assert(fsm.step(in).desired_drive_mode == 0U);
+  assert(fsm.state() == MissionState::FaultRecovery);
+  in.now_s += cfg.fault_clear_hold_s + kDt;
+  assert(fsm.step(in).detail == "recovered");
+  assert(fsm.state() == MissionState::StartupPrep);
+}
+
 void testStartupLatchNeedsClear()
 {
   OmniMissionStateMachine fsm;
@@ -1280,6 +1311,14 @@ void testMissionBridges()
   bridge.observe(14, static_cast<std::uint8_t>(GripperFeedback::Moving), in);
   assert(in.gripper_ack_seq == 5 && in.gripper_state == GripperFeedback::Rejected);
 
+  // 底盘节点重新配置后可能从 1 重新编号，分发之前缓存的同号终态不能确认本次动作。
+  bridge.observe(1, static_cast<std::uint8_t>(GripperFeedback::Reached), in);
+  bridge.dispatch(6, in);
+  bridge.acceptResponse(6, 1, in);
+  assert(in.gripper_ack_seq == 0 && in.gripper_state == GripperFeedback::Moving);
+  bridge.observe(1, static_cast<std::uint8_t>(GripperFeedback::Rejected), in);
+  assert(in.gripper_ack_seq == 6 && in.gripper_state == GripperFeedback::Rejected);
+
   OdomResetMonitor odom;
   odom.observe(0xfffffff6U, true, 0, 0, 1.0);
   odom.observe(0, true, 0, 0, 1.01);
@@ -1313,6 +1352,7 @@ void runFaultPauseTests()
   testPauseKeepsGripperAck();
   testPauseResumesReleaseAndRealign();
   testStartupLatchNeedsClear();
+  testRejectedGripperFaultHold();
   testMotionGuards();
   testStartupGripperFaultRecovery();
   testRegressionFixes();

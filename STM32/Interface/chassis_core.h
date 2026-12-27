@@ -479,6 +479,21 @@ static inline void ChassisCore_CompleteGripper(
     ChassisCore_QueueGripperAck(st, terminal_status);
 }
 
+static inline void ChassisCore_CheckWatchdog(ChassisCoreState *st, uint32_t now_ms)
+{
+    if (!st->cmd_seen || !ChassisCore_ElapsedExceeds(now_ms, st->last_cmd_ms, CHASSIS_CORE_WATCHDOG_MS))
+    {
+        return;
+    }
+    ChassisCore_ZeroCommand(st);
+    if (st->mode != CHASSIS_MODE_ESTOP_BRAKE)
+    {
+        st->mode = CHASSIS_MODE_DISABLE;
+    }
+    st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_WATCHDOG_LATCHED) & (uint8_t)~CHASSIS_FLAG_ENABLED);
+    st->disable_streak = 0U;
+}
+
 static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const ChassisVelocityCmd *cmd, uint32_t now_ms)
 {
     uint8_t latched = 0U;
@@ -486,6 +501,8 @@ static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const Chassis
     {
         return;
     }
+    /* 控制拍先收帧再执行 Tick，必须在刷新时间戳前检查上一次命令。 */
+    ChassisCore_CheckWatchdog(st, now_ms);
     latched = (uint8_t)((st->flags & CHASSIS_FLAG_WATCHDOG_LATCHED) != 0U);
     st->last_cmd_seq = cmd->seq;
     st->last_cmd_ms = now_ms;
@@ -707,16 +724,7 @@ static inline void ChassisCore_Tick1kHz(
         ChassisCore_ZeroCommand(st);
         st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
     }
-    if ((st->cmd_seen != 0U) && ChassisCore_ElapsedExceeds(now_ms, st->last_cmd_ms, CHASSIS_CORE_WATCHDOG_MS))
-    {
-        ChassisCore_ZeroCommand(st);
-        if (st->mode != CHASSIS_MODE_ESTOP_BRAKE)
-        {
-            st->mode = CHASSIS_MODE_DISABLE;
-        }
-        st->flags = (uint8_t)((st->flags | CHASSIS_FLAG_WATCHDOG_LATCHED) & (uint8_t)~CHASSIS_FLAG_ENABLED);
-        st->disable_streak = 0U;
-    }
+    ChassisCore_CheckWatchdog(st, now_ms);
     ChassisCore_UpdateWheelCommand(st);
     if ((st->gripper_busy != 0U) &&
         ChassisCore_ElapsedAtLeast(now_ms, st->gripper_start_ms, st->gripper_timeout_ms))

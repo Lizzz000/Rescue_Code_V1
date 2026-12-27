@@ -42,7 +42,7 @@ class RecordConsole {
     std::deque<FramePtr> queue;
     std::size_t queued_bytes = 0, queue_peak = 1;
     std::string source_id;
-    std::uint64_t first_ns = 0, sequence = 0;
+    std::uint64_t first_ns = 0;
     // stopping 拒收新帧但允许排空；finalizing 冻结终态快照；done 才允许创建下一段。
     bool stopping = false, finalizing = false, done = false;
   };

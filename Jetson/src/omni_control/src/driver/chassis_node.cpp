@@ -274,10 +274,11 @@ void ChassisNode::onControlTick()
       got_gripper_ack = true;
     });
 
-  if (latest_tick_tlm.has_value()) {
+  // 同一批数据的末尾可能出现重启帧，写出失败也会使本拍已收到的位姿失效。
+  if (latest_tick_tlm && session_->linkOnline()) {
     publishTelemetry(*latest_tick_tlm);
   } else {
-    const bool lost_link = was_online && !session_->linkOnline();
+    const bool lost_link = (was_online || latest_tick_tlm) && !session_->linkOnline();
     if (got_gripper_ack || lost_link || (++tick_count_ % 20U) == 0U) {
       publishSnapshot();
     }
@@ -372,8 +373,8 @@ void ChassisNode::publishSnapshot(std::optional<rclcpp::Time> stamp)
   msg.header.stamp = stamp ? *stamp : now();
   msg.header.frame_id = "base_link";
   msg.stm32_stamp_ms = st.stamp_ms;
-  msg.wheels_valid = st.wheels.has_value();
-  if (st.wheels) {
+  msg.wheels_valid = stats.link_online && st.wheels.has_value();
+  if (msg.wheels_valid) {
     msg.command_seq = st.wheels->command_seq;
   }
   msg.odom_x_m = st.odom_x_m;
