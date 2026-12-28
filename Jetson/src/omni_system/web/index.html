@@ -3,68 +3,222 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GC Rescue Omni Console</title>
+  <title>GC Rescue · 全向机器人控制台</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #111827; color: #e5e7eb; margin: 24px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-    .card { background: #1f2937; border-radius: 10px; padding: 16px; min-width: 0; }
-    #route { color: #93c5fd; font-weight: 600; }
-    #offline-banner { display: none; background: #991b1b; color: #fee2e2; padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-weight: 600; }
-    #action-err { color: #fca5a5; font-size: 0.9rem; min-height: 1.2em; }
-    #steps { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
-    #status { max-height: 24rem; }
-    button { margin: 4px; padding: 8px 12px; border-radius: 6px; border: none; cursor: pointer; background: #2563eb; color: #fff; }
-    button.danger { background: #dc2626; }
-    button.warn { background: #d97706; }
-    pre { background: #0f172a; padding: 12px; border-radius: 6px; overflow: auto; }
-    img { width: 100%; border-radius: 8px; background: #0f172a; }
+    :root {
+      color-scheme: dark;
+      --bg: #0b1016;
+      --panel: #131b24;
+      --line: #293440;
+      --muted: #9aaabc;
+      --green: #54dfba;
+      --red: #ff737b;
+      --mono: 'Cascadia Mono', Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: #eef4fa; font: 14px/1.55 system-ui, 'Microsoft YaHei', sans-serif; }
+    header { position: sticky; top: 0; z-index: 2; background: #101720; border-bottom: 1px solid var(--line); }
+    .bar, main { max-width: 1580px; margin: auto; padding: 0 clamp(14px, 3vw, 48px); }
+    .bar, .row, h2, .actions, .signal, .brand, .pill { display: flex; align-items: center; gap: 10px; }
+    .bar { height: 72px; gap: 24px; }
+    .brand { margin-right: auto; font-size: 19px; font-weight: 750; letter-spacing: .3px; }
+    .brand svg { width: 34px; height: 34px; color: var(--green); }
+    .brand span { font-size: 13px; font-weight: 500; border-left: 1px solid #394754; padding-left: 14px; margin-left: 4px; }
+    .row { justify-content: space-between; }
+    .signal, .pill { gap: 7px; font-size: 13px; white-space: nowrap; color: var(--muted); }
+    .signal::before, .pill::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .good { color: var(--green); }
+    .bad { color: var(--red); }
+    .pill { white-space: normal; overflow-wrap: anywhere; border-radius: 5px; padding: 3px 9px; background: #ffffff0a; font-size: 12px; }
+    button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      background: #202c39; border: 1px solid #344252; border-radius: 7px; color: #e4edf8;
+      padding: 0 12px; min-height: 38px; cursor: pointer; font: inherit; font-size: 13px;
+    }
+    button:hover:enabled { background: #304155; border-color: #62798d; }
+    button:focus-visible, summary:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.stop { background: #be3341; border-color: #ef5966; font-weight: 700; font-size: 15px; padding: 0 20px; height: 42px; color: white; }
+    button.stop:hover { background: #df4050; }
+    button.primary, button.current { color: var(--green); background: #153833; border-color: #2d7665; }
+    button.warn { color: #ffcc87; }
+    button.danger { color: #ff9399; }
+    svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    main { padding-top: 22px; padding-bottom: 32px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) clamp(350px, 29vw, 420px); gap: 18px; align-items: start; }
+    .stack { display: grid; gap: 16px; min-width: 0; }
+    section, details { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; min-width: 0; }
+    h2 { font-size: 16px; margin: 0; font-weight: 650; }
+    h2 svg { color: var(--green); }
+    small, .brand span, p, summary, .metrics span { color: var(--muted); }
+    p { margin: 10px 0 0; font-size: 13px; }
+    .camera { padding: 0; overflow: hidden; }
+    .camera .row { padding: 12px 17px; flex-wrap: wrap; }
+    .camera .row:last-child { font-size: 13px; color: #c2d1df; }
+    .camera button { min-height: 32px; padding: 0 9px; }
+    #screen { aspect-ratio: 16/9; background: #060a0e; position: relative; display: grid; place-items: center; color: var(--muted); }
+    #screen:fullscreen { width: 100%; height: 100%; }
+    #screen img { position: absolute; width: 100%; height: 100%; object-fit: contain; background: #060a0e; }
+    #screen img:not([src]) { display: none; }
+    #screen img.rotated { transform: rotate(180deg); }
+    #screen:fullscreen .overlay { display: flex; position: absolute; top: 18px; right: 18px; gap: 12px; }
+    [hidden] { display: none; }
+    .overlay { display: none; }
+    #stats, .metrics b, .count, pre, .stamp { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    #stats, .stamp { font-size: 12px; color: var(--muted); }
+    .metrics { display: grid; grid-template-columns: repeat(5,1fr); margin-top: 16px; gap: 12px; }
+    .metrics span { font-size: 12px; display: block; }
+    .metrics b { font-size: clamp(19px,1.7vw,27px); font-weight: 500; display: block; margin-top: 5px; }
+    .actions { gap: 8px; margin-top: 14px; }
+    .actions button { flex: 1; padding: 0 5px; }
+    .sub { padding-top: 14px; margin-top: 15px; border-top: 1px solid var(--line); }
+    .count { font-size: 23px; color: var(--green); }
+    .route { margin-top: 14px; background: #0e161e; padding: 11px 13px; border-radius: 7px; }
+    .route strong { display: block; font-size: 15px; font-weight: 550; }
+    .route p { margin: 4px 0 0; }
+    .node { margin-top: 13px; font: 13px var(--mono); overflow-wrap: anywhere; }
+    #offline-banner, #action-err:not(:empty) { background: #451d26; border: 1px solid #a44554; color: #ffd4d8; padding: 10px 14px; border-radius: 8px; margin: 0 0 14px; }
+    #offline-banner, #action-err:empty { display: none; }
+    summary { cursor: pointer; font-size: 13px; }
+    details { padding: 13px 17px; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; margin: 12px 0 0; font-size: 13px; color: #c0d1e0; }
+    @media (max-width: 980px) {
+      .grid { grid-template-columns: 1fr; }
+      .bar { gap: 14px; height: 62px; }
+      .brand span, .stamp { display: none; }
+    }
+    @media (max-width: 620px) {
+      .bar { gap: 10px; }
+      .brand { font-size: 15px; gap: 6px; }
+      .brand svg { width: 25px; }
+      .bar #link { display: none; }
+      button.stop { padding: 0 11px; }
+      .metrics { grid-template-columns: repeat(3, 1fr); }
+      .camera .row { padding: 10px 12px; }
+      .camera h2 { font-size: 14px; gap: 6px; }
+      .camera .row-tools { margin-left: auto; }
+      main { padding-top: 14px; }
+      section { padding: 14px; }
+      #stats { font-size: 11px; }
+    }
+    @media (max-width: 400px) { .brand b, .bar #connection::before { display: none; } }
   </style>
 </head>
 <body>
-  <h2>GC Rescue 三轮全向控制台</h2>
-  <div id="offline-banner">控制台连接已断开，正在重连...</div>
-  <p id="action-err"></p>
-  <div class="grid">
-    <div class="card">
-      <h3>底盘模式 &amp; 夹爪</h3>
-      <button onclick="post('/api/drive_mode', {mode: 2})">AUTO</button>
-      <button onclick="post('/api/drive_mode', {mode: 1})">TELEOP_ONLY</button>
-      <button onclick="post('/api/drive_mode', {mode: 0})">DISABLE</button>
-      <button class="danger" onclick="estop()">ESTOP</button>
-      <button class="warn" onclick="clearEstop()">解除急停</button>
-      <p>解除后底盘保持 DISABLE。恢复自主任务需选择 AUTO，再点击 START。手动操作需选择 TELEOP_ONLY。</p>
-      <button disabled class="manual" onclick="post('/api/gripper', {action: 1, target_deg: gripperOpenDeg})">张开夹爪</button>
-      <button disabled class="manual" onclick="post('/api/gripper', {action: 2, target_deg: gripperCloseDeg})">闭合夹爪</button>
-      <button onclick="post('/api/clear_watchdog', {})">解除看门狗</button>
+  <header>
+    <div class="bar">
+      <div class="brand">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2 22 19H2Z M12 9v6m-3-3h6 M3 22h18"/></svg>
+        <b>GC Rescue</b><span>全向机器人控制台</span>
+      </div>
+      <span class="stamp" id="clock"></span>
+      <span id="connection" class="signal">连接中</span>
+      <span id="link" class="signal">底盘待连接</span>
+      <button class="stop" onclick="estop()" title="ESTOP"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 2h8l6 6v8l-6 6H8l-6-6V8Z M9 9h6v6H9Z"/></svg>急停</button>
     </div>
-    <div class="card">
-      <h3>任务控制</h3>
-      <p id="manual-status">等待底盘状态</p>
-      <button onclick="post('/api/mission', {command: 1})">START</button>
-      <button onclick="post('/api/mission', {command: 2})">PAUSE</button>
-      <button onclick="post('/api/mission', {command: 3})">RESET</button>
-      <button onclick="post('/api/mission', {command: 4})">CLEAR_FAULT</button>
-      <p id="route">等待任务状态</p>
-      <h4>最近步骤 · 最新在上</h4>
-      <pre id="steps">—</pre>
+  </header>
+  <main>
+    <div id="offline-banner" role="alert">控制台连接已断开，正在重连。下方为上次收到的状态。</div>
+    <div id="action-err" role="alert"></div>
+    <div class="grid">
+      <div class="stack">
+        <section class="camera">
+          <div class="row">
+            <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h12v12H3Z M15 10l6-4v12l-6-4"/></svg>实时图传</h2>
+            <div class="row-tools" style="display:flex;align-items:center;gap:12px">
+              <span class="signal" id="stream">等待画面</span>
+              <button id="rotate" aria-pressed="false" title="仅旋转预览，不影响识别">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg>180°
+              </button>
+              <button id="expand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></svg>全屏</button>
+            </div>
+          </div>
+          <div id="screen">
+            <span>等待相机画面…</span>
+            <img id="preview" alt="机器人相机实时画面">
+            <div class="overlay">
+              <button onclick="document.exitFullscreen()">退出全屏</button>
+              <button class="stop" onclick="estop()">急停</button>
+            </div>
+          </div>
+          <div class="row">
+            <span id="vision">等待视觉状态</span>
+            <span id="stats" title="浏览器收到的预览帧率，不代表推理速度">—</span>
+          </div>
+        </section>
+        <section>
+          <div class="row">
+            <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>底盘遥测</h2>
+            <span class="pill" id="imu">等待底盘</span>
+          </div>
+          <div class="metrics">
+            <div><span>电压 / V</span><b id="voltage">—</b></div>
+            <div><span>夹爪 / °</span><b id="grip">—</b></div>
+            <div><span>位置 X / m</span><b id="pos-x">—</b></div>
+            <div><span>位置 Y / m</span><b id="pos-y">—</b></div>
+            <div><span>航向 / °</span><b id="yaw">—</b></div>
+          </div>
+        </section>
+        <details>
+          <summary>原始遥测数据 · JSON</summary>
+          <pre id="status">等待数据</pre>
+        </details>
+      </div>
+      <div class="stack">
+        <section>
+          <div class="row">
+            <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21V4m0 1c5-6 9 5 15-1v10c-6 6-10-5-15 1"/></svg>任务控制</h2>
+            <span class="pill" id="mission">等待状态</span>
+          </div>
+          <div class="route">
+            <div class="row"><strong id="route">等待任务路线</strong><span><small>已投放 </small><b class="count" id="delivered">—</b></span></div>
+            <p id="side">等待投放侧</p>
+          </div>
+          <div class="actions">
+            <button class="primary" onclick="post('/api/mission', {command: 1})"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8Z"/></svg>开始</button>
+            <button onclick="post('/api/mission', {command: 2})">暂停</button>
+            <button onclick="post('/api/mission', {command: 3})">重置</button>
+            <button onclick="post('/api/mission', {command: 4})">清故障</button>
+          </div>
+          <div class="sub"><small>最近步骤 · 最新在上</small><pre id="steps">暂无任务记录</pre></div>
+        </section>
+        <section>
+          <div class="row">
+            <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 .01 0M3 12h6m6 0h6m-9 3v6M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0"/></svg>底盘与夹爪</h2>
+            <span class="pill" id="mode">未连接</span>
+          </div>
+          <div class="actions" id="modes">
+            <button title="DISABLE" onclick="post('/api/drive_mode', {mode: 0})">禁用</button>
+            <button title="TELEOP_ONLY" onclick="post('/api/drive_mode', {mode: 1})">手动</button>
+            <button title="AUTO" onclick="post('/api/drive_mode', {mode: 2})">自动</button>
+          </div>
+          <p id="manual-status">等待底盘状态</p>
+          <div class="actions">
+            <button disabled class="manual" onclick="post('/api/gripper', {action: 1, target_deg: gripperOpenDeg})">张开夹爪</button>
+            <button disabled class="manual" onclick="post('/api/gripper', {action: 2, target_deg: gripperCloseDeg})">闭合夹爪</button>
+          </div>
+          <div class="actions">
+            <button class="warn" onclick="clearEstop()">解除急停</button>
+            <button onclick="post('/api/clear_watchdog', {})">解除看门狗</button>
+          </div>
+          <p>解除急停后底盘保持禁用。恢复任务时先选自动，再点开始。</p>
+        </section>
+        <section>
+          <div class="row">
+            <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3h6v5H9ZM3 16h6v5H3Zm12 0h6v5h-6ZM12 8v4m-6 4v-4h12v4"/></svg>节点生命周期</h2>
+            <span class="pill" id="active">—</span>
+          </div>
+          <div id="lifecycle"></div>
+          <p id="event"></p>
+          <div class="actions">
+            <button onclick="post('/api/lifecycle', {command: 1, target_node: ''})">全部激活</button>
+            <button class="warn" onclick="post('/api/lifecycle', {command: 2, target_node: ''})">全部停用</button>
+            <button class="danger" onclick="post('/api/lifecycle', {command: 3, target_node: ''})">全部复位</button>
+          </div>
+        </section>
+      </div>
     </div>
-    <div class="card">
-      <h3>Lifecycle 生命周期</h3>
-      <button onclick="post('/api/lifecycle', {command: 1, target_node: ''})">全部激活</button>
-      <button class="warn" onclick="post('/api/lifecycle', {command: 2, target_node: ''})">全部停用</button>
-      <button class="danger" onclick="post('/api/lifecycle', {command: 3, target_node: ''})">全部复位</button>
-      <pre id="lifecycle">—</pre>
-    </div>
-    <div class="card">
-      <h3>实时遥测</h3>
-      <pre id="status">loading...</pre>
-    </div>
-    <div class="card">
-      <h3>视觉预览</h3>
-      <p id="vision"></p>
-      <img id="preview" alt="preview">
-    </div>
-  </div>
+  </main>
   <script>
     let gripperOpenDeg = 0.0;
     let gripperCloseDeg = -50.0;
@@ -104,7 +258,7 @@
       document.querySelectorAll('.manual').forEach(button => button.disabled = !enabled);
       document.getElementById('manual-status').textContent = enabled
         ? '手动调试可用，WASD 平移，Q/E 旋转'
-        : '手动调试需底盘在线并切换到 TELEOP_ONLY';
+        : '底盘在线后，选择手动模式即可操作夹爪和键盘。';
     }
 
     function sendHeld() {
@@ -161,11 +315,121 @@
       else sendHeld();
     });
     window.addEventListener('blur', stopAll);
+    const byId = id => document.getElementById(id);
+
+    function label(id, text, tone = '') {
+      const element = byId(id);
+      element.textContent = text;
+      element.classList.toggle('good', tone === 'good');
+      element.classList.toggle('bad', tone === 'bad');
+    }
+
+    let lastLifecycle = '';
+    function renderLifecycle(lifecycle) {
+      const signature = JSON.stringify(lifecycle);
+      if (lastLifecycle === signature) return;
+      lastLifecycle = signature;
+      const nodes = lifecycle.nodes || [];
+      const active = nodes.filter(node => node.state === 'active').length;
+      label('active', nodes.length ? `${active} / ${nodes.length} 激活` : '等待节点',
+        nodes.length && active === nodes.length ? 'good' : '');
+      byId('lifecycle').replaceChildren();
+      for (const node of nodes) {
+        const row = document.createElement('div');
+        row.className = 'row node';
+        row.textContent = node.name;
+        const state = document.createElement('span');
+        state.className = node.state === 'active' ? 'signal good' : 'signal';
+        state.textContent = node.state;
+        row.append(state);
+        byId('lifecycle').append(row);
+      }
+      label('event', lifecycle.last_event === 'activated all' ? '' : lifecycle.last_event || '');
+    }
+
+    function renderStatus(status, steps) {
+      const online = status.link_online;
+      const mode = status.drive_mode;
+      label('connection', '控制台在线', 'good');
+      label('link', online ? '底盘在线' : '底盘离线', online ? 'good' : '');
+      label('mode', online ? ['已禁用', '手动', '自动', '急停'][mode] || '未知' : '未连接',
+        online && mode === 3 ? 'bad' : '');
+      byId('modes').querySelectorAll('button').forEach((button, i) => {
+        button.classList.toggle('current', online && i === mode);
+        button.setAttribute('aria-pressed', String(online && i === mode));
+      });
+      const value = (v, digits) => online && Number.isFinite(v) ? v.toFixed(digits) : '—';
+      label('voltage', value(status.battery_v, 2));
+      label('grip', value(status.gripper_pos_deg, 1));
+      label('pos-x', value(status.odom?.x, 3));
+      label('pos-y', value(status.odom?.y, 3));
+      label('yaw', value(status.odom?.yaw * 180 / Math.PI, 1));
+      label('imu', !online ? '等待底盘' : status.imu_ready ? 'IMU 就绪' : 'IMU 未就绪',
+        online && status.imu_ready ? 'good' : '');
+      const faults = [];
+      if (status.watchdog_latched) faults.push('看门狗已锁定');
+      if (status.motor_fault) faults.push('电机故障');
+      if (status.last_error) faults.push(status.last_error);
+      if (faults.length) label('imu', faults.join(' · '), 'bad');
+      const zones = {left_red: '左红区', right_red: '右红区', left_blue: '左蓝区',
+        right_blue: '右蓝区', red: '红色安全区', blue: '蓝色安全区'};
+      const zone = key => zones[key] || key || '待定';
+      label('route', zone(status.departure_zone) + ' → ' + zone(status.safe_zone));
+      label('side', '投放侧 · ' + (['待定', '左半区', '右半区'][status.drop_side] || '待定'));
+      label('delivered', status.delivered ?? '—');
+      label('mission', status.mission_state === 'IDLE' ? '待机' : status.mission_state || '等待任务');
+      label('steps', steps.map(([time, step]) => time + '  ' + step).join('\n') || '暂无任务记录');
+      renderLifecycle(status.lifecycle || {});
+    }
+
+    byId('rotate').onclick = function () {
+      const rotated = byId('preview').classList.toggle('rotated');
+      this.setAttribute('aria-pressed', String(rotated));
+      this.classList.toggle('current', rotated);
+    };
+    byId('expand').hidden = !document.fullscreenEnabled;
+    byId('expand').onclick = async () => {
+      try {
+        await byId('screen').requestFullscreen();
+      } catch (err) {
+        clientErr = '无法打开全屏：' + err.message;
+      }
+    };
+    function tick() {
+      label('clock', new Date().toLocaleTimeString('zh-CN', {hour12: false}));
+    }
+    tick();
+    setInterval(tick, 1000);
+
+    let frames = 0;
+    let since = performance.now();
+    byId('preview').onload = function () {
+      label('stream', '图传在线', 'good');
+      frames++;
+      const now = performance.now();
+      if (now - since >= 1000) {
+        const fps = Math.round(frames * 1000 / (now - since));
+        label('stats', `${this.naturalWidth} × ${this.naturalHeight} · 预览 ${fps} FPS`);
+        frames = 0;
+        since = now;
+      }
+    };
+    let connected = false;
+    setInterval(() => {
+      if (connected) refreshPreview();
+    }, 65);
+
     let previewUrl = null;
     function showPreview(url) {
       const preview = document.getElementById('preview');
       if (url) preview.src = url;
-      else preview.removeAttribute('src');
+      else {
+        preview.removeAttribute('src');
+        label('stream', '画面中断');
+        label('stats', '—');
+        frames = 0;
+        since = performance.now();
+      }
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       previewUrl = url;
     }
@@ -215,18 +479,7 @@
         if (typeof status.gripper_open_deg === 'number') gripperOpenDeg = status.gripper_open_deg;
         if (typeof status.gripper_close_deg === 'number') gripperCloseDeg = status.gripper_close_deg;
         document.getElementById('action-err').textContent = status.last_action_error || clientErr;
-        const side = ['待定', '左半区', '右半区'][status.drop_side] || '待定';
-        const imu = status.imu_ready ? 'IMU 就绪' : 'IMU 未就绪';
-        if (status.departure_zone) {
-          document.getElementById('route').textContent =
-            `${status.departure_zone} → ${status.safe_zone} · ${side} · 已投 ${status.delivered} · ${imu}`;
-        }
-        document.getElementById('steps').textContent =
-          recent_steps.map(([time, step]) => time + '  ' + step).join('\n') || '—';
-        const lc = status.lifecycle || {};
-        const lcLines = (lc.nodes || []).map((n) => `${n.name}: ${n.state}`);
-        if (lc.last_event) lcLines.push('event: ' + lc.last_event);
-        document.getElementById('lifecycle').textContent = lcLines.join('\n') || '—';
+        renderStatus(status, recent_steps);
         const field = status.field;
         let vision = status.vision_task === 'field' ? '等待安全区观测' : '物块分割';
         if (status.vision_task === 'field' && field) {
@@ -236,8 +489,11 @@
         }
         document.getElementById('vision').textContent = vision;
         document.getElementById('status').textContent = JSON.stringify(status, null, 2);
-        refreshPreview();
+        connected = true;
       } catch (_err) {
+        connected = false;
+        label('connection', '已断开', 'bad');
+        label('link', '底盘未知');
         setManualEnabled(false);
         if (previewRequest) previewRequest.abort();
         showPreview(null);
