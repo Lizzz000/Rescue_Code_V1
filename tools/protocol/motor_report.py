@@ -60,6 +60,9 @@ def _metrics(rows):
         torque_peak_nm=max((r['torque_nm'] for r in rows), key=abs) if scaled else None,
         encoder_counts=counts, encoder_rad=encoder, vel_integral_rad=integral,
         encoder_minus_vel_rad=encoder - integral if encoder is not None else None)
+    if 'tor_set_nm' in first:
+        result['tor_set_mean_nm'] = fmean(r['tor_set_nm'] for r in rows)
+        result['tor_set_peak_nm'] = max((r['tor_set_nm'] for r in rows), key=abs)
     if 'relative_nm' in first:
         result['relative_mean_nm'] = fmean(r['relative_nm'] for r in rows) if scaled else None
         result['relative_peak_nm'] = max((r['relative_nm'] for r in rows), key=abs) if scaled else None

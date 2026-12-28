@@ -11,7 +11,7 @@
 | `tools/protocol/motor_report.py` | 离线比较带载轮角、速度积分和相对转矩，按各轮失能确认时刻计算回弹 |
 | `tools/protocol/test_wheel_encoder.c` | 编码器解绕、三轮异步对齐、失效重建与带航向的位移积分 |
 | `tools/protocol/mock_stm32_chassis.py` | 虚拟底盘串口模拟器（Linux/WSL2 pty 闭环；Windows 支持 `--self-test`） |
-| `tools/protocol/test_motor_loop.cpp` | Jetson 编解码、C 板控制拍、三轮运动学、纯自转修正与显式反转的 CAN 输出、达妙 CAN 配置重试与编码器回绕 |
+| `tools/protocol/test_motor_loop.cpp` | Jetson v2 回环、100 Hz MIT 位域、平移前馈、单边偏航抑制、邮箱忙恢复、失能重发与编码器回绕 |
 | `tools/protocol/test_dm_h3510_protocol.c` | DM-H3510 控制帧、寄存器读写回包匹配、双缓冲快照、计时回绕、溢出恢复和离线判定 |
 | `tools/protocol/test_heading.c` | 航向 ESKF 静止零偏、孤立尖峰、连续振动与慢转、重复 IMU 快照、丢采和异常航向保护 |
 | `tools/protocol/uart/test_bsp_usart.c` | 模拟 USART1 DMA 环、空闲中断、收发并行、覆盖和错误恢复，核验 USART6 遥测镜像 |
@@ -34,7 +34,7 @@ ROS_DOMAIN_ID=174 python3 tools/protocol/test_estop_ros.py --no-gripper
 
 ## 三轮原始反馈
 
-仅在带诊断的固件运行时使用 DAPLink 对应的 USART6 调试口。下例中的 COM7 需替换为实际调试串口，目标目录需已存在。采集不发命令，录制与解码均拒绝覆盖旧文件。
+仅在带诊断的固件运行时使用 DAPLink 对应的 USART6 调试口。下例中的 COM7 需替换为实际调试串口，目标目录需已存在。采集前先排空 DAPLink 的旧缓存，再开始计时。采集不发命令，录制与解码均拒绝覆盖旧文件。
 
 ```powershell
 python -B tools/protocol/motor_capture.py capture --port COM7 --seconds 15 --output D:/Codex/motors.bin
@@ -42,9 +42,9 @@ python -B tools/protocol/motor_capture.py decode D:/Codex/motors.bin --output D:
 python -B tools/protocol/torque_zero.py D:/Codex/motors.bin --output D:/Codex/zero.json
 ```
 
-每个完整组生成三行。用 `segment`、`can_id` 分段，检查 `valid`、`fresh` 和 `dt_ms`。缺组、重启、量程变化和失效处不连续计算位置差。原码、转矩、速度设定和位置增量均保留电机方向，只有 `wheel_angle_rad` 与 `wheel_rate_rad_s` 使用逻辑轮方向。详见[诊断帧定义](../docs/serial_protocol_v2.md#4-三电机调试采集)。
+每个完整组生成三行。用 `segment`、`can_id` 分段，检查 `valid`、`fresh` 和 `dt_ms`。缺组、重启、量程变化和失效处不连续计算位置差。原码、转矩、速度设定和位置增量均保留电机方向，只有 `wheel_angle_rad` 与 `wheel_rate_rad_s` 使用逻辑轮方向。路线 A 的 `tor_set_nm` 是 MIT 前馈设定，`torque_nm` 是电调的实际反馈码换算值。旧记录使用 `correction_rad_s`，两者不能混用。详见[诊断帧定义](../docs/serial_protocol_v2.md#4-三电机调试采集)。
 
-静置标定取三台电调均回报失能、目标与补偿为零、IMU 有效且静止的最长连续合格段。跳过最初 500 ms，至少保留 100 组新鲜反馈。查看 `median_code`、`mad_code` 和极差，若电调失能时始终返回同一码，无法据此判断带电噪声。读回的 TMAX 仅供换算，绝对转矩仍需独立力矩基准。
+静置标定取三台电调均回报失能、速度目标与前馈为零、IMU 有效且静止的最长连续合格段。跳过最初 500 ms，至少保留 100 组新鲜反馈。查看 `median_code`、`mad_code` 和极差，若电调失能时始终返回同一码，无法据此判断带电噪声。路线 A 量程取自固件常量，必须先和三台电调的已保存量程逐项核对。更改 TMAX 后应重新采集失能基线。TMAX 仅供换算，绝对转矩仍需独立力矩基准。
 
 已有带载记录时可离线运行以下命令。工具核对轮位和三项量程，保留原始反馈，同时输出按各轮静置中位码扣零的 `relative_mean_nm` 与 `relative_peak_nm`。每轮从实际回报失能起观察 200 ms，`complete=false` 表示窗口不全。纯静置记录没有使能到失能的转换，不能用于判定回弹。
 

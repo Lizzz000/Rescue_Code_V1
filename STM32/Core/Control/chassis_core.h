@@ -13,7 +13,13 @@ extern "C" {
 #endif
 
 #define CHASSIS_CORE_WATCHDOG_MS 250U
-#define CHASSIS_YAW_RATE_KP 0.15f
+#define CHASSIS_YAW_RATE_FEEDBACK_KP 0.90f
+#define CHASSIS_YAW_RATE_FILTER_S 0.025f
+#define CHASSIS_YAW_RATE_DEADBAND_MRAD_S 25.0f
+#define CHASSIS_YAW_RATE_MAX_REDUCTION_MRAD_S 300.0f
+#define CHASSIS_YAW_RATE_MAX_REDUCTION_RATIO 0.40f
+#define CHASSIS_YAW_ACCEL_MRAD_S2 1600.0f
+#define CHASSIS_CONTROL_MAX_STEP_S 0.050f
 #define CHASSIS_CORE_UNLOCK_FRAMES 3U
 #define CHASSIS_CORE_GRIPPER_RETRY_MS 200U
 #define CHASSIS_CORE_PI 3.14159265358979323846f
@@ -49,6 +55,12 @@ typedef struct ChassisCoreState
     float cmd_vy_mmps;
     float cmd_wz_mradps;
     float cmd_wheel_mmps[3];
+    /* 与 cmd_wheel_mmps 同一控制拍，已经过偏航反馈和三轮等比例限幅。 */
+    float applied_vx_mmps;
+    float applied_vy_mmps;
+    float applied_wz_mradps;
+    float yaw_rate_filtered_mradps;
+    bool yaw_rate_filter_valid;
     float meas_vx_mmps;
     float meas_vy_mmps;
     float meas_wz_mradps;
@@ -62,7 +74,6 @@ typedef struct ChassisCoreState
     uint8_t has_tick_ms;
     float max_wheel_mmps;
     float wheel_limit_mmps[3];
-    float min_wheel_mmps;
     uint16_t battery_mv;
     float gyro_z_mradps; /* 仅在串口编码时量化 */
     int16_t gripper_pos_01deg;
@@ -92,8 +103,8 @@ void ChassisCore_InverseKinematics(
 void ChassisCore_ForwardKinematics(
     const ChassisCoreState *st, const float wheel_mmps[3],
     float *vx_mmps, float *vy_mmps, float *wz_mradps);
-void ChassisCore_ApplyMinWheelSpeed(float wheel_mmps[3], float min_wheel_mmps);
-void ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[3]);
+/* 原地等比例限幅，并返回作用于三个车体速度分量的共同系数。 */
+float ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[3]);
 
 /* 同一状态的收帧、控制与发送操作须串行执行。每拍先处理命令，再调用一个 Tick 接口。 */
 void ChassisCore_OnRxBytes(

@@ -379,81 +379,165 @@ static void test_hand_turn_geometry(void)
     }
 }
 
+static void expect_applied(const ChassisCoreState *st, float vx, float vy, float wz)
+{
+    assert(fabsf(st->applied_vx_mmps - vx) < 0.001f);
+    assert(fabsf(st->applied_vy_mmps - vy) < 0.001f);
+    assert(fabsf(st->applied_wz_mradps - wz) < 0.001f);
+    /* 后、右前、左前的轮缘速度，独立核对三轮与前馈使用的车体目标。 */
+    const float turn = 0.1004f * wz;
+    assert(fabsf(st->cmd_wheel_mmps[0] - (turn - vy)) < 0.001f);
+    assert(fabsf(st->cmd_wheel_mmps[1] - (turn + 0.8660254f * vx + 0.5f * vy)) < 0.001f);
+    assert(fabsf(st->cmd_wheel_mmps[2] - (turn - 0.8660254f * vx + 0.5f * vy)) < 0.001f);
+}
+
 static void test_realtime_yaw_feedback(void)
 {
     ChassisCoreState st;
-    ChassisVelocityCmd cmd = {0};
+    ChassisVelocityCmd cmd = {.seq = 65535U, .mode = CHASSIS_MODE_ENABLE, .vx_mmps = 350};
     const float stopped[3] = {0};
     assert(ChassisCore_Init(&st, chassis_calibration));
-    cmd.seq = 65535U;
-    cmd.mode = CHASSIS_MODE_ENABLE;
-    cmd.vx_mmps = 350;
     ChassisCore_ApplyVelocity(&st, &cmd, 0U);
     assert(st.last_cmd_seq == 65535U);
     ChassisCore_Tick1kHz(&st, 1U, stopped, true, 200);
-    assert(fabsf(st.cmd_wheel_mmps[0] + 3.012f) < 1e-3f);
+    expect_applied(&st, 350, 0, 0);
     ChassisCore_Tick1kHz(&st, 2U, stopped, true, -200);
-    assert(fabsf(st.cmd_wheel_mmps[0] - 3.012f) < 1e-3f);
-    assert(st.cmd_wz_mradps == 0.0f);
+    expect_applied(&st, 350, 0, 0);
+    assert(!st.yaw_rate_filter_valid);
+
     cmd.seq = 0U;
     cmd.vx_mmps = 0;
-    cmd.wz_mradps = 1000;
+    cmd.wz_mradps = 100;
     ChassisCore_ApplyVelocity(&st, &cmd, 3U);
     assert(st.last_cmd_seq == 0U);
-    ChassisCore_Tick1kHz(&st, 3U, stopped, true, 500);
-    assert(fabsf(st.cmd_wheel_mmps[0] - 107.93f) < 1e-3f);
-    ChassisCore_Tick1kHz(&st, 4U, stopped, true, 1000);
-    assert(fabsf(st.cmd_wheel_mmps[0] - 100.4f) < 1e-3f);
+    ChassisCore_Tick1kHz(&st, 3U, stopped, true, 125);
+    expect_applied(&st, 0, 0, 1.6f);
+    assert(st.yaw_rate_filter_valid && st.yaw_rate_filtered_mradps == 125.0f);
+    /* 同拍收帧和重复调用 Tick 不能多推进一次滤波或限步。 */
+    ChassisCore_ApplyVelocity(&st, &cmd, 3U);
+    ChassisCore_Tick1kHz(&st, 3U, stopped, true, 900);
+    expect_applied(&st, 0, 0, 1.6f);
+    assert(st.gyro_z_mradps == 900 && st.yaw_rate_filtered_mradps == 125.0f);
+    ChassisCore_Tick1kHz(&st, 13U, stopped, true, 125);
+    expect_applied(&st, 0, 0, 17.6f);
+    ChassisCore_Tick1kHz(&st, 38U, stopped, true, 125);
+    expect_applied(&st, 0, 0, 57.6f);
+    ChassisCore_Tick1kHz(&st, 68U, stopped, true, 125);
+    expect_applied(&st, 0, 0, 100);  /* 恰好在 25 mrad/s 死区边缘。 */
+
+    /* 25 ms 时滤波系数为 1/2。135 - 100 - 25 = 10，削减 9 mrad/s。 */
+    ChassisCore_Tick1kHz(&st, 93U, stopped, true, 145);
+    expect_applied(&st, 0, 0, 91);
+    ChassisCore_Tick1kHz(&st, 118U, stopped, true, -665);
+    expect_applied(&st, 0, 0, 100);  /* 反向实测不提高目标。 */
+    ChassisCore_Tick1kHz(&st, 119U, stopped, false, 500);
+    assert(!st.yaw_rate_filter_valid);
+    ChassisCore_Tick1kHz(&st, 120U, stopped, true, 500);
+    assert(st.yaw_rate_filtered_mradps == 500.0f);
 
     cmd.wz_mradps = 0;
-    ChassisCore_ApplyVelocity(&st, &cmd, 5U);
-    ChassisCore_Tick1kHz(&st, 5U, stopped, true, 1000);
-    assert(st.cmd_wheel_mmps[0] == 0 && st.cmd_wheel_mmps[1] == 0 && st.cmd_wheel_mmps[2] == 0);
+    ChassisCore_ApplyVelocity(&st, &cmd, 121U);
+    assert(!st.yaw_rate_filter_valid);
+    expect_applied(&st, 0, 0, 0);
+    ChassisCore_Tick1kHz(&st, 121U, stopped, true, 1000);
+    expect_applied(&st, 0, 0, 0);
     cmd.mode = CHASSIS_MODE_DISABLE;
     cmd.vx_mmps = 300;
-    ChassisCore_ApplyVelocity(&st, &cmd, 6U);
-    ChassisCore_Tick1kHz(&st, 6U, stopped, true, -900);
-    assert(st.cmd_wheel_mmps[0] == 0 && st.cmd_wheel_mmps[1] == 0 && st.cmd_wheel_mmps[2] == 0);
+    ChassisCore_ApplyVelocity(&st, &cmd, 122U);
+    ChassisCore_Tick1kHz(&st, 122U, stopped, true, -900);
+    expect_applied(&st, 0, 0, 0);
 }
 
 static void test_spin_feedback_direction(void)
 {
     const float stopped[3] = {0};
-    for (int sign = -1; sign <= 1; sign += 2)
-    {
+    for (int sign = -1; sign <= 1; sign += 2) {
         ChassisCoreState st;
-        ChassisVelocityCmd cmd = {0};
+        ChassisVelocityCmd cmd = {.mode = CHASSIS_MODE_ENABLE, .wz_mradps = (int16_t)(sign * 46)};
         assert(ChassisCore_Init(&st, chassis_calibration));
-        cmd.mode = CHASSIS_MODE_ENABLE;
-        cmd.wz_mradps = (int16_t)(sign * 46);
         ChassisCore_ApplyVelocity(&st, &cmd, 0U);
-
-        /* 实测 +46 / +705 mrad/s 原会修正到 -52.85 mrad/s，反向同理。 */
+        /* spin2 的 46 / 705 mrad/s，正反方向均最多削减原目标的 40%。 */
         ChassisCore_Tick1kHz(&st, 1U, stopped, true, sign * 705);
+        ChassisCore_Tick1kHz(&st, 21U, stopped, true, sign * 705);
+        expect_applied(&st, 0, 0, sign * 27.6f);
         assert(st.mode == CHASSIS_MODE_ENABLE && st.cmd_wz_mradps == cmd.wz_mradps);
-        for (size_t i = 0; i < 3; ++i) {assert(st.cmd_wheel_mmps[i] == 0.0f);}
+        ChassisCore_Tick1kHz(&st, 46U, stopped, true, -sign * 705);
+        expect_applied(&st, 0, 0, sign * 46);  /* 反馈回落，无需重发目标。 */
 
-        /* 不重发命令，回落后按原增益恢复至同向 16 mrad/s。 */
-        ChassisCore_Tick1kHz(&st, 2U, stopped, true, sign * 246);
-        for (size_t i = 0; i < 3; ++i)
-        {
-            assert(fabsf(st.cmd_wheel_mmps[i] - sign * 1.6064f) < 1e-3f);
-        }
+        /* 显式反转，上一拍投影为负，新方向先钳零再按实际 dt 起步。 */
         cmd.wz_mradps = (int16_t)(-sign * 46);
-        ChassisCore_ApplyVelocity(&st, &cmd, 3U);
-        assert(fabsf(st.cmd_wheel_mmps[0] + sign * 9.01592f) < 1e-3f);
+        ChassisCore_ApplyVelocity(&st, &cmd, 47U);
+        ChassisCore_Tick1kHz(&st, 47U, stopped, true, sign * 705);
+        expect_applied(&st, 0, 0, 0);
+        ChassisCore_Tick1kHz(&st, 57U, stopped, true, sign * 705);
+        expect_applied(&st, 0, 0, -sign * 16);
+        ChassisCore_Tick1kHz(&st, 77U, stopped, true, sign * 705);
+        expect_applied(&st, 0, 0, -sign * 46);
 
-        /* 有前向或侧向平移时，仍允许角速度反馈跨零纠偏。 */
         cmd.vx_mmps = sign > 0 ? 100 : 0;
         cmd.vy_mmps = sign < 0 ? 100 : 0;
         cmd.wz_mradps = (int16_t)(sign * 46);
-        ChassisCore_ApplyVelocity(&st, &cmd, 4U);
-        ChassisCore_Tick1kHz(&st, 4U, stopped, true, sign * 705);
-        float vx, vy, wz;
-        ChassisCore_ForwardKinematics(&st, st.cmd_wheel_mmps, &vx, &vy, &wz);
-        assert(fabsf(vx - cmd.vx_mmps) < 1e-3f && fabsf(vy - cmd.vy_mmps) < 1e-3f);
-        assert(fabsf(wz + sign * 52.85f) < 1e-3f);
+        ChassisCore_ApplyVelocity(&st, &cmd, 78U);
+        ChassisCore_Tick1kHz(&st, 78U, stopped, true, sign * 705);
+        ChassisCore_Tick1kHz(&st, 108U, stopped, true, sign * 705);
+        expect_applied(&st, cmd.vx_mmps, cmd.vy_mmps, sign * 27.6f);
+        cmd.wz_mradps = 0;
+        ChassisCore_ApplyVelocity(&st, &cmd, 109U);
+        ChassisCore_Tick1kHz(&st, 109U, stopped, true, sign * 705);
+        expect_applied(&st, cmd.vx_mmps, cmd.vy_mmps, 0);
+        assert(!st.yaw_rate_filter_valid);
     }
+}
+
+static void test_yaw_reduction_caps(void)
+{
+    for (int sign = -1; sign <= 1; sign += 2) {
+        ChassisCoreState st;
+        ChassisVelocityCmd cmd = {.mode = CHASSIS_MODE_ENABLE, .wz_mradps = (int16_t)(sign * 400)};
+        assert(ChassisCore_Init(&st, chassis_calibration));
+        ChassisCore_ApplyVelocity(&st, &cmd, 0U);
+        for (uint32_t t = 0; t <= 1200; t += 10) {
+            if (t == 550) {cmd.wz_mradps = (int16_t)(sign * 1200);}
+            if (t % 100 == 0 || t == 550) {ChassisCore_ApplyVelocity(&st, &cmd, t);}
+            const float previous = st.applied_wz_mradps;
+            const float rate = t <= 300 ? 400.0f : (t < 550 ? 650.0f : 2000.0f);
+            ChassisCore_Tick1kHz(&st, t, NULL, true, sign * rate);
+            assert(fabsf(st.applied_wz_mradps - previous) < 16.001f);
+            assert(sign * st.applied_wz_mradps >= 0.0f);
+            assert(fabsf(st.applied_wz_mradps) <= fabsf(st.cmd_wz_mradps));
+            if (t == 300) {expect_applied(&st, 0, 0, sign * 400);}
+            if (t == 540) {expect_applied(&st, 0, 0, sign * 240);}
+        }
+        expect_applied(&st, 0, 0, sign * 900);  /* 大指令受 300 mrad/s 绝对上限约束。 */
+        cmd.mode = CHASSIS_MODE_ESTOP_BRAKE;
+        ChassisCore_ApplyVelocity(&st, &cmd, 1201U);
+        assert(!st.yaw_rate_filter_valid);
+        expect_applied(&st, 0, 0, 0);
+    }
+}
+
+static void test_yaw_timing_and_desaturation(void)
+{
+    ChassisCoreState st;
+    ChassisVelocityCmd cmd = {.mode = CHASSIS_MODE_ENABLE, .vx_mmps = 50, .vy_mmps = -100, .wz_mradps = 1000};
+    assert(ChassisCore_Init(&st, chassis_calibration));
+    const uint32_t start = UINT32_MAX - 5U;
+    ChassisCore_ApplyVelocity(&st, &cmd, start);
+    ChassisCore_Tick1kHz(&st, start, NULL, true, 0);
+    ChassisCore_Tick1kHz(&st, start + 10U, NULL, true, 0);
+    expect_applied(&st, 50, -100, 17.6f);
+    /* 迟到 120 ms，斜坡和滤波最多推进 50 ms。第一轮恰好触发 1/2 等比例限幅。 */
+    st.wheel_limit_mmps[0] = 0.5f * (100 + 0.1004f * 97.6f);
+    ChassisCore_Tick1kHz(&st, start + 130U, NULL, true, 150);
+    expect_applied(&st, 25, -50, 48.8f);
+    assert(fabsf(st.yaw_rate_filtered_mradps - 100) < 0.001f);
+    assert(st.cmd_vx_mmps == 50 && st.cmd_vy_mmps == -100 && st.cmd_wz_mradps == 1000);
+    st.wheel_limit_mmps[0] = 0;
+    ChassisCore_Tick1kHz(&st, start + 131U, NULL, true, 0);
+    expect_applied(&st, 50, -100, 50.4f);
+    ChassisCore_Tick1kHz(&st, start + 251U, NULL, true, 0);
+    assert((st.flags & CHASSIS_FLAG_WATCHDOG_LATCHED) && !st.yaw_rate_filter_valid);
+    expect_applied(&st, 0, 0, 0);
 }
 
 static void test_missing_feedback_stops_odometry(void)
@@ -1004,20 +1088,12 @@ static void test_precision_and_safety_hardening(void)
         assert(isnan(QuaternionINS_PitchRad(&ins)) && isnan(QuaternionINS_RollRad(&ins)));
     }
 
-    /* 8. Minimum wheel speed floor lifts proportionally without distorting ratios */
-    {
-        float slow_wheels[3] = {15.0f, -10.0f, 5.0f};
-        float tiny_wheels[3] = {0.5f, -0.5f, 0.0f};
-        float fast_wheels[3] = {120.0f, -60.0f, 60.0f};
-        ChassisCore_ApplyMinWheelSpeed(slow_wheels, 60.0f);
-        assert(fabsf(slow_wheels[0] - 60.0f) < 1e-4f);
-        assert(fabsf(slow_wheels[1] + 40.0f) < 1e-4f);
-        assert(fabsf(slow_wheels[2] - 20.0f) < 1e-4f);
-        ChassisCore_ApplyMinWheelSpeed(tiny_wheels, 60.0f);
-        assert(fabsf(tiny_wheels[0] - 0.5f) < 1e-4f);
-        ChassisCore_ApplyMinWheelSpeed(fast_wheels, 60.0f);
-        assert(fabsf(fast_wheels[0] - 120.0f) < 1e-4f);
-    }
+    /* 小于原启动速度的平移保持原值。 */
+    assert(ChassisCore_Init(&st, chassis_calibration));
+    vcmd = (ChassisVelocityCmd){.mode = CHASSIS_MODE_ENABLE, .vy_mmps = 3};
+    ChassisCore_ApplyVelocity(&st, &vcmd, 0U);
+    ChassisCore_Tick1kHz(&st, 1U, NULL, true, 1200.0f);
+    expect_applied(&st, 0, 3, 0);
 }
 
 int main(void)
@@ -1030,6 +1106,8 @@ int main(void)
     test_hand_turn_geometry();
     test_realtime_yaw_feedback();
     test_spin_feedback_direction();
+    test_yaw_reduction_caps();
+    test_yaw_timing_and_desaturation();
     test_missing_feedback_stops_odometry();
     test_yaw_wrap_and_gripper_lifecycle();
     test_gripper_retry();

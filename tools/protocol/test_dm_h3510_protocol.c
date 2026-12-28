@@ -90,7 +90,7 @@ static void test_init_and_limits(void)
         assert(p != NULL);
         assert(p->ctrl.mode == mit_mode);
         assert(near_f(p->tmp.PMAX, 12.5f, 1e-6f));
-        assert(near_f(p->tmp.VMAX, 280.0f, 1e-6f));
+        assert(near_f(p->tmp.VMAX, 40.0f, 1e-6f));
         assert(near_f(p->tmp.TMAX, 1.0f, 1e-6f));
     }
     assert(get_dm_motor_point(num) == NULL);
@@ -175,6 +175,44 @@ static void test_commands_and_modes(void)
     assert((uint16_t)(g_tx_data[0][6] | (g_tx_data[0][7] << 8)) == 5678U);
 }
 
+static void test_mit_packet_and_errors(void)
+{
+    /* 固定字节与编码函数独立。位置/速度/KP/KD/力矩依次占 16/12/12/12/12 位。 */
+    const uint8_t neutral[8] = {0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x08, 0x00};
+    const uint8_t mixed[8] = {0xa3, 0xd6, 0x6c, 0xc3, 0xf3, 0x2b, 0x89, 0xff};
+    dm_motor_init();
+    mock_tx_reset();
+    motor_t *m = &motor[Motor2];
+    assert(mit_ctrl(&hcan1, m, m->id, 0, 0, 0, 0, 0) == 0U);
+    assert(g_tx_count == 1U && g_tx_id[0] == 2U && g_tx_len[0] == 8U);
+    assert(memcmp(g_tx_data[0], neutral, 8U) == 0);
+    for (unsigned i = 0; i < num; ++i)
+    {
+        assert(mit_ctrl(&hcan1, &motor[i], motor[i].id, 3.5f, -6.0f, 123.5f, 0.85f, 0.25f) == 0U);
+        assert(g_tx_id[i + 1U] == i + 1U && g_tx_len[i + 1U] == 8U);
+        assert(memcmp(g_tx_data[i + 1U], mixed, 8U) == 0);
+    }
+
+    mock_tx_reset();
+    const float invalid[] = {NAN, INFINITY, -INFINITY};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    {
+        const float bad = invalid[i];
+        assert(mit_ctrl(&hcan1, m, m->id, bad, 0, 0, 0, 0) != 0U);
+        assert(mit_ctrl(&hcan1, m, m->id, 0, bad, 0, 0, 0) != 0U);
+        assert(mit_ctrl(&hcan1, m, m->id, 0, 0, bad, 0, 0) != 0U);
+        assert(mit_ctrl(&hcan1, m, m->id, 0, 0, 0, bad, 0) != 0U);
+        assert(mit_ctrl(&hcan1, m, m->id, 0, 0, 0, 0, bad) != 0U);
+    }
+    assert(mit_ctrl(&hcan1, NULL, 2U, 0, 0, 0, 0, 0) != 0U);
+    assert(mit_ctrl(NULL, m, m->id, 0, 0, 0, 0, 0) != 0U);
+    assert(g_tx_count == 0U);
+    g_tx_fail = 0x5aU;
+    assert(mit_ctrl(&hcan1, m, m->id, 0, 0, 0, 0, 0) == 0x5aU);
+    assert(g_tx_count == 1U && memcmp(g_tx_data[0], neutral, 8U) == 0);
+    g_tx_fail = 0U;
+}
+
 static void test_reg_ack_disambiguation_and_feedback(void)
 {
     uint8_t fb[8];
@@ -186,7 +224,7 @@ static void test_reg_ack_disambiguation_and_feedback(void)
 
     /* Normal feedback on Motor2 (MST_ID 0x12) */
     p_int = float_to_uint(3.5f, -12.5f, 12.5f, 16);
-    v_int = float_to_uint(-42.0f, -280.0f, 280.0f, 12);
+    v_int = 819; /* ±40 rad/s 映射下恰为 -24 rad/s。 */
     t_int = float_to_uint(0.3f, -1.0f, 1.0f, 12);
     fb[0] = (uint8_t)((DM_STATE_ENABLE << 4) | 0x02U);
     fb[1] = (uint8_t)(p_int >> 8);
@@ -202,7 +240,7 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     assert(motor[MOTOR_FRONT_LEFT].para.online == 1U);
     assert(motor[Motor2].para.rx_cnt == 1U);
     assert(near_f(motor[Motor2].para.pos, 3.5f, 0.002f));
-    assert(near_f(motor[Motor2].para.vel, -42.0f, 0.2f));
+    assert(near_f(motor[Motor2].para.vel, -24.0f, 0.001f));
     assert(near_f(motor[Motor2].para.tor, 0.3f, 0.002f));
 
     /* Request RID_PMAX read on Motor2 */
@@ -247,6 +285,7 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     mock_inject_rx(0x13U, fb, 8U);
     assert(motor[Motor3].para.rx_cnt == 1U);
     assert(motor[MOTOR_FRONT_RIGHT].para.online == 1U);
+    assert(near_f(motor[Motor3].para.tor, 0.3f, 0.002f)); /* 三轮使用同一扭矩量程。 */
 
     /* Verify write_motor_data & save_motor_data frames */
     mock_tx_reset();
@@ -261,7 +300,6 @@ static void test_reg_ack_disambiguation_and_feedback(void)
 
     mock_tx_reset();
     assert(spd_ctrl(&hcan1, 2U, NAN) != 0U && g_tx_count == 0U);
-    mit_ctrl(&hcan1, &motor[Motor2], 2U, 0.0f, 0.0f, 0.0f, 0.0f, NAN);
     pos_ctrl(&hcan1, 2U, NAN, 0.0f);
     psi_ctrl(&hcan1, 2U, 1.0f, 2.0f, INFINITY);
     assert(g_tx_count == 0U);
@@ -316,7 +354,7 @@ static void test_ack_and_feedback_tick_wrap(void)
 
 static void test_rx_snapshot(void)
 {
-    const float vmax = 40.0f;
+    const float vmax = 80.0f; /* 让显式读回应答与上电默认值不同。 */
     uint8_t ack[8] = {0x01, 0x00, 0x33, RID_VMAX};
     uint8_t fb[8] = {0x11, 0x80, 0x00, 0x7F, 0xF8, 0x00, 40, 31};
     motor_t *m = &motor[Motor1];
@@ -387,6 +425,7 @@ int main(void)
     test_init_and_limits();
     test_float_uint_clamping();
     test_commands_and_modes();
+    test_mit_packet_and_errors();
     test_reg_ack_disambiguation_and_feedback();
     test_ack_and_feedback_tick_wrap();
     test_rx_snapshot();

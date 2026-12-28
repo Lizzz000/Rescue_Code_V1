@@ -18,9 +18,9 @@ extern "C" {
 #define KD_MIN     0.0f
 #define KD_MAX     5.0f
 
-/* DM-H3510 official mapping limits & datasheet V2.1 specifications */
+/* 本车 DM-H3510 默认映射。单台电机有独立量程时以其 tmp 配置为准。 */
 #define DM_H3510_PMAX            12.5f
-#define DM_H3510_VMAX            280.0f
+#define DM_H3510_VMAX            40.0f
 #define DM_H3510_TMAX            1.0f
 #define DM_H3510_RATED_RPM       500.0f
 #define DM_H3510_MAX_RPM         1700.0f
@@ -225,8 +225,9 @@ void dm_motor_fbdata(motor_t *motor, uint8_t *rx_data);
 uint8_t enable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
 uint8_t disable_motor_mode(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
 
-void mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
-              float pos, float vel, float kp, float kd, float tor);
+/* 无效指令不发帧并返回非零，否则原样返回 CAN 入队结果。 */
+uint8_t mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
+                 float pos, float vel, float kp, float kd, float tor);
 void pos_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel);
 uint8_t spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel);
 void psi_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel, float cur);

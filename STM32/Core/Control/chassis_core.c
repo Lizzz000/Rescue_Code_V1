@@ -123,42 +123,8 @@ bool ChassisCore_Init(ChassisCoreState *st, const float calibration[3][3])
     return ChassisCore_SetGeometry(st, calibration);
 }
 
-/* 等比例抬升三轮最小启动线速度，克服静摩擦同时保持运动方向不畸变。 */
-void ChassisCore_ApplyMinWheelSpeed(float wheel_mmps[3], float min_wheel_mmps)
-{
-    float peak = 0.0f;
-    float scale = 1.0f;
-    size_t i = 0U;
-    if ((wheel_mmps == NULL) || !(min_wheel_mmps > 0.0f) || !isfinite(min_wheel_mmps))
-    {
-        return;
-    }
-    for (i = 0U; i < 3U; ++i)
-    {
-        const float mag = fabsf(wheel_mmps[i]);
-        if (!isfinite(mag))
-        {
-            wheel_mmps[0] = 0.0f;
-            wheel_mmps[1] = 0.0f;
-            wheel_mmps[2] = 0.0f;
-            return;
-        }
-        if (mag > peak)
-        {
-            peak = mag;
-        }
-    }
-    if ((peak > 1.0f) && (peak < min_wheel_mmps))
-    {
-        scale = min_wheel_mmps / peak;
-        wheel_mmps[0] *= scale;
-        wheel_mmps[1] *= scale;
-        wheel_mmps[2] *= scale;
-    }
-}
-
 /* 等比例压缩三轮线速度，保证平移+旋转合成时方向不畸变。 */
-void ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[3])
+float ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[3])
 {
     float scale = 1.0f;
     for (size_t i = 0; i < 3; ++i)
@@ -172,7 +138,7 @@ void ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[3
         if (!isfinite(speed))
         {
             wheel_mmps[0] = wheel_mmps[1] = wheel_mmps[2] = 0.0f;
-            return;
+            return 0.0f;
         }
         if (limit > 0.0f && speed > limit)
         {
@@ -183,6 +149,13 @@ void ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[3
     {
         wheel_mmps[i] *= scale;
     }
+    return scale;
+}
+
+static void reset_yaw_feedback(ChassisCoreState *st)
+{
+    st->yaw_rate_filtered_mradps = 0.0f;
+    st->yaw_rate_filter_valid = false;
 }
 
 void ChassisCore_ZeroCommand(ChassisCoreState *st)
@@ -194,6 +167,10 @@ void ChassisCore_ZeroCommand(ChassisCoreState *st)
     st->cmd_vx_mmps = 0.0f;
     st->cmd_vy_mmps = 0.0f;
     st->cmd_wz_mradps = 0.0f;
+    st->applied_vx_mmps = 0.0f;
+    st->applied_vy_mmps = 0.0f;
+    st->applied_wz_mradps = 0.0f;
+    reset_yaw_feedback(st);
     st->cmd_wheel_mmps[0] = 0.0f;
     st->cmd_wheel_mmps[1] = 0.0f;
     st->cmd_wheel_mmps[2] = 0.0f;
@@ -271,7 +248,33 @@ void ChassisCore_ForwardKinematics(
     }
 }
 
-static void ChassisCore_UpdateWheelCommand(ChassisCoreState *st)
+/* 仅削减沿参考方向的超速。保留原始指令，斜坡起点取上一拍实际限幅后的角速度。 */
+static float apply_yaw_rate_feedback(ChassisCoreState *st, float dt_s)
+{
+    if (!st->yaw_rate_filter_valid)
+    {
+        st->yaw_rate_filtered_mradps = st->gyro_z_mradps;
+        st->yaw_rate_filter_valid = true;
+    }
+    else
+    {
+        const float alpha = dt_s / (CHASSIS_YAW_RATE_FILTER_S + dt_s);
+        st->yaw_rate_filtered_mradps += alpha * (st->gyro_z_mradps - st->yaw_rate_filtered_mradps);
+    }
+
+    const float direction = copysignf(1.0f, st->cmd_wz_mradps);
+    const float requested = fabsf(st->cmd_wz_mradps);
+    const float excess = direction * st->yaw_rate_filtered_mradps - requested - CHASSIS_YAW_RATE_DEADBAND_MRAD_S;
+    const float limit = fminf(CHASSIS_YAW_RATE_MAX_REDUCTION_MRAD_S,
+                             CHASSIS_YAW_RATE_MAX_REDUCTION_RATIO * requested);
+    const float reduction = fminf(limit, CHASSIS_YAW_RATE_FEEDBACK_KP * fmaxf(excess, 0.0f));
+    const float previous = direction * st->applied_wz_mradps;
+    const float step = CHASSIS_YAW_ACCEL_MRAD_S2 * dt_s;
+    const float applied = previous + fmaxf(-step, fminf(step, requested - reduction - previous));
+    return direction * fmaxf(0.0f, fminf(requested, applied));
+}
+
+static void ChassisCore_UpdateWheelCommand(ChassisCoreState *st, float dt_s)
 {
     if (st->mode != CHASSIS_MODE_ENABLE ||
         (st->cmd_vx_mmps == 0.0f && st->cmd_vy_mmps == 0.0f && st->cmd_wz_mradps == 0.0f))
@@ -280,18 +283,16 @@ static void ChassisCore_UpdateWheelCommand(ChassisCoreState *st)
         return;
     }
     float wz = st->cmd_wz_mradps;
-    if (st->flags & CHASSIS_FLAG_IMU_READY)
+    if (wz != 0.0f && (st->flags & CHASSIS_FLAG_IMU_READY))
     {
-        wz += CHASSIS_YAW_RATE_KP * (st->cmd_wz_mradps - st->gyro_z_mradps);
-        /* 纯自转超速时只减到零。保留上位机目标，回落后继续跟踪。 */
-        if (st->cmd_vx_mmps == 0.0f && st->cmd_vy_mmps == 0.0f && wz * st->cmd_wz_mradps < 0.0f)
-        {
-            wz = 0.0f;
-        }
+        wz = apply_yaw_rate_feedback(st, dt_s);
     }
+    else {reset_yaw_feedback(st);}
     ChassisCore_InverseKinematics(st, st->cmd_vx_mmps, st->cmd_vy_mmps, wz, st->cmd_wheel_mmps);
-    ChassisCore_ApplyMinWheelSpeed(st->cmd_wheel_mmps, st->min_wheel_mmps);
-    ChassisCore_DesaturateWheels(st, st->cmd_wheel_mmps);
+    const float scale = ChassisCore_DesaturateWheels(st, st->cmd_wheel_mmps);
+    st->applied_vx_mmps = st->cmd_vx_mmps * scale;
+    st->applied_vy_mmps = st->cmd_vy_mmps * scale;
+    st->applied_wz_mradps = wz * scale;
 }
 
 void ChassisCore_RefreshTelemetry(const ChassisCoreState *st, uint32_t now_ms, ChassisTelemetryFrame *out)
@@ -528,15 +529,14 @@ void ChassisCore_ApplyVelocity(ChassisCoreState *st, const ChassisVelocityCmd *c
         st->cmd_vy_mmps = (float)cmd->vy_mmps;
         st->cmd_wz_mradps = (float)cmd->wz_mradps;
         st->flags = (uint8_t)(st->flags | CHASSIS_FLAG_ENABLED);
+        /* 同拍可能解析多帧。偏航反馈只在 Tick 中推进，零参考立即撤销偏航。 */
+        if (cmd->wz_mradps == 0) {ChassisCore_UpdateWheelCommand(st, 0.0f);}
     }
     else
     {
-        st->cmd_vx_mmps = 0.0f;
-        st->cmd_vy_mmps = 0.0f;
-        st->cmd_wz_mradps = 0.0f;
+        ChassisCore_ZeroCommand(st);
         st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
     }
-    ChassisCore_UpdateWheelCommand(st);
 }
 
 void ChassisCore_ApplyGripper(ChassisCoreState *st, const ChassisGripperCmd *cmd, uint32_t now_ms)
@@ -658,6 +658,7 @@ void ChassisCore_TickWithEncoder(
     bool imu_ready, float gyro_z_mradps, const float *yaw_rad, const ChassisEncoderStep *step)
 {
     float dt_s = 0.001f;
+    float control_dt_s = 0.001f;
     bool integrate = true;
     if (st == NULL)
     {
@@ -675,11 +676,14 @@ void ChassisCore_TickWithEncoder(
         if ((diff >= 1) && (diff <= 50))
         {
             dt_s = (float)diff * 0.001f;
+            control_dt_s = dt_s;
             st->last_tick_ms = now_ms;
         }
         else if (diff > 50)
         {
             dt_s = 0.001f;
+            /* 里程计不补算丢失区间。偏航斜坡和滤波仅推进 50 ms。 */
+            control_dt_s = CHASSIS_CONTROL_MAX_STEP_S;
             st->last_tick_ms = now_ms;
         }
         else
@@ -707,7 +711,8 @@ void ChassisCore_TickWithEncoder(
         st->flags = (uint8_t)(st->flags & (uint8_t)~CHASSIS_FLAG_ENABLED);
     }
     ChassisCore_CheckWatchdog(st, now_ms);
-    ChassisCore_UpdateWheelCommand(st);
+    if (integrate) {ChassisCore_UpdateWheelCommand(st, control_dt_s);}
+    else if (!(st->flags & CHASSIS_FLAG_IMU_READY)) {reset_yaw_feedback(st);}
     if ((st->gripper_busy != 0U) &&
         ChassisCore_ElapsedAtLeast(now_ms, st->gripper_start_ms, st->gripper_timeout_ms))
     {

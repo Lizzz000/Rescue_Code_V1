@@ -21,6 +21,7 @@ LENGTHS = {0x10: 28, 0x12: 30, 0x13: 32, 0x14: 30}
 MASK32 = 0xffffffff
 PERIOD_MS = 10  # CHASSIS_POLL_PERIOD_MS
 OFFLINE_MS = 30  # DM_MOTOR_OFFLINE_MS
+MIT_FLAG = 0x80  # 0x13 的量程编号最高位标记 0x14 的后三个 int16 为 MIT 前馈转矩
 # CAN 1/2/3 对应的轮位、0x12 逻辑槽位。仅最后两列沿用底盘逻辑符号。
 WHEELS = (('rear', 0), ('front_left', 2), ('front_right', 1))
 
@@ -30,6 +31,7 @@ class Group(NamedTuple):
     seq: int
     mode: int
     scale_id: int
+    mit: bool
     feedback: bytes
     settings: tuple
     scale: tuple
@@ -48,6 +50,9 @@ def capture(port, seconds, output):
     with Path(output).open('xb') as raw:
         uart.open()
         try:
+            # DAPLink 可能保留上次断开前的 USB 数据。先排空桥接器，再开始计时录制。
+            uart.read(4096)
+            uart.reset_input_buffer()
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 raw.write(uart.read(4096))
@@ -100,7 +105,8 @@ def _groups(data, stats):
             yield None
             continue
         wheels = codec.unpack_frame(batch[0x12].hex())
-        _, seq, mode, scale_id = struct.unpack_from('<IHBB', batch[0x13], 4)
+        _, seq, mode, tag = struct.unpack_from('<IHBB', batch[0x13], 4)
+        scale_id, mit = tag & 0x7f, bool(tag & MIT_FLAG)
         _, seq14, *values = struct.unpack_from('<IH3h3h3f', batch[0x14], 4)
         scale = tuple(values[6:])
         if not (seq == seq14 == wheels['command_seq']) or mode > 2 or scale_id not in (1, 2, 3):
@@ -110,7 +116,7 @@ def _groups(data, stats):
             stats['bad_scale'] += 1
             yield None
         else:
-            yield Group(stamp, seq, mode, scale_id, batch[0x13][12:-2], tuple(values[:6]),
+            yield Group(stamp, seq, mode, scale_id, mit, batch[0x13][12:-2], tuple(values[:6]),
                         scale, wheels, codec.unpack_frame(batch[0x10].hex()))
 
 
@@ -122,10 +128,15 @@ def _scaled_groups(data, stats):
     segment = 0
     for group in chain(_groups(data, stats), [None]):
         if group is not None and last is not None:
-            gap = not 0 < ((group.stamp - last) & MASK32) < 2 * PERIOD_MS
-            changed = group.scale_id in scales and scales[group.scale_id] != group.scale
-            if gap or changed:
-                stats['gaps' if gap else 'scale_changes'] += 1
+            reason = None
+            if group.mit != last.mit:
+                reason = 'protocol_changes'
+            elif not 0 < ((group.stamp - last.stamp) & MASK32) < 2 * PERIOD_MS:
+                reason = 'gaps'
+            elif group.scale_id in scales and scales[group.scale_id] != group.scale:
+                reason = 'scale_changes'
+            if reason:
+                stats[reason] += 1
                 last = None
         if group is None or last is None:
             while pending:
@@ -136,7 +147,7 @@ def _scaled_groups(data, stats):
                 continue
             segment += 1
         scales[group.scale_id] = group.scale
-        last = group.stamp
+        last = group
         pending.append(group)
         while pending and (len(scales) == 3 or len(pending) >= 3):
             yield segment, pending.popleft(), scales
@@ -151,6 +162,8 @@ def decode_rows(data, stats=None):
         stats['groups'] += 1
         t = group.telemetry
         imu = bool(t['flags'] & 4)
+        # 旧协议单位为 1 mrad/s，新协议为 0.01 mN·m。不能按数值推测协议。
+        field, divisor = ('tor_set_nm', 100000) if group.mit else ('correction_rad_s', 1000)
         for i, (wheel, slot) in enumerate(WHEELS):
             can_id = i + 1
             raw = group.feedback[8 * i:8 * (i + 1)]
@@ -197,7 +210,7 @@ def decode_rows(data, stats=None):
                 rx_cnt=count, valid=int(valid), fresh=int(fresh), p_int=p, v_int=v, t_int=torque,
                 pmax_rad=pmax, vmax_rad_s=vmax, tmax_nm=tmax, pos_rad=pos, vel_rad_s=vel,
                 torque_nm=nm, delta_counts=delta, delta_rad=delta_rad, dt_ms=dt,
-                set_rad_s=group.settings[i] / 500, correction_rad_s=group.settings[i + 3] / 1000,
+                set_rad_s=group.settings[i] / 500, **{field: group.settings[i + 3] / divisor},
                 wheel_angle_rad=group.wheels['angle_rad'][slot],
                 wheel_rate_rad_s=group.wheels['rate_rad_s'][slot])
 
@@ -209,7 +222,11 @@ def decode_file(source, output):
     if first is None:
         raise ValueError(f'没有有效配对组，需要同批 0x12/0x10/0x13/0x14 帧。统计 {dict(stats)}')
     with Path(output).open('x', encoding='utf-8', newline='') as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=list(first))
+        # 同一文件可能跨固件版本。保留两列，每行只填其协议定义的那一列。
+        fields = list(first)
+        index = fields.index('tor_set_nm' if 'tor_set_nm' in first else 'correction_rad_s')
+        fields[index:index + 1] = ['tor_set_nm', 'correction_rad_s']
+        writer = csv.DictWriter(csv_file, fieldnames=fields)
         writer.writeheader()
         writer.writerows(chain((first,), rows))
     return stats

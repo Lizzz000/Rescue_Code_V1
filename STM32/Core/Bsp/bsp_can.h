@@ -21,7 +21,8 @@ extern "C" {
 
 void can_filter_init(void);
 void bsp_can_init(void);
-uint8_t bsp_can_abort_pending(void);
+uint8_t bsp_can_batch_ready(void);
+void bsp_can_abort_pending(void);
 uint8_t canx_send_data(hcan_t *hcan, uint16_t id, uint8_t *data, uint32_t len);
 uint8_t canx_receive(hcan_t *hcan, uint16_t *rec_id, uint8_t *buf);
 void can1_rx_callback(uint32_t now_ms);

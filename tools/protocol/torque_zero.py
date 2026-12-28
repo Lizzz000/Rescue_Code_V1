@@ -27,7 +27,7 @@ def _quiet(group):
         return False
     # 三台电调都需回报失能。饱和或超过 ±10% 量程的可疑反馈不计作零偏。
     return all(r['valid'] and r['fresh'] and r['state'] == 0 and r['tmax_nm'] is not None
-               and r['set_rad_s'] == 0 and r['correction_rad_s'] == 0
+               and r['set_rad_s'] == 0 and r.get('tor_set_nm', r.get('correction_rad_s')) == 0
                and abs(r['torque_nm']) <= 0.10 * r['tmax_nm']
                and abs(r['vel_rad_s']) <= SPEED_LIMIT and abs(r['wheel_rate_rad_s']) <= SPEED_LIMIT
                for r in group)

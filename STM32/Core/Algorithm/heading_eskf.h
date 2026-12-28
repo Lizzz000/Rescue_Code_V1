@@ -7,13 +7,12 @@
 extern "C" {
 #endif
 
-/* 首次配置从未收到应答的禁用单板与运行中丢失反馈分开处理。 */
+/* 只有连续、有效的三轮静止反馈才允许学习残余零偏。 */
 typedef enum
 {
     WHEELS_UNCERTAIN,  /* 有运动、故障或反馈缺失，放弃当前静止窗口 */
     WHEELS_WAITING,    /* 等待下一组三轮回包 */
-    WHEELS_STOPPED,
-    WHEELS_ABSENT
+    WHEELS_STOPPED
 } WheelObservation;
 
 /* 平面姿态和残余角速度偏置。协方差按对称阵的上三角存储。 */
@@ -30,12 +29,6 @@ typedef struct
     uint32_t average_us;
     float angle_sum_rad;
     float stop_mean_square; /* 静止候选期间角速度均方值，单位 (rad/s)² */
-    uint32_t standalone_us;
-    uint32_t last_window_us;
-    uint32_t standalone_updates;
-    float start_temp_c, filtered_temp_c;
-    float slope_rad_s_c;
-    bool temp_initialized;
     bool initialized;
     bool tracking;
     bool fault;

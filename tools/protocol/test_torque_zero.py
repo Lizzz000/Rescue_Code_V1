@@ -17,13 +17,14 @@ else:
 
 
 def sample(i, mode=0, flags=4, gyro=1, state=0, age=1, stale=False, p=None, v=2048,
-           torque=None, scale_id=None, tmax=None, rate=0, target=0, correction=0):
+           torque=None, scale_id=None, tmax=None, rate=0, target=0, correction=0, tor_set=None):
     pack = zero.motor_capture.codec.pack_frame
     ms = (10 * i - 1000) & 0xffffffff
     scale_id = scale_id or i % 3 + 1
     wheels = struct.pack('<IH6i', ms, 3, 0, 0, 0, 0, rate, 0)
     body = struct.pack('<IiihhhhhHhBB', ms, 0, 0, 0, 0, 0, 0, gyro, 24000, 0, flags, 0)
-    raw = struct.pack('<IHBB', ms, 3, mode, scale_id)
+    tag = scale_id | (0x80 if tor_set is not None else 0)
+    raw = struct.pack('<IHBB', ms, 3, mode, tag)
     for motor, center in enumerate((2047, 2049, 2041), 1):
         code = center + (-1 if i % 2 else 1)
         pos = (65534 if i % 2 else 1) if p is None else p
@@ -33,7 +34,8 @@ def sample(i, mode=0, flags=4, gyro=1, state=0, age=1, stale=False, p=None, v=20
         count = (i + 192 - (stale and motor == 2)) & 255
         raw += struct.pack('>BH3sBB', status, pos, (v << 12 | code).to_bytes(3, 'big'), age, count)
     scale = (12.5, 100 * scale_id, scale_id if tmax is None else tmax)
-    command = struct.pack('<IH6h3f', ms, 3, 0, target, 0, 0, 0, correction, *scale)
+    extra = correction if tor_set is None else tor_set
+    command = struct.pack('<IH6h3f', ms, 3, 0, target, 0, 0, 0, extra, *scale)
     return pack(0x12, wheels) + pack(0x10, body) + pack(0x13, raw) + pack(0x14, command)
 
 
@@ -42,6 +44,15 @@ def trace(begin, end, **kwargs):
 
 
 class TorqueZeroTests(unittest.TestCase):
+    def test_mit_zero_matches_legacy_and_rejects_nonzero_feedforward(self):
+        self.assertEqual(zero.estimate(trace(0, 150)), zero.estimate(trace(0, 150, tor_set=0)))
+        with self.assertRaises(ValueError):
+            zero.estimate(trace(0, 120) + trace(120, 240, tor_set=0))
+        for code in (-1, 1):
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                zero.estimate(trace(0, 120, tor_set=0) + sample(120, tor_set=code)
+                              + trace(121, 240, tor_set=0))
+
     def test_independent_scales_wrap_and_settle(self):
         data = trace(-10, 0, mode=1, flags=5) + trace(0, 50, torque=2150) + trace(50, 150)
         result = zero.estimate(data)

@@ -35,13 +35,16 @@ void bsp_can_init(void)
     can_filter_init();
 }
 
-uint8_t bsp_can_abort_pending(void)
+uint8_t bsp_can_batch_ready(void)
 {
-    /* 只由主循环发送。一批三轮命令和回包应在 1 ms 内完成。 */
+    /* 主循环是唯一发送方。整组三帧有空位时才提交第一帧。 */
+    return HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 3U;
+}
+
+void bsp_can_abort_pending(void)
+{
     const uint32_t all = CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2;
-    if (!HAL_CAN_IsTxMessagePending(&hcan1, all)) {return 0U;}
-    HAL_CAN_AbortTxRequest(&hcan1, all);
-    return 1U;
+    if (HAL_CAN_IsTxMessagePending(&hcan1, all)) {(void)HAL_CAN_AbortTxRequest(&hcan1, all);}
 }
 
 uint8_t canx_send_data(hcan_t *hcan, uint16_t id, uint8_t *data, uint32_t len)

@@ -22,7 +22,6 @@ static float wrap(float a)
 
 static void cancel_stop(HeadingEskf *f)
 {
-    f->standalone_us = 0U;
     f->quiet_us = 0U;
     f->average_us = 0U;
     f->angle_sum_rad = 0.0f;
@@ -65,10 +64,10 @@ static bool observe_heading(HeadingEskf *f, const InsSample *imu)
 }
 
 /* H = [0 1]。将误差注入名义状态，同步修正相对航向基准。 */
-static void fuse_rate(HeadingEskf *f, float rate, float noise)
+static void fuse_rate(HeadingEskf *f, float rate)
 {
     const float residual = rate - f->bias_rad_s;
-    const float variance = f->p_bb + noise;
+    const float variance = f->p_bb + ZERO_RATE_VARIANCE;
     const float ky = f->p_yb / variance;
     const float kb = f->p_bb / variance;
     const float correction = ky * residual;
@@ -80,60 +79,10 @@ static void fuse_rate(HeadingEskf *f, float rate, float noise)
     f->p_bb *= 1.0f - kb;
 }
 
-/* 以启动零偏校准温度为参考。温度先低通，再按已学斜率补偿增量，
- * 不重复叠加已由零速观测吸收的偏置。只在单板模式使用，重启重新学习。 */
-static void compensate_temperature(HeadingEskf *f, float temp, float dt)
-{
-    if (!f->temp_initialized)
-    {
-        f->start_temp_c = f->filtered_temp_c = temp;
-        f->temp_initialized = true;
-        return;
-    }
-    const float change = (temp - f->filtered_temp_c) * dt / (0.5f + dt);
-    f->filtered_temp_c += change;
-    const float bias = f->bias_rad_s + change * f->slope_rad_s_c;
-    if (fabsf(bias) <= INS_STILL_MEAN_RAD_S) {f->bias_rad_s = bias;}
-}
-
-static void observe_standalone(HeadingEskf *f, const InsSample *imu, uint32_t us)
-{
-    if (imu->predicted || !(imu->temp_c >= -40.0f && imu->temp_c <= 85.0f))
-    {
-        cancel_stop(f);
-        return;
-    }
-    compensate_temperature(f, imu->temp_c, us * 1.0e-6f);
-    if (f->standalone_us < INS_STILL_US + INS_STALE_MS * 1000U) {f->standalone_us += us;}
-    /* 等满一整个单板窗口，最多消费一次。拒绝跨模式、过期和慢转窗口。 */
-    const uint32_t age = imu->time_us - imu->still_end_us;
-    if (!imu->still_valid || age >= INS_STALE_MS * 1000U ||
-        f->standalone_us < INS_STILL_US + age || f->last_window_us == imu->still_end_us ||
-        !(fabsf(imu->still_rate_rad_s) <= INS_STILL_MEAN_RAD_S)) {return;}
-    f->last_window_us = imu->still_end_us;
-    ++f->standalone_updates;
-    /* 500 ms 均值，按相关噪声保守取 0.6 mrad/s 标准差。 */
-    fuse_rate(f, imu->still_rate_rad_s, 3.6e-7f);
-    const float delta = f->filtered_temp_c - f->start_temp_c;
-    if (fabsf(delta) >= 2.0f)
-    {
-        const float slope = f->bias_rad_s / delta;
-        /* 拒绝不合理的斜率，避免将一次扰动外推至整个温区。 */
-        if (fabsf(slope) <= 0.0003f) {f->slope_rad_s_c += 0.1f * (slope - f->slope_rad_s_c);}
-    }
-}
-
 /* 轮速量化和全向轮侧滑使运动时的转角不可靠。只用连续静止时的零角速
  * 约束更新残余偏置，按有效时间平均，不能用缓存的同一组 CAN 回包续期。 */
 static void observe_stop(HeadingEskf *f, const InsSample *imu, WheelObservation wheels, uint32_t us)
 {
-    if (wheels == WHEELS_ABSENT)
-    {
-        if (f->quiet_us) {cancel_stop(f);}
-        observe_standalone(f, imu, us);
-        return;
-    }
-    f->standalone_us = 0U;
     const float omega = imu->yaw_rate_rad_s;
     if (wheels == WHEELS_UNCERTAIN || imu->predicted || fabsf(omega) >= STOP_PEAK_RAD_S)
     {
@@ -171,7 +120,7 @@ static void observe_stop(HeadingEskf *f, const InsSample *imu, WheelObservation 
 
     const float rate = f->angle_sum_rad / (f->average_us * 1.0e-6f);
     if (fabsf(rate) > INS_BIAS_LIMIT_RAD_S) {cancel_stop(f); return;}
-    fuse_rate(f, rate, ZERO_RATE_VARIANCE);
+    fuse_rate(f, rate);
     f->angle_sum_rad = 0.0f;
     f->average_us = 0U;
 }

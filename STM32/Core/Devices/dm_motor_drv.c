@@ -159,11 +159,11 @@ void clear_err(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
     canx_send_data(hcan, id, data, 8);
 }
 
-void mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
-              float pos, float vel, float kp, float kd, float tor)
+uint8_t mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
+                 float pos, float vel, float kp, float kd, float tor)
 {
-    if (!motor || !isfinite(pos) || !isfinite(vel) || !isfinite(kp) || !isfinite(kd) ||
-        !isfinite(tor)) {return;}
+    if (!hcan || !motor || !isfinite(pos) || !isfinite(vel) || !isfinite(kp) ||
+        !isfinite(kd) || !isfinite(tor)) {return 1U;}
     uint8_t data[8];
     uint16_t id = (uint16_t)(motor_id + MIT_MODE);
     const float pmax = dm_safe_limit(motor->tmp.PMAX, DM_H3510_PMAX);
@@ -185,7 +185,7 @@ void mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
     data[6] = (uint8_t)(((kd_tmp & 0x0F) << 4) | (tor_tmp >> 8));
     data[7] = (uint8_t)(tor_tmp & 0xFF);
 
-    canx_send_data(hcan, id, data, 8);
+    return canx_send_data(hcan, id, data, 8);
 }
 
 void pos_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel)

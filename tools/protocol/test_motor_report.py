@@ -11,18 +11,20 @@ else:
 
 
 def batch(i, *, mode=1, states=(1, 1, 1), targets=(500, -1000, 1500), p=100, v=2106,
-          age=1, count=None, start=100, enabled=True):
+          age=1, count=None, start=100, enabled=True, tor_set=None):
     pack = report.mc.codec.pack_frame
     stamp = (start + i * 10) & 0xffffffff
     # 0x12 故意保持常量，不能拿它代替原始 p_int 解绕或速度积分。
     wheels = struct.pack('<IH6i', stamp, i, 100, 200, 300, 1, 2, 3)
     body = struct.pack('<I22xBB', stamp, 5 if mode == 1 and enabled else 4, 0)
-    feedback = struct.pack('<IHBB', stamp, i, mode, i % 3 + 1)
+    tag = (i % 3 + 1) | (0x80 if tor_set is not None else 0)
+    feedback = struct.pack('<IHBB', stamp, i, mode, tag)
     for can, state in enumerate(states, 1):
         vt = ((v << 12) | 1365).to_bytes(3, 'big')
         feedback += struct.pack('>BH3sBB', state << 4 | can, p & 65535, vt, age,
                                 i if count is None else count)
-    settings = struct.pack('<IH6h3f', stamp, i, *targets, 0, 0, 0, 12.5, 40, 1)
+    extra = tor_set if tor_set is not None else (1, 2, 3)
+    settings = struct.pack('<IH6h3f', stamp, i, *targets, *extra, 12.5, 40, 1)
     return pack(0x12, wheels) + pack(0x10, body) + pack(0x13, feedback) + pack(0x14, settings)
 
 
@@ -31,6 +33,19 @@ def off(i, **kwargs):
 
 
 class MotorReportTests(unittest.TestCase):
+    def test_mit_feedforward_distinct_from_legacy_and_feedback(self):
+        data = (batch(0) + batch(1, tor_set=(-5000, 3, -10)) + batch(2, tor_set=(1000, -4, 10))
+                + off(3, tor_set=(0, 0, 0)) + off(4, tor_set=(0, 0, 0)))
+        legacy, mit = report.build_report(data, 3)['segments']
+        self.assertNotIn('tor_set_mean_nm', legacy['motors'][0]['runs'][0])
+        self.assertNotIn('tor_set_peak_nm', legacy['motors'][0]['runs'][0])
+        for motor, peak, mean in zip(mit['motors'], (-0.05, -0.00004, -0.0001), (-0.02, -0.000005, 0)):
+            run = motor['runs'][0]
+            self.assertAlmostEqual(run['tor_set_peak_nm'], peak)
+            self.assertAlmostEqual(run['tor_set_mean_nm'], mean)
+            self.assertAlmostEqual(run['torque_mean_nm'], -1 / 3)
+            self.assertEqual(motor['releases'][0]['window']['tor_set_peak_nm'], 0)
+
     def test_low_speed_sign_wrap_and_sample_time(self):
         start = 0xfffffff8
         data = (batch(0, p=65534, v=0, start=start) + batch(1, p=1, v=4095, age=3, start=start)
@@ -104,10 +119,12 @@ class MotorReportTests(unittest.TestCase):
         baseline = dict(motors=[
             dict(can_id=i, wheel=wheel, pmax_rad=12.5, vmax_rad_s=40, tmax_nm=1, median_code=2046+i)
             for i, (wheel, _) in enumerate(report.mc.WHEELS, 1)][::-1])
-        data = batch(0) + batch(1) + off(2) + off(3)
+        data = batch(0, tor_set=(1, 2, 3)) + batch(1, tor_set=(1, 2, 3))
+        data += off(2, tor_set=(0, 0, 0)) + off(3, tor_set=(0, 0, 0))
         result = report.build_report(data, low_speed=3, baseline=baseline)
         self.assertEqual(result['baseline_codes_by_can'], {'1': 2047, '2': 2048, '3': 2049})
         for motor in result['segments'][0]['motors']:
+            self.assertAlmostEqual(motor['runs'][0]['tor_set_mean_nm'], motor['can_id'] * 1e-5)
             for metrics in (motor['runs'][0], motor['releases'][0]['window']):
                 self.assertAlmostEqual(metrics['torque_mean_nm'], -1 / 3)
                 expected = (1365 - 2046 - motor['can_id']) * 2 / 4095
