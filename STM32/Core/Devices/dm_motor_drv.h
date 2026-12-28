@@ -163,6 +163,8 @@ typedef struct
     float dir;
     float p_m;
     float x_out;
+    uint32_t last_reg_ack_ms;
+    uint8_t last_reg_ack[8];
 } esc_inf_t;
 
 /* 电机回传信息结构体 */
@@ -231,10 +233,12 @@ void psi_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel, float cur);
 void save_pos_zero(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
 void clear_err(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id);
 
-void read_motor_data(uint16_t id, uint8_t rid);
+/* 返回 0 只表示成功提交 CAN 报文，寄存器操作仍须收到匹配的应答。 */
+uint8_t read_motor_data(uint16_t id, uint8_t rid);
 uint8_t read_motor_ctrl_fbdata(uint16_t id);
-void write_motor_data(uint16_t id, uint8_t rid, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3);
-void save_motor_data(uint16_t id, uint8_t rid);
+uint8_t write_motor_data(uint16_t id, uint8_t rid, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3);
+/* H3510 失能时一次保存全部寄存器，兼容参数 rid 不选择保存范围。 */
+uint8_t save_motor_data(uint16_t id, uint8_t rid);
 
 /* Hook called by read/write/save_motor_data so dm_motor_ctrl disambiguates MST_ID acks */
 void dm_motor_mark_reg_pending(uint16_t id, uint8_t cmd, uint8_t rid);

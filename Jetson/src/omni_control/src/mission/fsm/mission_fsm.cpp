@@ -12,6 +12,16 @@ OmniMissionStateMachine::OmniMissionStateMachine(MissionConfig cfg)
 {
 }
 
+void OmniMissionStateMachine::resetVisionConfirmation(std::uint32_t detections_seq)
+{
+  // 同一控制周期内可能已经收到故障后的正常帧，仍需隔开前后两次会话的投票。
+  delivery_.align_confirm_count = 0U;
+  roi_confirmation_.reset(detections_seq);
+  if (delivery_.release_step == ReleaseStep::OpenGripper && gripper_.attempts == 0U) {
+    delivery_.release_step = ReleaseStep::VisualApproach;
+  }
+}
+
 void OmniMissionStateMachine::latchFault(MissionOutput & out, const char * why)
 {
   fault_.software_fault = why;
@@ -296,17 +306,17 @@ MissionOutput OmniMissionStateMachine::step(const MissionInput & in)
   }
   // 空闲和暂停时没有需要恢复的任务，不能因清故障而自动出发。
   if (state_ == MissionState::Idle) {
-    if (fault_.paused) {out.desired_drive_mode = 0U;}
+    out.desired_drive_mode = 0U;
     out.desired_vision_task = in.active_vision_task.empty() ?
       std::string("seg") : in.active_vision_task;
     if (fault) {
-      out.desired_drive_mode = 0U;
       out.request_clear_watchdog = in.watchdog_latched;
       out.detail = fault_detail;
     }
     return out;
   }
   if (!online && !fault && state_ == MissionState::StartupPrep) {
+    out.desired_drive_mode = 0U;
     out.desired_vision_task = "seg";
     out.detail = "waiting_for_telemetry";
     return out;
@@ -401,11 +411,13 @@ void OmniMissionStateMachine::recoverFault(const MissionInput & in, MissionOutpu
       fault_.fault_healthy_since_s = in.now_s;
     }
     const bool hold_done = (in.now_s - fault_.fault_healthy_since_s) >= cfg_.fault_clear_hold_s;
-    const bool needs_clear = !fault_.software_fault.empty() && cfg_.operator_clear_required;
+    const bool needs_clear = fault_.startup_rejected ||
+      (!fault_.software_fault.empty() && cfg_.operator_clear_required);
     const bool may_leave = needs_clear ? (fault_.clear_fault_requested && hold_done) :
       (fault_.clear_fault_requested || hold_done);
     if (may_leave) {
       fault_.clear_fault_requested = false;
+      fault_.startup_rejected = false;
       fault_.software_fault.clear();
       fault_.fault_healthy_since_s = -1.0;
       out.desired_drive_mode = 2U;
@@ -419,6 +431,7 @@ void OmniMissionStateMachine::recoverFault(const MissionInput & in, MissionOutpu
         enterState(MissionState::SearchAndServoCargo, in.now_s);
       } else {
         enterState(MissionState::StartupPrep, in.now_s);
+        out.desired_drive_mode = 0U;
       }
       if (fault_.paused) {
         handleControl(MissionControlCmd::Pause, in.now_s);

@@ -1,11 +1,13 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
-from calibrate import CHECK, FIT, Recorder, STOP
+from calibrate import CHECK, FIT, Recorder, STOP, write_header
 from geometry import GroundCamera, header, matrix, measure, solve, verify
 
 
@@ -26,6 +28,56 @@ def run_data(commands):
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_half_gray_matches_bgr_even_with_padding(self):
+        rec = Recorder.__new__(Recorder)
+        rec.camera = SimpleNamespace(size=(8, 6))
+        rec.frames, rec.start_time = [], 0.
+        bgr = np.random.default_rng(9).integers(0, 256, (6, 8, 3), np.uint8)
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)),
+                              width=8, height=6, encoding='bgr8', step=24, data=bgr.tobytes())
+        rec.image(msg)
+        gray = cv2.cvtColor(cv2.resize(bgr, (4, 3), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        msg.header.stamp.sec = 2
+        msg.width, msg.height, msg.encoding, msg.step = 4, 3, 'mono8', 6
+        msg.data = np.pad(gray, ((0, 0), (0, 2)), constant_values=255).tobytes()
+        rec.image(msg)
+        self.assertEqual(len(rec.frames), 2)
+        np.testing.assert_array_equal(rec.frames[0][1], rec.frames[1][1])
+        msg.header.stamp.sec = 1
+        rec.image(msg)
+        self.assertEqual(len(rec.frames), 2)
+        msg.header.stamp.sec = 2
+        for ns in (0, 20_000_000, 120_000_000):
+            msg.header.stamp.nanosec = ns
+            rec.image(msg)
+        self.assertEqual(len(rec.frames), 4)
+
+    def test_camera_cold_start_and_timeout_stay_disabled(self):
+        recorder = Mock()
+        recorder.frames = []
+        recorder.collect.side_effect = lambda _: recorder.frames.append((2., None))
+        with patch('calibrate.monotonic', side_effect=[0., 2.]):
+            Recorder.wait_for_image(recorder)
+        recorder.collect.assert_called_once_with(.05)
+        recorder.frames.clear()
+        with patch('calibrate.monotonic', side_effect=[0., 5.]):
+            with self.assertRaisesRegex(RuntimeError, '等待标定图像超时'):
+                Recorder.wait_for_image(recorder)
+        recorder.publish.assert_not_called()
+        recorder.switch.assert_not_called()
+
+    def test_header_replaced_only_on_success(self):
+        with TemporaryDirectory() as directory:
+            dest = Path(directory) / 'chassis_calibration.h'
+            dest.write_text('previous', encoding='utf-8')
+            with patch('calibrate.header', side_effect=ValueError('invalid fit')):
+                with self.assertRaises(ValueError):
+                    write_header(dest, GEOMETRY)
+            self.assertEqual(dest.read_text(encoding='utf-8'), 'previous')
+            write_header(dest, GEOMETRY)
+            self.assertEqual(dest.read_text(encoding='utf-8'), header(GEOMETRY))
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
     def test_asymmetric_wheels_and_independent_retest(self):
         fitted = solve(run_data(FIT))
         np.testing.assert_allclose(fitted, GEOMETRY)
@@ -157,6 +209,12 @@ class CalibrationTests(unittest.TestCase):
         recorder.publish.assert_called_once_with(STOP)
         recorder.node.get_logger().warning.assert_called_once()
         self.assertEqual(recorder.switch.call_args.args, (recorder.mode.MODE_DISABLED,))
+        recorder.switch.side_effect = None
+        recorder.publish.side_effect = RuntimeError('零速发送失败')
+        with self.assertRaises(KeyboardInterrupt):
+            Recorder.calibrate(recorder)
+        self.assertEqual(recorder.switch.call_args.args, (recorder.mode.MODE_DISABLED,))
+        self.assertEqual(recorder.switch.call_count, 6)
 
 
 if __name__ == '__main__':

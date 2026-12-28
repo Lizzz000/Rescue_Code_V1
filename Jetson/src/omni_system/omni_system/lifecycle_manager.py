@@ -317,11 +317,11 @@ class LifecycleManagerNode(Node):
         self._status_pub.publish(msg)
 
     def _on_boot_tick(self) -> None:
-        if self._boot_done:
+        if self._boot_done or not self._lock.acquire(blocking=False):
             return
-        self._boot_done = True
-        self._boot_timer.cancel()
-        with self._lock:
+        try:
+            self._boot_done = True
+            self._boot_timer.cancel()
             if self._autostart and not self._stopping.is_set():
                 ok, msg = self.coordinator.bring_up(
                     self._call_change_state, self._call_get_state)
@@ -330,6 +330,8 @@ class LifecycleManagerNode(Node):
                 elif not self._stopping.is_set():
                     self.get_logger().error(f'Lifecycle autostart failed: {msg}')
             self._publish_summary()
+        finally:
+            self._lock.release()
 
     def _on_poll_tick(self) -> None:
         if not self._lock.acquire(blocking=False):
@@ -356,7 +358,12 @@ class LifecycleManagerNode(Node):
 
     def _on_control(self, req, res):
         target = str(req.target_node).strip()
-        with self._lock:
+        # 并发请求不能占满执行器，生命周期服务应答和启动器心跳也依赖它。
+        if not self._lock.acquire(blocking=False):
+            res.accepted = False
+            res.message = 'lifecycle busy, check status before retrying'
+            return res
+        try:
             try:
                 if self._stopping.is_set():
                     ok, msg = False, 'shutdown in progress'
@@ -367,6 +374,10 @@ class LifecycleManagerNode(Node):
                     ok, msg = self.coordinator.bring_down(
                         self._call_change_state, self._call_get_state,
                         target_node=target, cleanup=False)
+                    # 启动定时器前收到的有效停用命令不得随后被自动激活覆盖。
+                    if ok and not self._boot_done:
+                        self._boot_done = True
+                        self._boot_timer.cancel()
                 elif req.command == LifecycleControl.Request.CMD_RESET:
                     ok, msg = self.coordinator.reset(
                         self._call_change_state, self._call_get_state, target_node=target)
@@ -377,6 +388,8 @@ class LifecycleManagerNode(Node):
             res.accepted = bool(ok)
             res.message = str(msg)
             self._publish_summary()
+        finally:
+            self._lock.release()
         return res
 
     def shutdown_managed(self) -> None:

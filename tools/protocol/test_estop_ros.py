@@ -1,4 +1,5 @@
-"""用虚拟串口和真实 Jazzy 节点验证人工急停、自动请求和恢复顺序。"""
+"""用虚拟串口和真实 Jazzy 节点验证急停及恢复，--no-gripper 复现无夹爪板卡。"""
+import argparse
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -36,6 +37,9 @@ def stop(process):
 def main():
     if not __debug__:
         raise RuntimeError('run without -O to enable regression assertions')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--no-gripper', action='store_true')
+    opts = parser.parse_args()
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
     prefix = f'/estop_test_{os.getpid()}'
     # 所有执行器和任务入口都使用测试专属名称，避免命中同域的其他节点。
@@ -54,8 +58,11 @@ def main():
     binaries = Path(get_package_prefix('omni_control')) / 'lib/omni_control'
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        mock_cmd = [sys.executable, str(ROOT / 'tools/protocol/mock_stm32_chassis.py')]
+        if opts.no_gripper:
+            mock_cmd.append('--no-gripper')
         mock = subprocess.Popen(
-            [sys.executable, str(ROOT / 'tools/protocol/mock_stm32_chassis.py')],
+            mock_cmd,
             stdout=subprocess.PIPE, text=True)
         stack.callback(stop, mock)
         with selectors.DefaultSelector() as ready:
@@ -100,7 +107,31 @@ def main():
             answer = call(f'/{name}/change_state', ChangeState, transition=Transition(id=transition_id))
             assert answer.success, (name, transition_id)
 
-        wait_for(lambda: telemetry and telemetry[-1].link_online and status and status[-1].state != 0)
+        def moving():
+            return (telemetry and telemetry[-1].link_online and telemetry[-1].wheels_valid
+                    and telemetry[-1].drive_mode == ChassisTelemetry.MODE_AUTO
+                    and telemetry[-1].stm32_enabled
+                    and telemetry[-1].active_source == ChassisTelemetry.SOURCE_AUTONOMY
+                    and status and status[-1].state == MissionStatus.STATE_TRANSIT_TO_PILE)
+
+        if opts.no_gripper:
+            wait_for(lambda: status and status[-1].state == MissionStatus.STATE_FAULT_RECOVERY
+                     and status[-1].detail == 'startup_gripper_failed')
+            # 观察超过正常自动恢复时间，确认不会反复尝试夹爪和使能底盘。
+            now = time.monotonic()
+            wait_for(lambda: time.monotonic() - now >= 1.2)
+            assert telemetry and not any(t.stm32_enabled for t in telemetry)
+            assert telemetry[-1].drive_mode == ChassisTelemetry.MODE_DISABLED
+            rejected = {t.last_gripper_req_id for t in telemetry if
+                        t.last_gripper_ack_status == ChassisTelemetry.GRIPPER_REJECTED}
+            assert len(rejected) == 2, rejected
+            assert status[-1].state == MissionStatus.STATE_FAULT_RECOVERY
+            assert status[-1].detail == 'startup_gripper_failed'
+            assert not call('/mission/control', MissionControl, command=MissionControl.Request.CMD_START).accepted
+            print('ROS no-gripper PASSED: two rejections, no wheel enable')
+            return
+
+        wait_for(moving)
         assert call('/chassis/set_drive_mode', SetDriveMode, mode=3).accepted
         wait_for(lambda: telemetry[-1].drive_mode == 3 and status[-1].detail == 'operator_override')
         for desired in (0, 2):
@@ -111,12 +142,16 @@ def main():
         until = time.monotonic() + 0.7
         wait_for(lambda: time.monotonic() >= until)
         assert len(telemetry) > start and all(t.drive_mode == 3 for t in telemetry[start:])
+        # 模式只反映上位机请求，轮帧序号持续更新才能确认急停命令到达了虚拟 C 板。
+        braked = [t for t in telemetry[start:] if t.wheels_valid and not t.stm32_enabled]
+        assert len({t.command_seq for t in braked}) >= 2, 'no new paired wheel feedback during ESTOP'
+        assert braked[-1].vx_mps == braked[-1].vy_mps == braked[-1].wz_rad_s == 0.0
         # 同一节点重新配置后，原会话的人工急停仍须生效。
         for action in (Transition.TRANSITION_DEACTIVATE, Transition.TRANSITION_CLEANUP,
                        Transition.TRANSITION_CONFIGURE, Transition.TRANSITION_ACTIVATE):
             transition('chassis_node', action)
         telemetry.clear()
-        wait_for(lambda: telemetry and telemetry[-1].link_online)
+        wait_for(lambda: telemetry and telemetry[-1].link_online and telemetry[-1].wheels_valid)
         assert telemetry[-1].drive_mode == 3 and telemetry[-1].operator_override
         assert call('/chassis/clear_estop', Trigger).success
         wait_for(lambda: telemetry[-1].drive_mode == 0 and telemetry[-1].operator_override)
@@ -126,7 +161,7 @@ def main():
         wait_for(lambda: not telemetry[-1].operator_override and status[-1].detail != 'operator_override')
         assert status[-1].state == MissionStatus.STATE_IDLE
         assert call('/mission/control', MissionControl, command=1).accepted
-        wait_for(lambda: status[-1].state != MissionStatus.STATE_IDLE)
+        wait_for(moving)
         # 外部遥控也可能在 AUTO 抢占速度。即使租约失效，自动流程仍需 START 才能继续。
         wait_for(lambda: teleop.get_subscription_count() > 0)
         manual = Twist()
@@ -140,7 +175,10 @@ def main():
                  and status[-1].detail != 'operator_override')
         assert status[-1].state == MissionStatus.STATE_IDLE
         assert call('/mission/control', MissionControl, command=1).accepted
-        wait_for(lambda: status[-1].state != MissionStatus.STATE_IDLE)
+        wait_for(moving)
+        assert call('/mission/control', MissionControl, command=MissionControl.Request.CMD_RESET).accepted
+        wait_for(lambda: status[-1].state == MissionStatus.STATE_IDLE and
+                 telemetry[-1].drive_mode == ChassisTelemetry.MODE_DISABLED and not telemetry[-1].stm32_enabled)
         for name in ('mission_node', 'chassis_node'):
             transition(name, Transition.TRANSITION_DEACTIVATE)
             if name == 'mission_node':

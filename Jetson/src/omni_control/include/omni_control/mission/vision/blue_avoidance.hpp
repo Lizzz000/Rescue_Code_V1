@@ -15,6 +15,7 @@ namespace omni_control_mission
 struct BlueDetour
 {
   bool active{false};
+  bool blocked{false};
   Pose2D side_step{};
   Pose2D pass{};
 };
@@ -155,6 +156,10 @@ inline BlueDetour planBlueDetour(
     (chosen.inside == alt.inside && alt.conflicts < chosen.conflicts))
   {
     chosen = alt;
+  }
+  if (!chosen.inside || chosen.conflicts != 0U) {
+    plan.blocked = true;
+    return plan;
   }
   plan.active = true;
   plan.side_step = chosen.step;

@@ -115,12 +115,16 @@ void testBlueDetourPlan()
   const auto beyond = planBlueDetour(
     camera, {bodyBox("1", 1.4, 0.0)}, "1", 0.25, robot, 1.0, 0.0, 0.0, 0.25, 1.2);
   assert(!beyond.active);
-  // 沿 +Y 行进，横移中途有障碍，另一侧没有。两侧都越界时也选冲突较少的一侧。
+  // 沿 +Y 行进，横移中途有障碍，另一侧没有。两侧都越界时禁止生成可执行路径。
   const std::vector<NormDetection> middle{bodyBox("1", -0.03, 0.5), bodyBox("1", 0.11, -0.05)};
   for (double extent : {1.2, 0.15}) {
     const auto around = planBlueDetour(camera, middle, "1", 0.25, robot,
       0.0, 1.0, 0.0, 0.25, 1.2, extent);
-    assert(around.active && near(around.side_step.x_m, -0.28));
+    if (extent < 1.0) {
+      assert(!around.active && around.blocked);
+    } else {
+      assert(around.active && !around.blocked && near(around.side_step.x_m, -0.28));
+    }
   }
 }
 
@@ -989,6 +993,18 @@ void testBlueAvoidanceOnCalibratedApproach()
     in.now_s += 1.0;
   }
   in.raw_detections_fresh = true;
+  // 两侧通道均被挡住时，即使某一侧冲突更少也不能执行。下一帧恢复后重新规划。
+  place(sim, -0.30, -0.155, kPi);
+  writeRaw(in, sim);
+  in.raw_detections = {
+    bodyBox("1", 0.30, 0.0), bodyBox("1", 0.36, 0.24), bodyBox("1", 0.36, -0.24)};
+  const auto blocked = fsm.step(in);
+  assert(blocked.publish_twist && blocked.detail == "blue_path_blocked");
+  assert(!blocked.twist.vx && !blocked.twist.vy && !blocked.twist.wz);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+  place(sim, -0.30, -0.02, kPi);
+  writeRaw(in, sim);
+  nextDetectionFrame(in);
   in.raw_detections = {bodyBox("1", 0.45, 0.06)};
   const auto first = fsm.step(in);
   assert(fsm.state() == MissionState::NavToSafeZone);
@@ -1020,13 +1036,21 @@ void testBlueAvoidanceOnCalibratedApproach()
 
   // 切任务后没有收到新帧，等待时间再长也不能拿之前的半区做确认。
   in.active_vision_task = "field";
+  in.field_frame_fresh = false;
   in.now_s += 1.0;
   const auto stale = fsm.step(in);
   assert(stale.detail == "field_wait_timeout");
   assert(fsm.state() == MissionState::NavToSafeZone);
   assert(near(stale.twist.vx, 0.0) && near(stale.twist.vy, 0.0));
 
-  in.now_s += 0.36;
+  in.now_s += 0.18;
+  const auto disconnected = fsm.step(in);
+  assert(disconnected.detail == "waiting_for_field" && disconnected.publish_twist);
+  assert(!disconnected.twist.vx && !disconnected.twist.vy && !disconnected.twist.wz);
+  in.now_s += 0.18;
+  ++in.field_seq;
+  in.field_frame_fresh = true;
+  in.left_valid = in.right_valid = in.whole_valid = false;
   assert(fsm.step(in).twist.vx < 0.0);
   in.now_s += 0.36;
   in.active_vision_task = "seg";
@@ -1553,10 +1577,37 @@ void testSafeZoneFullScan()
     }
     const auto scan = fsm.step(in);
     assert(scan.detail == "seek_safe_zone_full" && scan.twist.wz != 0.0);
+    in.field_frame_fresh = false;
+    in.now_s += 0.5;
+    const auto stale = fsm.step(in);
+    assert(stale.detail == "waiting_for_field" && stale.publish_twist);
+    assert(!stale.twist.vx && !stale.twist.vy && !stale.twist.wz);
+    in.field_frame_fresh = true;
+    ++in.field_seq;
     in.raw_robot_pose.yaw_rad = 0.0;
     assert(fsm.step(in).twist.wz == scan.twist.wz);
     confirmHalf(fsm, in, cfg);
   }
+}
+
+void testReleaseInterruptedBeforeOpening()
+{
+  const auto cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  Sim sim;
+  bootToSearch(fsm, in);
+  loadUntilVisualApproach(fsm, in, sim, cfg, greenBlocks(1));
+  confirmRelease(fsm, in, cfg);
+  in.field_frame_fresh = false;
+  const auto stale = fsm.step(in);
+  assert(!stale.request_gripper_open && !stale.twist.vx && fsm.holdingCargo());
+  in.field_frame_fresh = true;
+  ++in.field_seq;
+  assert(!fsm.step(in).request_gripper_open);
+  ++in.field_seq;
+  assert(!fsm.step(in).request_gripper_open);
+  assert(fsm.step(in).request_gripper_open);
 }
 
 void testPostDropClearance()
@@ -1603,6 +1654,7 @@ void testPostDropClearance()
 
 void runDeliveryTests()
 {
+  testReleaseInterruptedBeforeOpening();
   testSafeZoneFullScan();
   testPostDropClearance();
   testFeedbackDriftRecovery();

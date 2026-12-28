@@ -124,7 +124,8 @@ class OmniConsoleNode(Node):
         self.get_logger().warn(message)
         self.web.update_telemetry({'last_action_error': message})
 
-    def _attach_result_logger(self, future, label: str, *, release_teleop: bool = False) -> None:
+    def _attach_result_logger(self, future, label: str, *, release_teleop: bool = False,
+                              mode_request: int | None = None) -> None:
         def _done(fut) -> None:
             try:
                 res = fut.result()
@@ -141,6 +142,8 @@ class OmniConsoleNode(Node):
             else:
                 if release_teleop:
                     self.teleop.release(time.monotonic())
+                if mode_request is not None:
+                    self.web.mode_accepted(mode_request)
                 self.web.update_telemetry({'last_action_error': ''})
         future.add_done_callback(_done)
 
@@ -151,13 +154,32 @@ class OmniConsoleNode(Node):
         ):
             self.teleop.release(time.monotonic())
         self._last_drive_mode = msg.drive_mode
+        online = bool(msg.link_online)
+        wheels = online and bool(msg.wheels_valid)
         self.web.update_telemetry({
-            'link_online': bool(msg.link_online),
-            'imu_ready': bool(msg.imu_ready),
+            'link_online': online,
+            # DDS 可能先发现遥测话题，稍后才发现切换模式的服务。
+            'drive_mode_ready': online and self.mode_client.service_is_ready(),
+            'stm32_stamp_ms': int(msg.stm32_stamp_ms),
+            'imu_ready': online and bool(msg.imu_ready),
+            'stm32_enabled': online and bool(msg.stm32_enabled),
+            'wheels_valid': wheels,
+            'command_seq': int(msg.command_seq) if wheels else None,
+            'operator_override': bool(msg.operator_override),
+            'vx_mps': float(msg.vx_mps),
+            'vy_mps': float(msg.vy_mps),
+            'wz_rad_s': float(msg.wz_rad_s),
+            'gyro_z_rad_s': float(msg.gyro_z_rad_s),
+            'baudrate': int(msg.baudrate),
+            'rx_frames': int(msg.rx_frames),
+            'tx_frames': int(msg.tx_frames),
             'last_error': str(msg.last_error),
             'crc_errors': int(msg.crc_errors),
             'battery_v': round(float(msg.battery_v), 2),
             'gripper_pos_deg': round(float(msg.gripper_pos_deg), 1),
+            'gripper_state': int(msg.gripper_state),
+            'last_gripper_req_id': int(msg.last_gripper_req_id),
+            'last_gripper_ack_status': int(msg.last_gripper_ack_status),
             'watchdog_latched': bool(msg.watchdog_latched),
             'motor_fault': bool(msg.motor_fault),
             'drive_mode': int(msg.drive_mode),
@@ -233,7 +255,7 @@ class OmniConsoleNode(Node):
             self.destroy_subscription(self._preview_sub)
             self._preview_sub = None
 
-    def _call_drive_mode(self, mode: int) -> None:
+    def _call_drive_mode(self, mode: int, request_id: int | None = None) -> None:
         if mode == DriveMode.ESTOP:
             self.teleop.release(time.monotonic())
         if SetDriveMode is None or not self.mode_client.service_is_ready():
@@ -243,6 +265,7 @@ class OmniConsoleNode(Node):
         req.mode = int(mode)
         self._attach_result_logger(
             self.mode_client.call_async(req), 'drive_mode',
+            mode_request=request_id,
             release_teleop=mode in (DriveMode.AUTO, DriveMode.DISABLED, DriveMode.ESTOP))
 
     def _call_gripper(self, action: int, target_deg: float) -> None:
@@ -262,13 +285,13 @@ class OmniConsoleNode(Node):
         self._attach_result_logger(
             self.clear_wd_client.call_async(Trigger.Request()), 'clear_watchdog')
 
-    def _call_clear_estop(self) -> None:
+    def _call_clear_estop(self, request_id: int) -> None:
         self.teleop.release(time.monotonic())
         if Trigger is None or not self.clear_estop_client.service_is_ready():
             self._report_action_error('clear_estop service unavailable')
             return
         self._attach_result_logger(
-            self.clear_estop_client.call_async(Trigger.Request()), 'clear_estop')
+            self.clear_estop_client.call_async(Trigger.Request()), 'clear_estop', mode_request=request_id)
 
     def _call_mission(self, command: int) -> None:
         if MissionControl is None or not self.mission_client.service_is_ready():
@@ -291,14 +314,14 @@ class OmniConsoleNode(Node):
         for kind, payload in self.web.poll_actions():
             try:
                 if kind == 'drive_mode':
-                    self._call_drive_mode(payload)
+                    self._call_drive_mode(*payload)
                 elif kind == 'gripper':
                     action, target_deg = payload
                     self._call_gripper(action, target_deg)
                 elif kind == 'clear_watchdog':
                     self._call_clear_wd()
                 elif kind == 'clear_estop':
-                    self._call_clear_estop()
+                    self._call_clear_estop(payload)
                 elif kind == 'mission':
                     self._call_mission(payload)
                 elif kind == 'lifecycle':

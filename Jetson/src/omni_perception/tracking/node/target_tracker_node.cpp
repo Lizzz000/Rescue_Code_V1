@@ -58,8 +58,10 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_activate(
   if (ret != CallbackReturn::SUCCESS) {
     return ret;
   }
+  const auto cutoff = now();
+  frame_gate_.clear(cutoff.nanoseconds());
   active_ = true;
-  clearOutputs(now());
+  clearOutputs(cutoff);
   timeout_timer_ = create_wall_timer(
     std::chrono::milliseconds(100),
     [this] {checkTimeout();});
@@ -74,7 +76,6 @@ TargetTrackerNode::CallbackReturn TargetTrackerNode::on_deactivate(
   clearOutputs(now());
   active_ = false;
   last_header_ = std_msgs::msg::Header();
-  frame_gate_.clear(0);
   RCLCPP_INFO(get_logger(), "target_tracker_node deactivated");
   return rclcpp_lifecycle::LifecycleNode::on_deactivate(state);
 }

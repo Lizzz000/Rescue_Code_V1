@@ -142,11 +142,12 @@ def _launch_setup(context, *args, **kwargs):
     composable_nodes = []
     active_managed = []
 
-    def add_managed_process(process_type, **kwargs):
+    def add_managed_process(process_type, *, vision_teardown=False, **kwargs):
         # 终端和 launch 都可能发 SIGINT。保留生命周期服务，等管理器完成逆序清理。
+        # 独立视觉进程释放相机和推理资源较慢。含底盘的容器沿用短超时。
         process = process_type(
             prefix='env --block-signal=INT', exec_name=kwargs['name'], on_exit=process_exited,
-            sigterm_timeout='0.8', sigkill_timeout='1.5', **kwargs)
+            sigterm_timeout='2.5' if vision_teardown else '0.8', sigkill_timeout='1.5', **kwargs)
         managed_processes.append(process)
         actions.append(process)
 
@@ -188,14 +189,14 @@ def _launch_setup(context, *args, **kwargs):
             ))
         elif role == 'vision':
             add_managed_process(
-                Node,
+                Node, vision_teardown=True,
                 package='omni_perception', executable='perception_node',
                 name='detect_node', arguments=['--role', 'detect', '--managed'],
                 output='screen', parameters=[compiled['detect_node']],
             )
         elif role == 'tracker':
             add_managed_process(
-                Node,
+                Node, vision_teardown=True,
                 package='omni_perception', executable='perception_node',
                 name='target_tracker_node', arguments=['--role', 'tracker', '--managed'],
                 output='screen', parameters=[compiled['target_tracker_node']],
@@ -211,6 +212,7 @@ def _launch_setup(context, *args, **kwargs):
     if composable_nodes:
         add_managed_process(
             ComposableNodeContainer,
+            vision_teardown='vision' in roles and 'driver' not in roles,
             name='omni_pipeline_container',
             namespace='',
             package='rclcpp_components',

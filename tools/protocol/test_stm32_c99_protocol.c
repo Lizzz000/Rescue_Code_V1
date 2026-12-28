@@ -811,9 +811,17 @@ static void test_precision_and_safety_hardening(void)
     ChassisCore_SetMotorFault(&st, false);
     vcmd.mode = CHASSIS_MODE_ENABLE;
     vcmd.vx_mmps = 200;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 28U);
+    assert(st.mode == CHASSIS_MODE_ESTOP_BRAKE && st.cmd_vx_mmps == 0.0f);
+    vcmd.mode = CHASSIS_MODE_DISABLE;
+    ChassisCore_ApplyVelocity(&st, &vcmd, 29U);
+    assert(st.mode == CHASSIS_MODE_DISABLE);
+    vcmd.mode = CHASSIS_MODE_ENABLE;
+    vcmd.vx_mmps = 200;
     vcmd.vy_mmps = 0;
     vcmd.wz_mradps = 0;
     ChassisCore_ApplyVelocity(&st, &vcmd, 30U);
+    assert(st.mode == CHASSIS_MODE_ENABLE);
     ChassisCore_Tick1kHz(&st, 30U, wheels, true, 500);
     assert((st.flags & CHASSIS_FLAG_IMU_READY) != 0U && st.gyro_z_mradps == 500);
     ChassisCore_Tick1kHz(&st, 30U, wheels, false, 0);

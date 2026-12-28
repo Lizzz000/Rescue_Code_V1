@@ -8,6 +8,7 @@
 
 #include "omni_control/driver/chassis_session.hpp"
 #include "omni_control/mission/fsm/mission_fsm.hpp"
+#include "omni_control/mission/node/gripper_bridge.hpp"
 #include "omni_control/driver/control/velocity_arbiter.hpp"
 #include "omni_control/driver/protocol/chassis_protocol.hpp"
 
@@ -76,6 +77,15 @@ public:
   std::vector<std::vector<std::uint8_t>> tx_frames_;
 };
 
+void checkVelocityFrame(const MockSerialPort & port, ChassisMode mode, double vx = 0.0)
+{
+  assert(!port.tx_frames_.empty());
+  const auto & frame = port.tx_frames_.back();
+  assert(frame.size() == ChassisProtocol::kVelocityCmdLen + 6U);
+  const auto seq = static_cast<std::uint16_t>(frame[4] | (frame[5] << 8));
+  assert(frame == ChassisProtocol::encodeVelocity({seq, mode, vx, 0, 0}));
+}
+
 void testGoldenVectors()
 {
   const VelocityCmd vel{1U, ChassisMode::Enable, 0.30, -0.15, 1.50};
@@ -124,6 +134,27 @@ void testOmniVectorClampAndPriority()
   out = arb.sample(t0 + std::chrono::milliseconds(30));
   assert(out.active_source == CommandSource::Teleop);
   assert(std::fabs(out.velocity.vy_mps + 0.25) < 1e-4);
+}
+
+void testTeleopDoesNotReplayAutonomy()
+{
+  using namespace std::chrono_literals;
+  const auto t = VelocityArbiter::Clock::now();
+  for (const auto offset : {-10ms, 0ms, 200ms, 250ms}) {
+    VelocityArbiter arb;
+    const Twist2D automatic{0.4, 0, 0};
+    // 覆盖接管前的残留命令、同一拍先后到达的两种顺序、接管中和超时边界。
+    arb.updateTwist(CommandSource::Autonomy, automatic, t - 10ms);
+    if (offset == 0ms) {arb.updateTwist(CommandSource::Autonomy, automatic, t);}
+    arb.updateTwist(CommandSource::Teleop, {}, t);
+    if (offset >= 0ms) {arb.updateTwist(CommandSource::Autonomy, automatic, t + offset);}
+    assert(arb.sample(t + 250ms).active_source == CommandSource::Teleop);
+    const auto released = arb.sample(t + 251ms);
+    assert(released.active_source == CommandSource::None && released.velocity.vx_mps == 0);
+    arb.updateTwist(CommandSource::Autonomy, automatic, t + 252ms);
+    const auto resumed = arb.sample(t + 260ms);
+    assert(resumed.active_source == CommandSource::Autonomy && resumed.velocity.vx_mps > 0);
+  }
 }
 
 void testTelemetryWatchdog()
@@ -178,6 +209,35 @@ std::vector<std::uint8_t> telemetryFrame(std::uint8_t gripper_state)
   return telemetryFrameWithStamp(0U, gripper_state);
 }
 
+// 与实际 C 板一致，0x12 在同时间戳的 0x10 前到达，回显上一次速度帧序号。
+void pushWheelFeedback(
+  MockSerialPort & port, std::uint32_t stamp, std::int32_t rate = 0, bool wrong_echo = false)
+{
+  std::vector<std::uint8_t> payload(30U, 0U);
+  const auto & cmd = port.tx_frames_.back();
+  assert(cmd[2] == ChassisProtocol::kMsgVelocityCmd);
+  for (unsigned int i = 0; i < 4; ++i) {
+    payload[i] = static_cast<std::uint8_t>(stamp >> (8U * i));
+    payload[26 + i] = static_cast<std::uint8_t>(static_cast<std::uint32_t>(rate) >> (8U * i));
+  }
+  payload[4] = cmd[4];
+  payload[5] = cmd[5] ^ (wrong_echo ? 0x80 : 0);
+  port.pushRx(SerialFrameCodec::encode(ChassisProtocol::kMsgWheels, payload));
+}
+
+void confirmStop(
+  ChassisSession & session, MockSerialPort & port, ChassisSession::Clock::time_point start,
+  std::uint32_t first_ms)
+{
+  for (std::uint32_t i = first_ms; i <= first_ms + 150U; i += 10U) {
+    pushWheelFeedback(port, i);
+    port.pushRx(telemetryFrameWithStamp(i, 0U));
+    session.step(start + std::chrono::milliseconds(i), nullptr, nullptr);
+    checkVelocityFrame(port, ChassisMode::Disable);
+    assert(session.stats().active_source == CommandSource::None);
+  }
+}
+
 void testDisconnectClearsSource()
 {
   using namespace std::chrono_literals;
@@ -200,6 +260,93 @@ void testDisconnectClearsSource()
       assert(!session.linkOnline() && session.stats().active_source == CommandSource::None);
       session.step(t + 600ms, nullptr, nullptr);
       assert(!raw->isOpen() && session.stats().active_source == CommandSource::None);
+    }
+  }
+}
+
+void testStopFeedbackBeforeRearm()
+{
+  using namespace std::chrono_literals;
+  const auto t = ChassisSession::Clock::now();
+  for (int fault = 0; fault < 6; ++fault) {
+    auto mock = std::make_unique<MockSerialPort>();
+    auto * port = mock.get();
+    ChassisSession session(std::move(mock), SessionConfig{});
+    session.requireStopFeedback();
+    session.step(t, nullptr, nullptr);
+    port->pushRx(telemetryFrameWithStamp(10U, 0U));
+    session.step(t + 10ms, nullptr, nullptr);
+    checkVelocityFrame(*port, ChassisMode::Disable);
+    for (std::uint32_t ms = 20U; ms <= 300U; ms += 10U) {
+      const auto now = t + std::chrono::milliseconds(ms);
+      session.updateTwist(CommandSource::Teleop, {0.25, 0, 0}, now);
+      const bool disturb = ms == 160U;
+      if (disturb && fault == 5) {ms += 40U; continue;}
+      if (!disturb || fault != 1) {
+        pushWheelFeedback(*port, ms + (disturb && fault == 2 ? 1U : 0U),
+          disturb && fault == 0 ? -3858 : 0, disturb && fault == 3);
+      }
+      const auto flags = ChassisProtocol::kFlagImuReady |
+        (disturb && fault == 4 ? ChassisProtocol::kFlagEnabled : 0);
+      port->pushRx(telemetryFrameWithStamp(ms, 0, flags));
+      session.step(now, nullptr, nullptr);
+      checkVelocityFrame(*port, ChassisMode::Disable);
+    }
+    // 门槛恢复后不重放最近的指令，只有新请求才能使能。
+    confirmStop(session, *port, t, 310U);
+    session.updateTwist(CommandSource::Teleop, {0.02, 0, 0}, t + 461ms);
+    session.step(t + 470ms, nullptr, nullptr);
+    checkVelocityFrame(*port, ChassisMode::Enable, 0.02);
+    assert(session.setDriveMode(DriveMode::Disabled));
+    assert(session.setDriveMode(DriveMode::TeleopOnly));
+    session.updateTwist(CommandSource::Teleop, {0.02, 0, 0}, t + 471ms);
+    session.step(t + 480ms, nullptr, nullptr);
+    checkVelocityFrame(*port, ChassisMode::Disable);
+    assert(session.setDriveMode(DriveMode::Estop));
+    session.step(t + 490ms, nullptr, nullptr);
+    checkVelocityFrame(*port, ChassisMode::EstopBrake);
+  }
+}
+
+void testStopFeedbackAcrossBatches()
+{
+  using namespace std::chrono_literals;
+  enum class Batch { Quiet, Rebound, Empty };
+  for (const auto batch : {Batch::Quiet, Batch::Rebound, Batch::Empty}) {
+    auto mock = std::make_unique<MockSerialPort>();
+    auto * port = mock.get();
+    ChassisSession session(std::move(mock), SessionConfig{});
+    const auto t = ChassisSession::Clock::now();
+    session.requireStopFeedback();
+    session.step(t, nullptr, nullptr);
+    port->pushRx(telemetryFrameWithStamp(20U, 0U));
+    session.step(t + 20ms, nullptr, nullptr);
+    checkVelocityFrame(*port, ChassisMode::Disable);
+    // 主机 50 Hz 每拍读取两组 100 Hz 反馈，首次静止从主机时刻 40 ms 起算。
+    const auto poll = [&](std::uint32_t ms) {
+      if (ms != 200U || batch != Batch::Empty) {
+        pushWheelFeedback(*port, ms - 10U);
+        port->pushRx(telemetryFrameWithStamp(ms - 10U, 0U));
+        pushWheelFeedback(*port, ms, ms == 200U && batch == Batch::Rebound ? -3858 : 0);
+        port->pushRx(telemetryFrameWithStamp(ms, 0U));
+      }
+      session.step(t + std::chrono::milliseconds(ms), nullptr, nullptr);
+    };
+    for (std::uint32_t ms = 40U; ms <= 200U; ms += 20U) {
+      poll(ms);
+      checkVelocityFrame(*port, ChassisMode::Disable);
+    }
+    // 200 ms 这批只有两组均合格才可放行，首组达标后回弹、整批空读均不可。
+    session.updateTwist(CommandSource::Teleop, {0.02, 0, 0}, t + 201ms);
+    poll(220U);
+    if (batch == Batch::Quiet) {
+      checkVelocityFrame(*port, ChassisMode::Enable, 0.02);
+    } else {
+      checkVelocityFrame(*port, ChassisMode::Disable);
+      confirmStop(session, *port, t, 230U);
+      session.updateTwist(CommandSource::Teleop, {0.02, 0, 0}, t + 381ms);
+      session.step(t + 390ms, nullptr, nullptr);
+      checkVelocityFrame(*port, ChassisMode::Enable, 0.02);
     }
   }
 }
@@ -227,7 +374,11 @@ void testWatchdogWaitsForClearTelemetry()
   }
   raw->pushRx(telemetryFrameWithStamp(70, 0));
   session.step(t + 70ms, nullptr, nullptr);
-  assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Enable));
+  checkVelocityFrame(*raw, ChassisMode::Disable);
+  confirmStop(session, *raw, t, 80U);
+  session.updateTwist(CommandSource::Autonomy, {0.02, 0, 0}, t + 231ms);
+  session.step(t + 240ms, nullptr, nullptr);
+  checkVelocityFrame(*raw, ChassisMode::Enable, 0.02);
 }
 
 void testGripperRequiresReadyImu()
@@ -269,6 +420,15 @@ void testWheelPairing()
   raw->pushRx(telemetryFrameWithStamp(12365, 0));
   session.step(t + 22ms, nullptr, nullptr);
   assert(session.stats().active_source == CommandSource::None);
+
+  // 下次连接的首个轮帧不应跨越遥测超时后再拼入同时间戳的数据。
+  session.shutdownSafe();
+  session.step(t + 500ms, nullptr, nullptr);
+  raw->pushRx(wheel);
+  session.step(t + 510ms, nullptr, nullptr);
+  raw->pushRx(telemetryFrameWithStamp(12345, 0));
+  session.step(t + 760ms, nullptr, nullptr);
+  assert(session.linkOnline() && !session.latestTelemetry().wheels);
 }
 
 void testEstopRejectsMovingGripper()
@@ -305,6 +465,11 @@ void testMissionCannotReleaseEstop()
   input.link_online = true;
   input.imu_ready = true;
   input.raw_robot_pose = {0, 0, 0, true};
+  input.chassis_disabled = true;
+  const auto start = mission.step(input);
+  assert(start.desired_drive_mode == 0U && start.request_gripper_close);
+  input.gripper_ack_seq = start.gripper_cmd_seq;
+  input.gripper_state = omni_control_mission::GripperFeedback::Reached;
   const auto running = mission.step(input);
   const auto requested = static_cast<DriveMode>(running.desired_drive_mode);
   assert(requested == DriveMode::Auto);
@@ -340,9 +505,12 @@ void testMissionCannotReleaseEstop()
   input.now_s = 0.62;
   mission.step(input);
   assert(mission.state() == omni_control_mission::MissionState::Idle);
-  raw->pushRx(telemetryFrameWithStamp(620, 0U));
-  session.step(t + 620ms, nullptr, nullptr);
-  assert(session.stats().active_source == CommandSource::None);
+  for (int ms : {620, 625, 630}) {
+    raw->pushRx(telemetryFrameWithStamp(ms, 0U));
+    session.step(t + std::chrono::milliseconds(ms), nullptr, nullptr);
+    assert(raw->tx_frames_.back()[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
+    assert(session.stats().active_source == CommandSource::None);
+  }
   assert(mission.handleControl(omni_control_mission::MissionControlCmd::Start, input.now_s));
   assert(session.requestMissionMode(requested));
   assert(session.setDriveMode(DriveMode::TeleopOnly));
@@ -353,9 +521,159 @@ void testMissionCannotReleaseEstop()
   assert(session.setDriveMode(DriveMode::Auto));
   session.step(t + 640ms, nullptr, nullptr);
   assert(session.stats().active_source == CommandSource::None);
-  session.updateTwist(CommandSource::Autonomy, {0.5, 0, 0}, t + 650ms);
-  session.step(t + 660ms, nullptr, nullptr);
+  confirmStop(session, *raw, t, 650U);
+  session.updateTwist(CommandSource::Autonomy, {0.5, 0, 0}, t + 810ms);
+  session.step(t + 820ms, nullptr, nullptr);
   assert(session.stats().active_source == CommandSource::Autonomy);
+}
+
+void testMissionMotionYieldsToTeleop()
+{
+  using namespace std::chrono_literals;
+  namespace mission = omni_control_mission;
+  auto mock = std::make_unique<MockSerialPort>();
+  auto * raw = mock.get();
+  ChassisSession session(std::move(mock), SessionConfig{});
+  mission::OmniMissionStateMachine fsm;
+  mission::GripperBridge gripper;
+  mission::MissionInput in;
+  const auto t = ChassisSession::Clock::now();
+  session.step(t, nullptr, nullptr);
+  const auto tick = [&](std::chrono::milliseconds ms) {
+    raw->pushRx(telemetryFrameWithStamp(static_cast<std::uint32_t>(ms.count()), 0U));
+    session.step(t + ms, nullptr, nullptr);
+    const auto stats = session.stats();
+    const auto & st = session.latestTelemetry();
+    in.now_s = ms.count() * 0.001;
+    in.link_online = stats.link_online;
+    in.imu_ready = st.imu_ready;
+    in.chassis_disabled = stats.drive_mode == DriveMode::Disabled && !st.stm32_enabled;
+    in.raw_robot_pose = {st.odom_x_m, st.odom_y_m, st.yaw_rad, stats.link_online};
+    in.operator_override = session.operatorOverride() || stats.active_source == CommandSource::Teleop;
+    gripper.observe(stats.last_gripper_req_id,
+      static_cast<std::uint8_t>(stats.last_gripper_ack_status), in);
+  };
+  tick(10ms);
+  const auto waiting = fsm.step(in);
+  assert(waiting.desired_drive_mode == 0U && waiting.gripper_cmd_seq == 0U);
+  assert(session.requestMissionMode(static_cast<DriveMode>(waiting.desired_drive_mode)));
+  tick(15ms);
+  checkVelocityFrame(*raw, ChassisMode::Disable);
+  const auto start = fsm.step(in);
+  assert(start.request_gripper_close && start.gripper_cmd_seq && !start.publish_twist);
+  assert(session.requestMissionMode(static_cast<DriveMode>(start.desired_drive_mode)));
+  gripper.dispatch(start.gripper_cmd_seq, in);
+  const auto id = session.requestGripper(GripperAction::Close, -50, 1500, t + 15ms);
+  assert(id != 0U);
+  gripper.acceptResponse(start.gripper_cmd_seq, id, in);
+  tick(20ms);
+  assert(countMsg(*raw, ChassisProtocol::kMsgGripperCmd) == 1);
+  raw->pushRx(gripperAckFrame(id, static_cast<std::uint8_t>(GripperState::Reached)));
+  tick(30ms);
+  checkVelocityFrame(*raw, ChassisMode::Disable);
+  const auto ready = fsm.step(in);
+  assert(ready.desired_drive_mode == 2U && !ready.publish_twist);
+  assert(session.requestMissionMode(static_cast<DriveMode>(ready.desired_drive_mode)));
+  assert(fsm.state() == mission::MissionState::TransitToPile);
+  tick(40ms);
+  const auto drive = fsm.step(in);
+  assert(drive.publish_twist && drive.twist.vx > 0);
+  const Twist2D forward{drive.twist.vx, drive.twist.vy, drive.twist.wz};
+  session.updateTwist(CommandSource::Autonomy, forward, t + 40ms);
+  tick(50ms);
+  assert(session.stats().active_source == CommandSource::Autonomy);
+  checkVelocityFrame(*raw, ChassisMode::Enable, 0.02);
+
+  // AUTO 下外部遥控抢占。任务发出的停车零速和迟到的自主指令均不能覆盖遥控。
+  session.updateTwist(CommandSource::Teleop, {-0.02, 0, 0}, t + 50ms);
+  tick(60ms);
+  checkVelocityFrame(*raw, ChassisMode::Enable, 0.0);
+  assert(in.operator_override && !fsm.step(in).publish_twist);
+  assert(fsm.state() == mission::MissionState::Idle);
+  session.updateTwist(CommandSource::Autonomy, {}, t + 60ms);
+  tick(70ms);
+  assert(session.stats().active_source == CommandSource::Teleop);
+  checkVelocityFrame(*raw, ChassisMode::Enable, -0.02);
+  session.updateTwist(CommandSource::Autonomy, forward, t + 80ms);
+  tick(300ms);
+  assert(session.stats().active_source == CommandSource::Teleop);
+  checkVelocityFrame(*raw, ChassisMode::Enable, -0.02);
+  tick(310ms);
+  assert(!in.operator_override && session.stats().active_source == CommandSource::None);
+  checkVelocityFrame(*raw, ChassisMode::Enable, 0.0);
+  const auto paused = fsm.step(in);
+  assert(!paused.publish_twist && paused.desired_drive_mode == 0U);
+  assert(session.requestMissionMode(static_cast<DriveMode>(paused.desired_drive_mode)));
+  tick(320ms);
+  checkVelocityFrame(*raw, ChassisMode::Disable);
+  assert(fsm.handleControl(mission::MissionControlCmd::Start, in.now_s));
+  const auto resume = fsm.step(in);
+  assert(resume.publish_twist && resume.twist.vx > 0);
+  assert(session.requestMissionMode(static_cast<DriveMode>(resume.desired_drive_mode)));
+  session.updateTwist(CommandSource::Autonomy, {resume.twist.vx, 0, 0}, t + 320ms);
+  confirmStop(session, *raw, t, 330U);
+  session.updateTwist(CommandSource::Autonomy, {resume.twist.vx, 0, 0}, t + 481ms);
+  tick(490ms);
+  assert(session.stats().active_source == CommandSource::Autonomy);
+  checkVelocityFrame(*raw, ChassisMode::Enable, 0.02);
+  assert(session.setDriveMode(DriveMode::Estop));
+  assert(!session.requestMissionMode(DriveMode::Auto));
+  tick(500ms);
+  checkVelocityFrame(*raw, ChassisMode::EstopBrake);
+  assert(in.operator_override && !fsm.step(in).publish_twist);
+}
+
+void testEstopReleaseSurvivesReconnect()
+{
+  using namespace std::chrono_literals;
+  for (int sent_before_failure : {0, 1}) {
+    auto mock = std::make_unique<MockSerialPort>();
+    auto * raw = mock.get();
+    SessionConfig cfg;
+    cfg.reconnect_interval = 10ms;
+    ChassisSession session(std::move(mock), cfg);
+    const auto t = ChassisSession::Clock::now();
+    auto elapsed = 0ms;
+    session.step(t, nullptr, nullptr);
+    const auto step = [&]() {
+      elapsed += 10ms;
+      // 始终上报健康、未锁存，避免看门狗替急停逻辑补发失能帧。
+      raw->pushRx(telemetryFrameWithStamp(static_cast<std::uint32_t>(elapsed.count()), 0U));
+      session.step(t + elapsed, nullptr, nullptr);
+    };
+    const auto expect = [&](ChassisMode mode, double vx = 0.0) {
+      const auto count = raw->tx_frames_.size();
+      step();
+      assert(session.linkOnline() && raw->tx_frames_.size() == count + 1);
+      checkVelocityFrame(*raw, mode, vx);
+      const auto source = vx == 0.0 ? CommandSource::None : CommandSource::Teleop;
+      assert(session.stats().active_source == source);
+    };
+
+    assert(session.setDriveMode(DriveMode::Estop));
+    expect(ChassisMode::EstopBrake);
+    assert(session.clearEstop());
+    assert(session.setDriveMode(DriveMode::TeleopOnly));
+    session.updateTwist(CommandSource::Teleop, {0.4, 0, 0}, t + elapsed);
+    if (sent_before_failure) {expect(ChassisMode::Disable);}
+    raw->fail_write_ = true;
+    const auto sent = raw->tx_frames_.size();
+    step();
+    assert(!raw->isOpen() && !session.linkOnline() && raw->tx_frames_.size() == sent);
+    raw->fail_write_ = false;
+    elapsed += 10ms;
+    session.step(t + elapsed, nullptr, nullptr);
+    assert(raw->isOpen() && !session.linkOnline() && raw->tx_frames_.size() == sent);
+    for (int i = sent_before_failure; i < 3; ++i) {expect(ChassisMode::Disable);}
+
+    // 旧指令仍在遥控有效期内，重连必须丢弃它。新指令可以正常驱动。
+    assert(elapsed < cfg.arbiter_limits.teleop_timeout);
+    expect(ChassisMode::Disable);
+    confirmStop(session, *raw, t, static_cast<std::uint32_t>(elapsed.count() + 10));
+    elapsed += 160ms;
+    session.updateTwist(CommandSource::Teleop, {-0.01, 0, 0}, t + elapsed);
+    expect(ChassisMode::Enable, -0.01);
+  }
 }
 
 void testLinkGapDropsOldVelocity()
@@ -377,6 +695,10 @@ void testLinkGapDropsOldVelocity()
   assert(session.stats().link_online && session.stats().active_source == CommandSource::None);
   session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 256ms);
   session.step(t + 257ms, nullptr, nullptr);
+  checkVelocityFrame(*raw, ChassisMode::Disable);
+  confirmStop(session, *raw, t, 265U);
+  session.updateTwist(CommandSource::Autonomy, {0.4, 0, 0}, t + 416ms);
+  session.step(t + 425ms, nullptr, nullptr);
   assert(session.stats().active_source == CommandSource::Autonomy);
 }
 
@@ -987,6 +1309,8 @@ int main()
 {
   testEstopRejectsMovingGripper();
   testMissionCannotReleaseEstop();
+  testMissionMotionYieldsToTeleop();
+  testEstopReleaseSurvivesReconnect();
   testLinkGapDropsOldVelocity();
   testStopDiscardsCommands();
   testGripperRequiresFreshLinkAndSentRequest();
@@ -999,8 +1323,11 @@ int main()
   testGoldenVectors();
   testWheelPairing();
   testOmniVectorClampAndPriority();
+  testTeleopDoesNotReplayAutonomy();
   testTelemetryWatchdog();
   testDisconnectClearsSource();
+  testStopFeedbackBeforeRearm();
+  testStopFeedbackAcrossBatches();
   testWatchdogWaitsForClearTelemetry();
   testGripperRequiresReadyImu();
   testLinkRequiresFreshTelemetry();

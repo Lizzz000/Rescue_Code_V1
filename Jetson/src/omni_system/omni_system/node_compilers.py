@@ -22,7 +22,9 @@ def _resolve_model_path(
     s = str(path_value).strip()
     if not s:
         return ''
-    p = Path(s)
+    p = Path(s).expanduser()
+    if not p.name or p.name == '..':
+        raise ConfigError(f'模型或标签路径必须指向文件 {s!r}')
     if p.is_absolute():
         return str(p.resolve())
 
@@ -35,16 +37,18 @@ def _resolve_model_path(
         candidates.append(base_dir / rel)
         candidates.append(base_dir / 'src' / 'omni_perception' / 'vision' / rel)
     if vision_share is not None:
-        candidates.append(vision_share / 'models' / p.name)
         for rel in rel_variants:
             candidates.append(vision_share / rel)
+        # 只有未指定目录的文件名可回退到安装包默认目录，避免同名引擎覆盖自定义路径。
+        if len(p.parts) == 1:
+            candidates.append(vision_share / 'models' / p)
     for ancestor in list(base_dir.parents)[:4]:
         for rel in rel_variants:
             candidates.append(ancestor / rel)
             candidates.append(ancestor / 'src' / 'omni_perception' / 'vision' / rel)
 
     for candidate in candidates:
-        if candidate.exists():
+        if candidate.is_file():
             return str(candidate.resolve())
     if vision_share is not None and p.parts[0] == 'models':
         return str((vision_share / p).resolve())
@@ -493,8 +497,8 @@ def compile_node_params(
     loop_hz = _as_number(chassis.get('loop_hz', 100.0), 'chassis.loop_hz')
     if chassis_radius_m <= 0.0 or wheel_radius_m <= 0.0:
         raise ConfigError('chassis_radius_m and wheel_radius_m must be > 0')
-    if not 1 < loop_hz <= 1000:
-        raise ConfigError('chassis.loop_hz must be in (1, 1000]')
+    if not 25 < loop_hz <= 1000:
+        raise ConfigError('chassis.loop_hz must be in (25, 1000] Hz (100 Hz recommended)')
     max_acc_vx_mps2 = _nonneg(chassis.get('max_acc_vx_mps2', 2.00), 'chassis.max_acc_vx_mps2')
     max_acc_vy_mps2 = _nonneg(chassis.get('max_acc_vy_mps2', 2.00), 'chassis.max_acc_vy_mps2')
     max_acc_wz_rad_s2 = _nonneg(chassis.get('max_acc_wz_rad_s2', 6.00), 'chassis.max_acc_wz_rad_s2')

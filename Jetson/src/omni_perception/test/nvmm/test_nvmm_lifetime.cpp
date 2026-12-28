@@ -92,7 +92,8 @@ void checkReconnect()
 
   std::promise<void> cleared;
   auto reconnect = std::async(std::launch::async, [&] {
-      stage.resetCamera([&] {slot.clear();});
+      stage.renew(true, [] {return true;}, [] {return 42;}, [&] {slot.clear();},
+        [](int, std::int64_t, std::uint64_t) {});
       cleared.set_value();
       lifetime.waitIdle();
       return first.expired();
@@ -103,6 +104,35 @@ void checkReconnect()
   check(reconnect.wait_for(30ms) == std::future_status::timeout, "推理未结束时不能关闭旧管线");
   processing.reset();
   check(reconnect.get() && lifetime.active() == 0, "最后一帧释放后唤醒重连线程");
+}
+
+void checkSessionRenewal()
+{
+  StageGate stage;
+  int announced = 0;
+  int cleared = 0;
+  auto flush = [&] {++cleared;};
+  auto announce = [&](int task, std::int64_t cutoff, std::uint64_t generation) {
+      check(task == 1 && cutoff == 100 && generation == 1 && cleared == 1,
+        "同一任务在清槽后公布新代次和截止");
+      ++announced;
+    };
+  int accepted = 0;
+  auto admit = [&](std::uint64_t) {++accepted;};
+  stage.capture(0, admit);
+  stage.capture(99, admit);
+  check(accepted == 0, "未建立有效源时间时不得接收帧");
+  const auto epoch = stage.renew(false, [] {return true;}, [] {return 100;}, flush, announce);
+  stage.capture(99, admit);
+  stage.capture(100, admit);
+  check(epoch == 1 && stage.cameraSession() == 0 && accepted == 1,
+    "同任务故障更新截止，不误报相机重连");
+  stage.transition(2, [] {return 120;}, flush, [](auto, auto) {});
+  const auto rejected = stage.renew(true, [&] {return stage.current(epoch, 0);},
+    [] {return 200;}, flush, announce);
+  check(rejected == 0 && announced == 1 && cleared == 2 && stage.cameraSession() == 0 &&
+    stage.cutoff() == 120 && stage.generation() == 2 && stage.active() == 2,
+    "旧任务的迟到异常不能重置新任务");
 }
 
 void checkStopDuringReconnect()
@@ -144,6 +174,7 @@ int main()
   checkConcurrentRuntimeLog();
   checkLastRelease();
   checkReconnect();
+  checkSessionRenewal();
   checkStopDuringReconnect();
   std::cout << "NVMM lifetime: " << failed << " failed\n";
   return failed != 0;

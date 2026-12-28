@@ -95,37 +95,30 @@ void dm_motor_fbdata(motor_t *motor, uint8_t *rx_data)
 int float_to_uint(float x_float, float x_min, float x_max, int bits)
 {
     const float span = x_max - x_min;
-    const float offset = x_min;
-    const int max_int = (1 << bits) - 1;
-    float clamped = x_float;
 
-    if (!isfinite(clamped) || !(span > 0.0f) || (bits <= 0) || (bits > 30))
+    if (!isfinite(x_float) || !isfinite(span) || !(span > 0.0f) || (bits <= 0) || (bits > 30))
     {
         return 0;
     }
-    if (clamped < x_min)
-    {
-        clamped = x_min;
-    }
-    else if (clamped > x_max)
-    {
-        clamped = x_max;
-    }
-
-    return (int)((clamped - offset) * ((float)max_int) / span + 0.5f);
+    const int max_int = (int)((1U << bits) - 1U);
+    if (x_float <= x_min) {return 0;}
+    if (x_float >= x_max) {return max_int;}
+    /* 浮点尾数不足以精确表示所有高位宽上界，舍入后再限幅。 */
+    const int code = (int)(((x_float - x_min) / span) * (float)max_int + 0.5f);
+    return code > max_int ? max_int : code;
 }
 
 float uint_to_float(int x_int, float x_min, float x_max, int bits)
 {
     const float span = x_max - x_min;
     const float offset = x_min;
-    const int max_int = (1 << bits) - 1;
     int clamped = x_int;
 
-    if ((bits <= 0) || (bits > 30) || (max_int <= 0))
+    if ((bits <= 0) || (bits > 30) || !isfinite(span) || !(span > 0.0f))
     {
         return offset;
     }
+    const int max_int = (int)((1U << bits) - 1U);
     if (clamped < 0)
     {
         clamped = 0;
@@ -169,6 +162,8 @@ void clear_err(hcan_t *hcan, uint16_t motor_id, uint16_t mode_id)
 void mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
               float pos, float vel, float kp, float kd, float tor)
 {
+    if (!motor || !isfinite(pos) || !isfinite(vel) || !isfinite(kp) || !isfinite(kd) ||
+        !isfinite(tor)) {return;}
     uint8_t data[8];
     uint16_t id = (uint16_t)(motor_id + MIT_MODE);
     const float pmax = dm_safe_limit(motor->tmp.PMAX, DM_H3510_PMAX);
@@ -195,6 +190,7 @@ void mit_ctrl(hcan_t *hcan, motor_t *motor, uint16_t motor_id,
 
 void pos_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel)
 {
+    if (!isfinite(pos) || !isfinite(vel)) {return;}
     uint16_t id = (uint16_t)(motor_id + POS_MODE);
     uint8_t data[8];
 
@@ -206,6 +202,7 @@ void pos_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel)
 
 uint8_t spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel)
 {
+    if (!isfinite(vel)) {return 1U;}
     uint16_t id = (uint16_t)(motor_id + SPD_MODE);
     uint8_t data[4];
 
@@ -216,10 +213,11 @@ uint8_t spd_ctrl(hcan_t *hcan, uint16_t motor_id, float vel)
 
 void psi_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel, float cur)
 {
+    if (!isfinite(pos) || !isfinite(vel) || !isfinite(cur)) {return;}
     uint16_t id = (uint16_t)(motor_id + PSI_MODE);
     uint8_t data[8];
-    float v = isfinite(vel) ? vel : 0.0f;
-    float c = isfinite(cur) ? cur : 0.0f;
+    float v = vel;
+    float c = cur;
     uint16_t u16_vel;
     uint16_t u16_cur;
 
@@ -240,14 +238,24 @@ void psi_ctrl(hcan_t *hcan, uint16_t motor_id, float pos, float vel, float cur)
     canx_send_data(hcan, id, data, 8);
 }
 
-void read_motor_data(uint16_t id, uint8_t rid)
+static uint8_t send_register(uint16_t id, uint8_t *data, uint8_t length)
+{
+    dm_motor_mark_reg_pending(id, data[2], data[3]);
+    if (canx_send_data(&hcan1, 0x7FF, data, length) != 0U)
+    {
+        dm_motor_mark_reg_pending(id, 0U, 0U);
+        return 1U;
+    }
+    return 0U;
+}
+
+uint8_t read_motor_data(uint16_t id, uint8_t rid)
 {
     uint8_t can_id_l = (uint8_t)(id & 0xFFU);
     uint8_t can_id_h = (uint8_t)((id >> 8) & 0x07U);
     uint8_t data[4] = {can_id_l, can_id_h, 0x33, rid};
 
-    dm_motor_mark_reg_pending(id, 0x33, rid);
-    canx_send_data(&hcan1, 0x7FF, data, 4);
+    return send_register(id, data, sizeof(data));
 }
 
 uint8_t read_motor_ctrl_fbdata(uint16_t id)
@@ -259,25 +267,23 @@ uint8_t read_motor_ctrl_fbdata(uint16_t id)
     return canx_send_data(&hcan1, 0x7FF, data, 4);
 }
 
-void write_motor_data(uint16_t id, uint8_t rid, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3)
+uint8_t write_motor_data(uint16_t id, uint8_t rid, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3)
 {
     uint8_t can_id_l = (uint8_t)(id & 0xFFU);
     uint8_t can_id_h = (uint8_t)((id >> 8) & 0x07U);
     uint8_t data[8] = {can_id_l, can_id_h, 0x55, rid, d0, d1, d2, d3};
 
-    dm_motor_mark_reg_pending(id, 0x55, rid);
-    canx_send_data(&hcan1, 0x7FF, data, 8);
+    return send_register(id, data, sizeof(data));
 }
 
-void save_motor_data(uint16_t id, uint8_t rid)
+uint8_t save_motor_data(uint16_t id, uint8_t rid)
 {
     uint8_t can_id_l = (uint8_t)(id & 0xFFU);
     uint8_t can_id_h = (uint8_t)((id >> 8) & 0x07U);
     uint8_t data[4] = {can_id_l, can_id_h, 0xAA, 0x01};
     (void)rid;
 
-    dm_motor_mark_reg_pending(id, 0xAA, 0x01);
-    canx_send_data(&hcan1, 0x7FF, data, 4);
+    return send_register(id, data, sizeof(data));
 }
 
 __attribute__((weak)) void dm_motor_mark_reg_pending(uint16_t id, uint8_t cmd, uint8_t rid)

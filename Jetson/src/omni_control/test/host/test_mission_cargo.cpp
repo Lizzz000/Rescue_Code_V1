@@ -96,6 +96,36 @@ void testCameraProjectionAndRoiBoundaries()
   assert(std::string(pixel_rejected.reason) == "empty ROI");
 }
 
+void testLooseBlocksAtJawFront()
+{
+  const rescue::CameraProjection camera;
+  const auto block = [&](const char * id, double forward, double left) {
+    auto det = bodyBox(id, forward, left);
+    det.w = camera.fx_px * 0.05 /
+      (camera.opticalDepth(forward, camera.plane_z_m) * camera.image_width_px);
+    return det;
+  };
+  // 压力回放中，前方散块中心停在夹口前界附近。即使短暂进入也不能多计一件。
+  for (double x : {0.2008, 0.199, 0.1908}) {
+    const auto black = verifyRoi({
+      block("2", 0.159, 0.0), block("2", x, 0.0186), block("2", 0.1814, -0.0493)
+    }, TripPhase::Subsequent, true, 3U);
+    assert(black.passed && black.supply_count == 1U);
+    const auto greens = verifyRoi({
+      block("0", 0.159, -0.020), block("0", 0.159, 0.020), block("0", x, 0.0356)
+    }, TripPhase::Subsequent, true, 3U);
+    assert(greens.passed && greens.supply_count == 2U);
+  }
+  const auto mixed = verifyRoi({
+    block("0", 0.159, 0.0), block("3", 0.1908, 0.0356)
+  }, TripPhase::Subsequent, true, 3U);
+  assert(!mixed.passed);
+  const auto three = verifyRoi({
+    block("0", 0.159, -0.04), block("2", 0.159, 0.0), block("0", 0.159, 0.04)
+  }, TripPhase::Subsequent, true, 3U);
+  assert(three.passed && three.supply_count == 3U);
+}
+
 void testDepartureSpin(const Pose2D & start)
 {
   MissionConfig cfg;
@@ -514,6 +544,84 @@ void testObservationWindow()
   assert(!window.accept(1400000000, 1420000000, 0.12));
 }
 
+void testRawDetectionValidity()
+{
+  struct Result { RecognitionHypothesis hypothesis; };
+  struct Box {
+    struct Center {
+      struct Point { double x{960.0}, y{540.0}; } position;
+      double theta{0.0};
+    } center;
+    double size_x{192.0}, size_y{108.0};
+  };
+  struct Detection { Box bbox; std::vector<Result> results{{{"001", 0.5}}}; };
+  std::vector<Detection> frame;
+  std::vector<NormDetection> normalized;
+  const auto decode = [&]() {return normalizeDetections(frame, 1920, 1080, normalized);};
+  assert(decode() && normalized.empty());
+  frame.resize(1);
+  assert(decode() && normalized.size() == 1U && normalized[0].class_id == "1");
+  assert(near(normalized[0].cx, 0.5) && near(normalized[0].w, 0.1));
+  assert(!normalizeDetections(frame, 0, 1080, normalized) && normalized.empty());
+  frame.resize(2);
+  const auto invalid = [&](auto mutate) {
+      frame.back() = Detection{};
+      mutate(frame.back());
+      assert(!decode() && normalized.empty());
+    };
+  invalid([](auto & d) {d.results.clear();});
+  invalid([](auto & d) {d.bbox.size_x = 0.0;});
+  invalid([](auto & d) {d.bbox.center.position.x = NAN;});
+  invalid([](auto & d) {d.results[0].hypothesis.class_id = "blue";});
+  invalid([](auto & d) {d.results[0].hypothesis.score = INFINITY;});
+  frame.clear();
+  assert(decode() && normalized.empty());
+}
+
+void testVisionSessionBreak()
+{
+  const auto cfg = originPileConfig();
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  bootToSearch(fsm, in);
+  in.target_class_id = "0";
+  in.target_valid = true;
+  in.target_norm_x = cfg.cargo_target_x;
+  in.target_norm_y = cfg.cargo_target_y;
+  ++in.target_seq;
+  assert(fsm.step(in).detail == "confirm_cargo_align");
+  in.raw_detections_fresh = false;
+  ++in.target_seq;
+  const auto stale = fsm.step(in);
+  assert(stale.detail == "waiting_for_seg" && stale.publish_twist);
+  assert(!stale.twist.vx && !stale.twist.vy && !stale.twist.wz);
+  in.raw_detections_fresh = true;
+  ++in.target_seq;
+  assert(fsm.step(in).detail == "confirm_cargo_align");
+  fsm.resetVisionConfirmation(in.raw_detections_seq);
+  ++in.target_seq;
+  assert(fsm.step(in).detail == "confirm_cargo_align");
+  ++in.target_seq;
+  assert(fsm.step(in).detail == "cargo_aligned");
+  in.raw_detections_fresh = false;
+  const auto lost = fsm.step(in);
+  assert(lost.publish_twist && !lost.twist.vx && !lost.gripper_cmd_seq);
+  assert(fsm.state() == MissionState::SearchAndServoCargo);
+  in.raw_detections_fresh = true;
+  alignCargo(fsm, in, "0");
+  graspLoadedCargo(fsm, in, cfg);
+  in.raw_detections = greenBlocks(1);
+  nextDetectionFrame(in);
+  fsm.step(in);
+  fsm.resetVisionConfirmation(in.raw_detections_seq);
+  nextDetectionFrame(in);
+  fsm.step(in);
+  assert(fsm.state() == MissionState::ConfirmCargoRoi);
+  nextDetectionFrame(in);
+  fsm.step(in);
+  assert(fsm.state() == MissionState::NavToSafeZone);
+}
+
 void testAlignedTargetFlicker()
 {
   MissionConfig cfg;
@@ -629,6 +737,9 @@ void runCargoTests()
   testPatrolTimeout();
   testServoSwitchDeadline();
   testObservationWindow();
+  testRawDetectionValidity();
+  testVisionSessionBreak();
+  testLooseBlocksAtJawFront();
   testAlignedTargetFlicker();
   testRoiRules();
   testCameraProjectionAndRoiBoundaries();

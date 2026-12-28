@@ -6,7 +6,9 @@ namespace omni_control_mission
 
 void OmniMissionStateMachine::beginGripper(bool open, double now_s)
 {
+  if (gripper_.attempts == 0U) {gripper_.rejected_attempts = 0U;}
   ++gripper_.cmd_seq;
+  if (gripper_.cmd_seq == 0U) {++gripper_.cmd_seq;}
   ++gripper_.attempts;
   gripper_.waiting = true;
   gripper_.wants_open = open;
@@ -50,6 +52,7 @@ OmniMissionStateMachine::GripperWait OmniMissionStateMachine::runGripper(
       in.gripper_state == GripperFeedback::Rejected)
     {
       failed = true;
+      if (in.gripper_state == GripperFeedback::Rejected) {++gripper_.rejected_attempts;}
     }
   }
   const bool timed_out = cfg_.gripper_wait_timeout_s > 0.0 &&

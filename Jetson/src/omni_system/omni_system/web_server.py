@@ -74,13 +74,20 @@ class ConsoleWebServer:
         self._preview_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
         self._chassis_deadline = 0.0
+        self._field_deadline = 0.0
         self._manual_session = 0
+        self._mode_request = 0
+        self._mode_accepted = 0
         self._actions: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self._latest_jpeg: bytes = b''
         self._preview_requested_at = float('-inf')
         self._preview_received_at = float('-inf')
         self.telemetry: dict = {
             'link_online': False,
+            'imu_ready': False,
+            'stm32_enabled': False,
+            'wheels_valid': False,
+            'command_seq': None,
             'battery_v': 0.0,
             'gripper_pos_deg': 0.0,
             'gripper_open_deg': float(gripper_open_deg),
@@ -88,7 +95,9 @@ class ConsoleWebServer:
             'watchdog_latched': False,
             'motor_fault': False,
             'drive_mode': int(DriveMode.DISABLED),
+            'drive_mode_ready': False,
             'manual_enabled': False,
+            'pending_mode': None,
             'active_source': 0,
             'vision_task': 'seg',
             'mission_state': 'IDLE',
@@ -144,8 +153,26 @@ class ConsoleWebServer:
 
     def _expire_chassis(self, now: float) -> None:
         if self.telemetry['link_online'] and now >= self._chassis_deadline:
-            self.telemetry['link_online'] = False
+            self.telemetry.update(link_online=False, drive_mode_ready=False, imu_ready=False, stm32_enabled=False,
+                                  wheels_valid=False, command_seq=None)
             self._revoke_manual(now)
+
+    def _queue_mode(self, mode: int, *, clear_estop: bool = False) -> None:
+        # HTTP 请求先撤销租约，服务返回成功且后续遥测确认模式后才能重新接管。
+        with self._telemetry_lock:
+            self._revoke_manual(time.monotonic())
+            self._mode_request += 1
+            self.telemetry['pending_mode'] = int(mode)
+            if clear_estop:
+                self._actions.put(('clear_estop', self._mode_request))
+            else:
+                self._actions.put(('drive_mode', (mode, self._mode_request)))
+
+    def mode_accepted(self, request_id: int) -> None:
+        with self._telemetry_lock:
+            # 迟到的旧应答不能解除新请求的闭锁。
+            if request_id == self._mode_request:
+                self._mode_accepted = request_id
 
     def update_telemetry(self, patch: dict) -> None:
         with self._telemetry_lock:
@@ -154,17 +181,29 @@ class ConsoleWebServer:
             if 'link_online' in patch:
                 self._chassis_deadline = now + CHASSIS_TIMEOUT_S
             for key, value in patch.items():
+                if key == 'field':
+                    if value and self.telemetry['vision_task'] != 'field':
+                        continue
+                    self._field_deadline = now + 0.3
                 if key in self._NESTED_DICTS and isinstance(value, dict):
                     self.telemetry[key] = dict(value)
                 elif key == 'recent_steps' and isinstance(value, (list, tuple)):
                     self.telemetry[key] = list(value)
                 else:
                     self.telemetry[key] = value
-            if 'drive_mode' in patch or 'link_online' in patch:
+            if ('drive_mode' in patch and patch.get('link_online')
+                    and self._mode_accepted == self._mode_request
+                    and patch['drive_mode'] == self.telemetry['pending_mode']):
+                self.telemetry['pending_mode'] = None
+            if any(k in patch for k in ('drive_mode', 'link_online', 'imu_ready',
+                                         'motor_fault', 'watchdog_latched')):
                 # 纯遥控档没有任务节点。自动搬运时必须由底盘确认接管后才能调试。
                 mode = self.telemetry['drive_mode']
-                enabled = self.telemetry['link_online'] and (
-                    mode == DriveMode.TELEOP_ONLY or (self._teleop_profile and mode == DriveMode.AUTO))
+                enabled = (
+                    self.telemetry['link_online'] and self.telemetry['imu_ready']
+                    and not self.telemetry['motor_fault'] and not self.telemetry['watchdog_latched']
+                    and self.telemetry['pending_mode'] is None
+                    and (mode == DriveMode.TELEOP_ONLY or (self._teleop_profile and mode == DriveMode.AUTO)))
                 if not enabled and self.telemetry['manual_enabled']:
                     self._revoke_manual(now)
                 self.telemetry['manual_enabled'] = enabled
@@ -176,13 +215,16 @@ class ConsoleWebServer:
 
     def snapshot_telemetry(self) -> dict:
         with self._telemetry_lock:
-            self._expire_chassis(time.monotonic())
+            now = time.monotonic()
+            self._expire_chassis(now)
             snap = dict(self.telemetry)
             for nested in self._NESTED_DICTS:
                 if isinstance(snap.get(nested), dict):
                     snap[nested] = dict(snap[nested])
             if isinstance(snap.get('recent_steps'), list):
                 snap['recent_steps'] = list(snap['recent_steps'])
+            if now >= self._field_deadline:
+                snap['field'] = None
         with self._preview_lock:
             snap['has_preview'] = bool(self._fresh_preview(time.monotonic()))
         return snap
@@ -287,7 +329,7 @@ class ConsoleWebServer:
                         with parent._telemetry_lock:
                             parent._expire_chassis(time.monotonic())
                             if not parent.telemetry['manual_enabled']:
-                                raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
+                                raise PermissionError('请确认底盘在线、IMU 就绪、无故障并完成手动接管')
                             cmd = parent.teleop_state.set_command(vx, vy, wz, now)
                         self._send_json(200, {'ok': True, 'vx': cmd.vx, 'vy': cmd.vy, 'wz': cmd.wz})
                     elif path == '/api/release':
@@ -295,15 +337,10 @@ class ConsoleWebServer:
                         self._send_json(200, {'ok': True})
                     elif path == '/api/drive_mode':
                         mode = _required_int(data, 'mode', 0, 3)
-                        if mode != DriveMode.TELEOP_ONLY:
-                            with parent._telemetry_lock:
-                                parent._revoke_manual(now)
-                        parent._actions.put(('drive_mode', mode))
+                        parent._queue_mode(mode)
                         self._send_json(200, {'ok': True})
                     elif path == '/api/clear_estop':
-                        with parent._telemetry_lock:
-                            parent._revoke_manual(now)
-                        parent._actions.put(('clear_estop', None))
+                        parent._queue_mode(DriveMode.DISABLED, clear_estop=True)
                         self._send_json(200, {'ok': True})
                     elif path == '/api/gripper':
                         action = _required_int(data, 'action', 0, 3)
@@ -311,7 +348,7 @@ class ConsoleWebServer:
                         with parent._telemetry_lock:
                             parent._expire_chassis(time.monotonic())
                             if not parent.telemetry['manual_enabled']:
-                                raise PermissionError('请先确认底盘在线并切换到 TELEOP_ONLY')
+                                raise PermissionError('请确认底盘在线、IMU 就绪、无故障并完成手动接管')
                             parent._actions.put(('gripper', (parent._manual_session, (action, target_deg))))
                         self._send_json(200, {'ok': True})
                     elif path == '/api/clear_watchdog':

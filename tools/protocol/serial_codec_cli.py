@@ -6,6 +6,7 @@ import struct
 
 SOF = 0xA5
 VERSION = 0x02
+MAX_PAYLOAD = 32
 
 _CRC_NIBBLE = (
     0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401,
@@ -21,6 +22,10 @@ GOLDEN_VECTORS = {
 }
 
 
+class UnsupportedFrameError(ValueError):
+    """帧边界及 CRC 有效，但消息类型或其载荷长度未定义。"""
+
+
 def crc16_ibm(data: bytes) -> int:
     crc = 0xFFFF
     for byte in data:
@@ -31,8 +36,8 @@ def crc16_ibm(data: bytes) -> int:
 
 
 def pack_frame(msg_id: int, payload: bytes) -> bytes:
-    if len(payload) > 32:
-        raise ValueError(f'payload too long: {len(payload)} > 32')
+    if len(payload) > MAX_PAYLOAD:
+        raise ValueError(f'payload too long: {len(payload)} > {MAX_PAYLOAD}')
     body = bytes((VERSION, msg_id, len(payload))) + payload
     crc = crc16_ibm(body)
     return bytes((SOF,)) + body + struct.pack('<H', crc)
@@ -43,6 +48,8 @@ def unpack_frame(raw_hex: str) -> dict:
     if len(raw) < 6 or raw[0] != SOF or raw[1] != VERSION:
         raise ValueError('invalid SOF or protocol version')
     msg_id, length = raw[2], raw[3]
+    if length > MAX_PAYLOAD:
+        raise ValueError(f'payload too long: {length} > {MAX_PAYLOAD}')
     if len(raw) != 6 + length:
         raise ValueError(f'length mismatch: expected {6 + length}, got {len(raw)}')
     expected_crc = crc16_ibm(raw[1:4 + length])
@@ -75,7 +82,7 @@ def unpack_frame(raw_hex: str) -> dict:
         req_id, status, pos = struct.unpack('<IBh', payload)
         return {'type': 'gripper_ack', 'req_id': req_id, 'status': status,
                 'gripper_pos_deg': pos / 10.0}
-    raise ValueError(f'unsupported msg_id=0x{msg_id:02X} len={length}')
+    raise UnsupportedFrameError(f'unsupported msg_id=0x{msg_id:02X} len={length}')
 
 
 def self_test() -> None:
@@ -95,6 +102,10 @@ def self_test() -> None:
     for name, vec in GOLDEN_VECTORS.items():
         decoded = unpack_frame(vec)
         assert decoded['type'] == name
+    assert unpack_frame(GOLDEN_VECTORS['wheels']) == {
+        'type': 'wheels', 'stamp_ms': 12345, 'command_seq': 65535,
+        'angle_rad': [-1.0, 3.0, 0.5], 'rate_rad_s': [-70.0, 0.0, 12.345],
+    }
     print('serial_codec_cli self-test PASSED (5 golden vectors verified)')
 
 

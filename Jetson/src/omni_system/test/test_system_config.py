@@ -185,6 +185,23 @@ def _test_model_path_from_install_prefix(cfg) -> None:
         deep_share.mkdir(parents=True)
         climbed = compile_node_params(cfg, workspace_root=deep_share)
         assert climbed['detect_node']['seg_model_path'] == str(workspace_model.resolve())
+        # 自定义路径必须保留子目录，不可误用安装包默认同名引擎。
+        custom = root / 'Jetson' / 'models' / 'trial' / model.name
+        custom.parent.mkdir()
+        custom.write_bytes(b'trial')
+        custom_cfg = dict(cfg, vision=dict(cfg['vision'], seg_model_path='models/trial/' + model.name))
+
+        def selected():
+            params = compile_node_params(custom_cfg, workspace_root=deep_share, vision_share=perception_share)
+            return params['detect_node']['seg_model_path']
+
+        assert selected() == str(custom.resolve())
+        custom_cfg['vision']['seg_model_path'] = 'custom/' + model.name
+        assert selected() == str((deep_share / 'custom' / model.name).resolve())
+        custom_cfg['vision']['seg_model_path'] = str(custom)
+        assert selected() == str(custom.resolve())
+        custom_cfg['vision']['seg_model_path'] = model.name
+        assert selected() == str(model.resolve())
 
 
 def _empty_lists(value, found: list) -> None:
@@ -368,6 +385,23 @@ def test_zone_normalization_and_param_validation() -> None:
         raise AssertionError('min_linear_mps > max_linear_mps must fail')
     except ConfigError as exc:
         assert 'min_linear_mps' in str(exc)
+
+
+def test_chassis_loop_hz() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    cfg['chassis'].pop('loop_hz', None)
+    assert compile_node_params(cfg)['chassis_node']['loop_hz'] == 100.0
+    for hz in (25.1, 50, 1000):
+        cfg['chassis']['loop_hz'] = hz
+        assert compile_node_params(cfg)['chassis_node']['loop_hz'] == hz
+    for hz in (4, 20, 25, 1000.1):
+        cfg['chassis']['loop_hz'] = hz
+        try:
+            compile_node_params(cfg)
+        except ConfigError as exc:
+            assert 'chassis.loop_hz' in str(exc) and '100 Hz' in str(exc)
+        else:
+            raise AssertionError(f'invalid chassis.loop_hz accepted: {hz}')
 
 
 def test_console_serial_params() -> None:
@@ -603,8 +637,40 @@ def test_bringup_dry_run() -> None:
         assert ('system_console_node' in names) == (value == 'true')
         assert 'mission_node' in names
     for composed in ('false', 'true'):
+        # 验证实际启动动作和参数链，不止核对 preview 文本。
+        teleop_actions = setup(dict(args, profile='teleop', preview='false',
+                                    use_composable=composed, serial_device='/dev/pts/7'))
+        teleop_nodes = {item.name: item for item in teleop_actions if hasattr(item, 'name')}
+        chassis = 'omni_pipeline_container' if composed == 'true' else 'chassis_node'
+        assert set(teleop_nodes) == {
+            'robot_state_publisher', 'lifecycle_manager_node', 'system_console_node', chassis}
+        driver = teleop_nodes[chassis]
+        if composed == 'true':
+            driver, = driver.composable_node_descriptions
+            assert driver.name == 'chassis_node'
+        else:
+            assert driver.arguments == ['--managed']
+        cfg, = driver.parameters
+        console, = teleop_nodes['system_console_node'].parameters
+        manager, = teleop_nodes['lifecycle_manager_node'].parameters
+        assert cfg['serial_device'] == '/dev/pts/7' and cfg['baudrate'] == 921600
+        assert manager['managed_nodes'] == ['chassis_node'] and manager['autostart']
+        assert console['teleop_profile']
+        assert teleop_nodes[chassis].sigterm_timeout == '0.8'
+        for key in ('teleop_timeout_ms', 'max_linear_mps', 'max_wz_rad_s'):
+            assert console[key] == cfg[key]
+        observe = setup(dict(args, profile='observe', preview='false', use_composable=composed))
+        vision = 'detect_node' if composed == 'false' else 'omni_pipeline_container'
+        assert next(i for i in observe if getattr(i, 'name', None) == vision).sigterm_timeout == '2.5'
         actions = setup(dict(args, use_composable=composed, enable_console='true', preview='false'))
         nodes = {item.name: item for item in actions if hasattr(item, 'name')}
+        assert not nodes['system_console_node'].parameters[0]['teleop_profile']
+        assert nodes[chassis].sigterm_timeout == '0.8'
+        if composed == 'false':
+            assert nodes['detect_node'].sigterm_timeout == '2.5'
+            assert nodes['target_tracker_node'].sigterm_timeout == '2.5'
+            assert nodes['mission_node'].sigterm_timeout == '0.8'
+        assert nodes['lifecycle_manager_node'].parameters[0]['managed_nodes'] == list(MANAGED_LIFECYCLE_ORDER)
         event = SimpleNamespace(process_name='test', returncode=-9)
         stopping = SimpleNamespace(is_shutdown=True)
         running = SimpleNamespace(is_shutdown=False)
@@ -685,4 +751,5 @@ if __name__ == '__main__':
     test_gripper_projection()
     test_yaml_quoted_hash_and_commas()
     test_zone_normalization_and_param_validation()
+    test_chassis_loop_hz()
     print('test_system_config PASSED')

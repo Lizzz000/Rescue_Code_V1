@@ -27,6 +27,25 @@ void imagePacking()
   CHECK(vision_ros::makeBgrImageMessage(roi.clone(), header)->data == expected);
 }
 
+void calibrationPacking()
+{
+  Group group("calibration grayscale, resize before conversion, unchanged source stamp");
+  std_msgs::msg::Header header;
+  header.stamp.sec = 42;
+  header.frame_id = "camera_optical";
+  cv::Mat source(6, 9, CV_8UC3);
+  cv::RNG(71).fill(source, cv::RNG::UNIFORM, 0, 256);
+  const cv::Mat frame = source.colRange(0, 8);
+  cv::Mat small, gray;
+  cv::resize(frame, small, cv::Size(4, 3), 0, 0, cv::INTER_AREA);
+  cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
+  const auto packed = vision_ros::makeCalibrationImage(frame, header);
+  CHECK(packed->encoding == "mono8" && packed->width == 4 && packed->height == 3);
+  CHECK(packed->step == 4 && packed->data.size() * 12 == frame.total() * frame.elemSize());
+  CHECK(packed->header.stamp.sec == 42 && packed->header.frame_id == header.frame_id);
+  CHECK(packed->data == std::vector<std::uint8_t>(gray.datastart, gray.dataend));
+}
+
 void labelPacking()
 {
   Group group("mono8 publisher retains label bytes");
@@ -59,6 +78,7 @@ void invalidImage()
 int main()
 {
   imagePacking();
+  calibrationPacking();
   labelPacking();
   invalidImage();
   return finishTests("ROS image publisher layout");

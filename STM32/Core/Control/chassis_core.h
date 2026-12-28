@@ -547,6 +547,13 @@ static inline void ChassisCore_ApplyVelocity(ChassisCoreState *st, const Chassis
         return;
     }
     st->disable_streak = 0U;
+    /* 急停后先显式退出至失能。即使两帧在同一次串口解析中到达，
+     * 排队的 Enable 也不能覆盖主动制动。看门狗解锁仍须上方三帧。 */
+    if (st->mode == CHASSIS_MODE_ESTOP_BRAKE && cmd->mode == CHASSIS_MODE_ENABLE)
+    {
+        ChassisCore_ZeroCommand(st);
+        return;
+    }
     if ((st->flags & CHASSIS_FLAG_MOTOR_FAULT) != 0U)
     {
         st->mode = CHASSIS_MODE_DISABLE;

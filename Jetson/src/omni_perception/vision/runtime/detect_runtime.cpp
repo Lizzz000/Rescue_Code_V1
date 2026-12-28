@@ -97,6 +97,22 @@ void DetectRuntime::refreshTask()
     });
 }
 
+void DetectRuntime::renewTask()
+{
+  invalidate(nullptr, false);
+}
+
+std::uint64_t DetectRuntime::invalidate(const DetectFrame * failed, bool camera_changed)
+{
+  return stage_.renew(camera_changed, [this, failed] {
+      return !failed || (workers_.isRunning() &&
+        stage_.current(failed->generation, failed->camera_session));
+    }, [this] {return ports_.source_now();}, [this] {clearPendingFrames();},
+    [this](int mask, std::int64_t stamp_ns, std::uint64_t epoch) {
+      ports_.publish_task(mask, stamp_ns, epoch);
+    });
+}
+
 bool DetectRuntime::frameIsCurrent(const DetectFrame & frame, int task_bit) const
 {
   if (!workers_.isRunning() || !stage_.current(frame.generation, frame.camera_session)) {
@@ -213,9 +229,7 @@ void DetectRuntime::captureLoop()
       if (++consecutive_failures >= kMaxReadFailures || camera_->reconnectRequired()) {
         ports_.log(Log::Reopening, camera_->config().device + " stopped delivering frames; reopening");
         // 与最终发布共用闸门：重连之后，旧会话中已取走的帧和结果也不能再发布。
-        stage_.resetCamera([this] {
-            clearPendingFrames();
-          });
+        invalidate(nullptr, true);
         // 等推理线程放开全部在途旧表面之后，再把管线拉到 NULL。
         nvmm_.waitIdle();
         camera_->close();
@@ -253,6 +267,8 @@ void DetectRuntime::captureLoop()
     // 两个最新值邮箱共享只读帧；各自覆盖未消费帧，图像、源时间与相机会话始终随帧交接。
     // 阶段检查、赋代次与入槽同持采集锁，防止切阶段清槽后旧帧重新入槽。
     stage_.capture(frame.stamp_ns, [&](std::uint64_t admitted_generation) {
+        // read() 和原图转色都可能跨越会话边界。
+        if (generation != admitted_generation) {return;}
         // read() 可能跨越 seg → field 切换，纯 NVMM 帧不能交给场地识别。
         const bool segmentation = segActive();
         if (!segmentation && frame.image.empty()) {return;}
@@ -284,6 +300,7 @@ void DetectRuntime::inferenceLoop()
   FrameRateLimiter limits[2];
   std::uint64_t seen_generation = 0;
   std::uint64_t seen_camera_session = 0;
+  std::uint64_t invalid_generation = 0;
   cv::Size field_frame_size;
   while (workers_.isRunning()) {
     auto item = inference_slot_.take();
@@ -333,14 +350,19 @@ void DetectRuntime::inferenceLoop()
         completed.result = detector_->field(frame.image);
       }
     } catch (const vision::BackendError &) {
+      invalidate(&frame, false);
       throw;  // 后端失败由 WorkerGroup 关闭会话，禁止在损坏的 GPU 状态上继续交付。
     } catch (const std::exception & error) {
+      // 异常不能伪造成合法空画面。首次失败撤销旧目标和场地，连续失败不反复打断下游。
+      if (invalid_generation != frame.generation) {
+        invalid_generation = invalidate(&frame, false);
+      }
+      field_frame_size = {};
       ports_.log(Log::InferenceFailed, std::string(segmentation ? "seg" : "field") +
         " frame " + std::to_string(frame.sequence) + " failed: " + error.what());
-      // 这一帧改发空结果，下游不必一直拿着上一条有效目标。
-      if (segmentation) {completed.result.emplace<SegRun>();}
-      else {completed.result.emplace<FieldResult>();}
+      continue;
     }
+    invalid_generation = 0;
     // 后端可能跨越阶段切换；先丢弃过期结果，最终 ROS 发布仍用同一把锁复核。
     if (frameIsCurrent(frame, active)) {
       result_slot_.set(std::make_shared<CompletedFrame>(std::move(completed)));

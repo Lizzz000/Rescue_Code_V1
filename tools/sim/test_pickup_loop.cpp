@@ -65,6 +65,8 @@ void runPickup(double image_scale)
   MissionInput in;
   in.link_online = true;
   in.imu_ready = true;
+  in.chassis_disabled = true;
+  in.raw_detections_fresh = true;
   in.raw_robot_pose.valid = true;
   const auto ack = [&](const MissionOutput & cmd) {
       assert(cmd.gripper_cmd_seq != 0);
@@ -150,6 +152,8 @@ void runBlueObstacleMultiBlockPickup()
   MissionInput in;
   in.link_online = true;
   in.imu_ready = true;
+  in.chassis_disabled = true;
+  in.raw_detections_fresh = true;
   in.raw_robot_pose.valid = true;
   const auto ack = [&](const MissionOutput & cmd) {
       assert(cmd.gripper_cmd_seq != 0);

@@ -258,7 +258,8 @@ int runNodeRole(int argc, char ** argv)
     std::cerr << "runtime failure\n";
     result = 1;
   }
-  if (rclcpp::ok()) {rclcpp::shutdown();}
+  // 信号可先关闭上下文。仍需调用全局 shutdown，等待 ROS 信号线程退出。
+  rclcpp::shutdown();
   return result;
 }
 
@@ -313,7 +314,8 @@ int runLifecycleRole(int argc, char ** argv, bool managed = false)
     std::cerr << "runtime failure\n";
     result = 1;
   }
-  if (rclcpp::ok()) {rclcpp::shutdown();}
+  // SIGTERM 后 ok() 已为 false，不能跳过全局信号线程的回收。
+  rclcpp::shutdown();
   return result;
 }
 

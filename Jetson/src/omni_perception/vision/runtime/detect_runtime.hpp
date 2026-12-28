@@ -63,6 +63,7 @@ public:
   std::pair<double, double> rates() const;
   void setTask(int mask);
   void refreshTask();
+  void renewTask();
   bool supportsTask(int mask) const;
   bool hasSeg() const;
   bool hasField() const;
@@ -96,6 +97,7 @@ private:
   void readOptionalBgr(void * surface, cv::Mat & image);
   void wakeWaiters();
   void clearPendingFrames();
+  std::uint64_t invalidate(const DetectFrame * failed, bool camera_changed);
   bool frameIsCurrent(const DetectFrame & frame, int task_bit) const;
   bool segActive() const;
   bool fieldActive() const;

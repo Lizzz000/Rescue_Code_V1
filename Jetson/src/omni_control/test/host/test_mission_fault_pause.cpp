@@ -416,6 +416,66 @@ void testRejectedGripperFaultHold()
   assert(fsm.state() == MissionState::StartupPrep);
 }
 
+void testStartupDisableAndRejectedLatch()
+{
+  MissionConfig cfg;
+  cfg.auto_start = false;
+  cfg.operator_clear_required = false;
+  OmniMissionStateMachine fsm(cfg);
+  auto in = freshInput();
+  in.chassis_disabled = false;
+  assert(fsm.step(in).desired_drive_mode == 0U);
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  for (int i = 0; i < 4; ++i) {
+    in.now_s += 1.0;
+    const auto waiting = fsm.step(in);
+    assert(waiting.detail == "waiting_for_disable" && waiting.desired_drive_mode == 0U);
+    assert(!waiting.publish_twist && waiting.gripper_cmd_seq == 0U);
+  }
+  in.chassis_disabled = true;
+  const auto first = fsm.step(in);
+  assert(first.request_gripper_close && first.desired_drive_mode == 0U);
+  in.gripper_ack_seq = first.gripper_cmd_seq;
+  in.gripper_state = GripperFeedback::Rejected;
+  const auto retry = fsm.step(in);
+  assert(retry.gripper_cmd_seq != first.gripper_cmd_seq && retry.desired_drive_mode == 0U);
+  assert(fsm.step(in).gripper_cmd_seq == retry.gripper_cmd_seq);
+  in.gripper_ack_seq = retry.gripper_cmd_seq;
+  assert(fsm.step(in).detail == "startup_gripper_failed");
+  for (int i = 0; i < 6; ++i) {
+    in.now_s += cfg.fault_clear_hold_s + 1.0;
+    const auto blocked = fsm.step(in);
+    assert(fsm.state() == MissionState::FaultRecovery);
+    assert(blocked.desired_drive_mode == 0U && blocked.gripper_cmd_seq == 0U);
+    assert(!fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  }
+  assert(fsm.handleControl(MissionControlCmd::ClearFault, in.now_s));
+  const auto cleared = fsm.step(in);
+  assert(cleared.desired_drive_mode == 0U && fsm.state() == MissionState::StartupPrep);
+  in.gripper_state = GripperFeedback::Reached;
+  const auto new_attempt = fsm.step(in);
+  assert(new_attempt.request_gripper_close && new_attempt.desired_drive_mode == 0U);
+  assert(new_attempt.gripper_cmd_seq != retry.gripper_cmd_seq);
+  in.gripper_ack_seq = new_attempt.gripper_cmd_seq;
+  assert(fsm.step(in).desired_drive_mode == 2U);
+  assert(fsm.step(in).twist.vx > 0.0);
+  assert(fsm.handleControl(MissionControlCmd::Reset, in.now_s));
+  const auto stopped = fsm.step(in);
+  assert(stopped.desired_drive_mode == 0U && !stopped.publish_twist && !stopped.gripper_cmd_seq);
+
+  // 首次拒绝后只有超时，不等同于两次明确拒绝。仍按选定的自动清障策略执行。
+  assert(fsm.handleControl(MissionControlCmd::Start, in.now_s));
+  in.gripper_ack_seq = fsm.step(in).gripper_cmd_seq;
+  in.gripper_state = GripperFeedback::Rejected;
+  in.gripper_ack_seq = fsm.step(in).gripper_cmd_seq;
+  in.gripper_state = GripperFeedback::Timeout;
+  assert(fsm.step(in).detail == "startup_gripper_failed");
+  assert(fsm.step(in).desired_drive_mode == 0U);
+  in.now_s += cfg.fault_clear_hold_s + 1.0;
+  const auto recovered = fsm.step(in);
+  assert(recovered.detail == "recovered" && recovered.desired_drive_mode == 0U);
+}
+
 void testStartupLatchNeedsClear()
 {
   OmniMissionStateMachine fsm;
@@ -1352,6 +1412,7 @@ void runFaultPauseTests()
   testPauseKeepsGripperAck();
   testPauseResumesReleaseAndRealign();
   testStartupLatchNeedsClear();
+  testStartupDisableAndRejectedLatch();
   testRejectedGripperFaultHold();
   testMotionGuards();
   testStartupGripperFaultRecovery();

@@ -3,6 +3,7 @@
 
 import argparse
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic
 
 import cv2
@@ -13,6 +14,7 @@ from geometry import GroundCamera, header, measure, samples, solve, verify
 
 
 WHEELS = ['wheel_rear_joint', 'wheel_front_right_joint', 'wheel_front_left_joint']
+GRAY_TOPIC = '/detect_node/calibration_gray'
 STOP = (0., 0., 0.)
 FIT = [(v, 0., 0.) for v in (.14, -.14)] + [(0., v, 0.) for v in (.14, -.14)]
 FIT += [(0., 0., w) for w in (.48, -.48)]
@@ -24,7 +26,7 @@ def stamp(msg):
 
 
 class Recorder:
-    def __init__(self, node, camera):
+    def __init__(self, node, camera, image_topic=GRAY_TOPIC):
         from geometry_msgs.msg import Twist
         from omni_interfaces.msg import ChassisTelemetry
         from omni_interfaces.srv import SetDriveMode
@@ -44,20 +46,27 @@ class Recorder:
         self.frames = []
         self.start_time = 0.
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        node.create_subscription(Image, '/detect_node/image_raw', self.image, qos)
+        node.create_subscription(Image, image_topic, self.image, qos)
         node.create_subscription(JointState, '/joint_states', self.joints, 20)
         node.create_subscription(ChassisTelemetry, '/chassis/telemetry', self.telemetry, 20)
 
     def image(self, msg):
         t = stamp(msg)
-        if t < self.start_time or (self.frames and 0 <= t - self.frames[-1][0] < .025):
+        # 标定发布端已限帧。再次按间隔抽帧会把两个正常间隔拼成一次断流。
+        if t < self.start_time or (self.frames and t <= self.frames[-1][0]):
             return
-        if msg.encoding != 'bgr8' or (msg.width, msg.height) != self.camera.size:
-            raise ValueError('图像格式或分辨率与相机参数不匹配')
         rows = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
-        bgr = rows[:, :msg.width * 3].reshape(msg.height, msg.width, 3)
-        small = cv2.resize(bgr, (msg.width // 2, msg.height // 2), interpolation=cv2.INTER_AREA)
-        self.frames.append((t, cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)))
+        size = (msg.width, msg.height)
+        half = tuple(v // 2 for v in self.camera.size)
+        if msg.encoding == 'mono8' and size == half and msg.step >= msg.width:
+            gray = rows[:, :msg.width]
+        elif msg.encoding == 'bgr8' and size == self.camera.size:
+            bgr = rows[:, :msg.width * 3].reshape(msg.height, msg.width, 3)
+            small = cv2.resize(bgr, half, interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        else:
+            raise ValueError('图像格式或分辨率与相机参数不匹配')
+        self.frames.append((t, gray))
 
     def joints(self, msg):
         if stamp(msg) < self.start_time:
@@ -124,6 +133,15 @@ class Recorder:
         self.gyro.clear()
         self.wheels.clear()
 
+    def wait_for_image(self):
+        # 相机冷启动可能比静止采样更慢。保持失能，出图后再计入静止段。
+        self.reset_samples()
+        deadline = monotonic() + 5.
+        while not self.frames:
+            if monotonic() >= deadline:
+                raise RuntimeError('等待标定图像超时，请检查相机和 --image-topic')
+            self.collect(.05)
+
     def run(self, velocity, bias):
         self.reset_samples()
         self.collect(.35)
@@ -150,6 +168,7 @@ class Recorder:
         if self.node.count_publishers('/cmd_vel/autonomy'):
             raise RuntimeError('请先关闭自动任务')
         self.switch(self.mode.MODE_DISABLED)
+        self.wait_for_image()
         self.reset_samples()
         self.collect(1.5)
         self.check(self.mode.MODE_DISABLED)
@@ -160,24 +179,45 @@ class Recorder:
                 or abs(rates.mean()) > .08 or self.gyro[-1][0] - self.gyro[0][0] < .8):
             raise ValueError('静止采样不足或陀螺零偏异常')
         bias = rates.mean()
+        completed = False
         try:
             self.switch(self.mode.MODE_TELEOP_ONLY)
             geometry = solve([self.run(v, bias) for v in FIT])
             errors = verify(geometry, [self.run(v, bias) for v in CHECK])
             print('独立复测最大绝对误差 mm/mm/rad', errors)
+            completed = True
             return geometry
         finally:
-            self.publish(STOP)
+            # 零速话题失败时仍应通过独立服务禁用，不让清理错误覆盖中断原因。
+            try:
+                self.publish(STOP)
+            except Exception as error:
+                self.node.get_logger().warning(f'标定结束时发布零速失败 {error}')
             try:
                 self.switch(self.mode.MODE_DISABLED)
             except Exception as error:
+                if completed:
+                    raise
                 self.node.get_logger().warning(f'标定结束时禁用底盘失败 {error}')
+
+
+def write_header(path, geometry):
+    # 同目录完整写入后再替换，异常退出时保留上次可用的标定结果。
+    out = NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    tmp = Path(out.name)
+    try:
+        with out:
+            out.write(header(geometry))
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def main():
     default = Path(__file__).resolve().parents[2] / 'src/omni_system/config/robot.yaml'
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=default)
+    parser.add_argument('--image-topic', default=GRAY_TOPIC, help='旧版视觉节点可指定 /detect_node/image_raw')
     parser.add_argument('--output', type=Path, default=Path('chassis_calibration.h'))
     args = parser.parse_args()
     camera = GroundCamera(yaml.safe_load(args.config.read_text(encoding='utf-8')))
@@ -188,8 +228,8 @@ def main():
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node('chassis_calibration')
     try:
-        geometry = Recorder(node, camera).calibrate()
-        args.output.write_text(header(geometry), encoding='utf-8')
+        geometry = Recorder(node, camera, args.image_topic).calibrate()
+        write_header(args.output, geometry)
         print('已导出', args.output, geometry, sep='\n')
     finally:
         node.destroy_node()

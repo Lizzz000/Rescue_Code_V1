@@ -1,7 +1,7 @@
 #include "detect_task.h"
 #include <string.h>
 
-static error_t error_list[ERROR_LIST_LENGTH];
+static detect_error_t error_list[ERROR_LIST_LENGTH];
 
 static const uint16_t kOfflineTimeoutMs[ERROR_LIST_LENGTH] = {
     30U,   /* CHASSIS_MOTOR1_TOE (DM-H3510) */
@@ -73,7 +73,7 @@ bool toe_is_error(uint8_t toe)
     return error_list[toe].error_exist != 0U;
 }
 
-const error_t *get_error_list_point(void)
+const detect_error_t *get_error_list_point(void)
 {
     return error_list;
 }

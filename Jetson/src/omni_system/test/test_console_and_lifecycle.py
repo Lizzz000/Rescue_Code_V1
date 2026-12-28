@@ -101,7 +101,9 @@ def test_web_server_validation_and_actions() -> None:
         code, body = _post_json(f'{base}/api/lifecycle', {'command': 1, 'target_node': 'mission_node'})
         assert code == 200 and body['ok'] is True
         actions = srv.poll_actions()
-        assert ('drive_mode', 2) in actions
+        assert ('drive_mode', (2, 1)) in actions
+        srv.mode_accepted(1)
+        srv.update_telemetry({'link_online': True, 'imu_ready': True, 'drive_mode': DriveMode.AUTO})
         assert ('lifecycle', (1, 'mission_node')) in actions
         code, _ = _post_json(f'{base}/api/lifecycle', {'command': 1, 'target_node': None})
         assert code == 200 and srv.poll_actions() == [('lifecycle', (1, ''))]
@@ -124,10 +126,10 @@ def test_web_server_validation_and_actions() -> None:
         assert srv.poll_actions() == []
 
         # 急停及解除请求都立即清除已有遥控租约，并排入不同的 ROS 动作。
-        for endpoint, payload, action in (
-            ('/api/drive_mode', {'mode': 2}, ('drive_mode', 2)),
-            ('/api/drive_mode', {'mode': 3}, ('drive_mode', 3)),
-            ('/api/clear_estop', {}, ('clear_estop', None)),
+        for endpoint, payload, action, target, request in (
+            ('/api/drive_mode', {'mode': 2}, ('drive_mode', (2, 2)), 2, 2),
+            ('/api/drive_mode', {'mode': 3}, ('drive_mode', (3, 3)), 3, 3),
+            ('/api/clear_estop', {}, ('clear_estop', 4), 0, 4),
         ):
             srv.update_telemetry({'link_online': True, 'drive_mode': int(DriveMode.TELEOP_ONLY)})
             assert srv.manual_enabled()
@@ -139,6 +141,8 @@ def test_web_server_validation_and_actions() -> None:
             assert not srv.manual_enabled()
             stopped = teleop.sample_to_publish(time.monotonic())
             assert stopped is not None and (stopped.vx, stopped.vy, stopped.wz) == (0.0, 0.0, 0.0)
+            srv.mode_accepted(request)
+            srv.update_telemetry({'link_online': True, 'drive_mode': target})
 
         # NaN raw JSON rejection
         req = Request(
@@ -164,7 +168,7 @@ def test_manual_control_requires_takeover() -> None:
         try:
             base = f'http://127.0.0.1:{srv.port}/api'
             assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == 409
-            srv.update_telemetry({'link_online': True, 'drive_mode': DriveMode.AUTO})
+            srv.update_telemetry({'link_online': True, 'imu_ready': True, 'drive_mode': DriveMode.AUTO})
             expected = 200 if teleop_profile else 409
             assert _post_json(f'{base}/teleop', {'vx': 0.4})[0] == expected
             assert _post_json(f'{base}/gripper', {'action': 1})[0] == expected
@@ -186,7 +190,7 @@ def test_manual_control_requires_takeover() -> None:
             assert _post_json(f'{base}/release', {})[0] == 200
             assert _post_json(f'{base}/mission', {'command': 2})[0] == 200
             assert _post_json(f'{base}/drive_mode', {'mode': 3})[0] == 200
-            assert srv.poll_actions() == [('mission', 2), ('drive_mode', 3)]
+            assert srv.poll_actions() == [('mission', 2), ('drive_mode', (3, 1))]
         finally:
             srv.stop()
 
@@ -197,7 +201,7 @@ def test_chassis_silence_revokes_manual_control() -> None:
     srv.start()
     try:
         base = f'http://127.0.0.1:{srv.port}/api'
-        online = {'link_online': True, 'drive_mode': DriveMode.TELEOP_ONLY}
+        online = {'link_online': True, 'imu_ready': True, 'drive_mode': DriveMode.TELEOP_ONLY}
         with patch('omni_system.web_server.time') as clock:
             clock.monotonic.return_value = 10.0
             srv.update_telemetry(online)
@@ -218,8 +222,120 @@ def test_chassis_silence_revokes_manual_control() -> None:
             # 遥测线程先恢复，期间没有 HTTP 轮询，也必须丢弃旧租约。
             srv.update_telemetry(online)
             assert teleop.sample_to_publish(10.60).vx == 0.0
+            srv.update_telemetry({'vision_task': 'field', 'field': {'committed': True}})
+            assert srv.snapshot_telemetry()['field']['committed']
+            clock.monotonic.return_value = 10.91
+            assert srv.snapshot_telemetry()['field'] is None
+            srv.update_telemetry({'vision_task': 'seg'})
+            srv.update_telemetry({'field': {'committed': True}})
+            assert srv.snapshot_telemetry()['field'] is None
     finally:
         srv.stop()
+
+
+def test_http_chassis_bridge() -> None:
+    """使用真实 HTTP 和 ROS 回调，替代 DDS 发布器和服务客户端。"""
+    node = object.__new__(OmniConsoleNode)
+    node.teleop = TeleopState()
+    node.web = ConsoleWebServer(node.teleop, ROOT / 'web', port=0)
+    node._preview_qos = None
+    node._last_drive_mode = None
+    sent, pending, published, errors = [], [], [], []
+    node._report_action_error = errors.append
+    node.cmd_pub = SimpleNamespace(publish=published.append)
+
+    def service(req):
+        sent.append(getattr(req, 'mode', 'clear'))
+        return SimpleNamespace(add_done_callback=pending.append)
+
+    node.mode_client = node.clear_estop_client = SimpleNamespace(
+        service_is_ready=lambda: True, call_async=service)
+    msg = SimpleNamespace(
+        drive_mode=0, link_online=True, stm32_stamp_ms=1230, imu_ready=True,
+        stm32_enabled=False, wheels_valid=True, command_seq=65535, operator_override=True,
+        vx_mps=0.123, vy_mps=-0.234, wz_rad_s=0.5, gyro_z_rad_s=-0.66,
+        baudrate=921600, rx_frames=120, tx_frames=60, crc_errors=0, last_error='',
+        battery_v=24.5, gripper_pos_deg=0.0, gripper_state=0, last_gripper_req_id=0,
+        last_gripper_ack_status=0, watchdog_latched=False, motor_fault=False,
+        active_source=0, odom_x_m=0.4, odom_y_m=0.5, yaw_rad=0.6)
+    base = f'http://127.0.0.1:{node.web.port}/api'
+
+    def mode(value):
+        assert _post_json(base + '/drive_mode', {'mode': value})[0] == 200
+        node._on_tick()
+        assert sent[-1] == value
+
+    def ack(ok=True):
+        pending.pop(0)(SimpleNamespace(result=lambda: SimpleNamespace(accepted=ok)))
+
+    def telemetry(**changes):
+        vars(msg).update(changes)
+        node._on_telemetry(msg)
+        with urlopen(base + '/status', timeout=2.0) as resp:
+            return json.load(resp)
+
+    def teleop(expected):
+        assert _post_json(base + '/teleop', {'vx': 0.2, 'vy': -0.1, 'wz': 0.3})[0] == expected
+
+    node.web.start()
+    try:
+        request = SimpleNamespace(Request=SimpleNamespace)
+        with patch.multiple('omni_system.console_node', SetDriveMode=request, Trigger=request,
+                            Twist=lambda: SimpleNamespace(linear=SimpleNamespace(), angular=SimpleNamespace())):
+            with patch.object(node.mode_client, 'service_is_ready', return_value=False):
+                assert not telemetry()['drive_mode_ready']
+            status = telemetry()
+            assert status['drive_mode_ready']
+            for key in ('stm32_enabled', 'wheels_valid', 'command_seq', 'operator_override',
+                        'stm32_stamp_ms', 'baudrate', 'rx_frames', 'tx_frames', 'crc_errors',
+                        'vx_mps', 'vy_mps', 'wz_rad_s', 'gyro_z_rad_s'):
+                assert status[key] == getattr(msg, key)
+            teleop(409)
+            mode(1)
+            assert not telemetry(drive_mode=1)['manual_enabled']  # 遥测先于服务返回
+            ack()
+            assert not telemetry(drive_mode=0)['manual_enabled']  # 旧遥测
+            assert telemetry(drive_mode=1)['manual_enabled']
+            teleop(200)
+            node._on_tick()
+            v = published[-1]
+            assert (v.linear.x, v.linear.y, v.angular.z) == (0.2, -0.1, 0.3)
+            assert _post_json(base + '/release', {})[0] == 200
+            node._on_tick()
+            v = published[-1]
+            assert (v.linear.x, v.linear.y, v.angular.z) == (0, 0, 0)
+            for key, blocked in [('motor_fault', True), ('watchdog_latched', True), ('imu_ready', False)]:
+                teleop(200)
+                assert _post_json(base + '/gripper', {'action': 1})[0] == 200
+                assert not telemetry(**{key: blocked})['manual_enabled']
+                teleop(409)
+                assert _post_json(base + '/gripper', {'action': 1})[0] == 409
+                assert telemetry(**{key: not blocked})['manual_enabled']
+                assert not node.web.poll_actions()
+                resumed = node.teleop.sample_to_publish(time.monotonic())
+                assert resumed is None or resumed.vx == 0
+            mode(2)
+            mode(3)
+            ack()  # 迟到的自动应答不能解除急停的闭锁
+            assert not telemetry(drive_mode=1)['manual_enabled']
+            teleop(409)
+            ack()
+            assert telemetry(drive_mode=3)['pending_mode'] is None
+            teleop(409)
+            assert _post_json(base + '/clear_estop', {})[0] == 200
+            node._on_tick()
+            assert sent[-1] == 'clear'
+            ack()
+            assert not telemetry(drive_mode=0)['manual_enabled']
+            mode(1)
+            ack(False)
+            assert errors and not telemetry(drive_mode=1)['manual_enabled']
+            mode(0)
+            ack()
+            assert telemetry(drive_mode=0, wheels_valid=False)['command_seq'] is None
+            assert not telemetry(link_online=False, stm32_enabled=True)['stm32_enabled']
+    finally:
+        node.web.stop()
 
 
 def test_preview_subscription_demand() -> None:
@@ -379,6 +495,20 @@ def test_lifecycle_control_runtime_error() -> None:
     with patch('omni_system.lifecycle_manager.LifecycleControl', service):
         result = node._on_control(SimpleNamespace(target_node='', command=1), SimpleNamespace())
     assert not result.accepted and result.message == 'service closed'
+    # 不能阻塞执行器线程等锁，否则服务回调和心跳都可能饿死。
+    with node._lock:
+        result = node._on_control(SimpleNamespace(target_node='', command=1), SimpleNamespace())
+        assert not result.accepted and 'busy' in result.message
+        node._boot_done = False
+        node._on_boot_tick()
+        assert not node._boot_done
+    node._boot_timer = Mock()
+    node.coordinator = SimpleNamespace(bring_down=lambda *a, **kw: (True, 'deactivated'))
+    with patch('omni_system.lifecycle_manager.LifecycleControl', SimpleNamespace(
+            Request=SimpleNamespace(CMD_ACTIVATE=1, CMD_DEACTIVATE=2))):
+        result = node._on_control(SimpleNamespace(target_node='', command=2), SimpleNamespace())
+        assert result.accepted and node._boot_done
+        node._boot_timer.cancel.assert_called_once()
 
 
 def test_lifecycle_transition_budgets() -> None:
@@ -463,6 +593,7 @@ if __name__ == '__main__':
     test_web_server_validation_and_actions()
     test_manual_control_requires_takeover()
     test_chassis_silence_revokes_manual_control()
+    test_http_chassis_bridge()
     test_preview_subscription_demand()
     test_lifecycle_coordinator()
     print('test_console_and_lifecycle PASSED')

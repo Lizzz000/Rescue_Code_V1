@@ -273,3 +273,32 @@ TEST(FrameGate, ClearingHistoryKeepsTheLatestCutoff)
   EXPECT_TRUE(gate.accepts(2000000000, 2000000000));
   EXPECT_FALSE(gate.historyChanged(2000000000, "rear"));
 }
+
+TEST(TrackingAdapter, ReactivationAndSameTaskRenewalDiscardQueuedHits)
+{
+  FrameGate gate(1.0);
+  SegTracker core(TrackerParameters::validated(.25, 10, 3, .3, 3, .2, false));
+  const auto green = detection(40, "0");
+  const auto receive = [&](std::int64_t stamp, std::int64_t now) {
+      if (!gate.accepts(stamp, now)) {return RecognitionDetections{};}
+      auto output = core.update({green});
+      gate.record(stamp, "front", FrameGate::Clock::now());
+      return output;
+    };
+  std::optional<recognition::TaskSession> session;
+  for (std::uint64_t epoch = 1; epoch <= 2; ++epoch) {
+    const std::int64_t cutoff = 1000000000LL + 200000000LL * epoch;
+    recognition::TaskSession next{"seg", epoch, cutoff};
+    ASSERT_TRUE(recognition::isNewSession(session, next));
+    session = next;
+    gate.clear(cutoff);
+    core.reset();
+    // 更晚收到的旧会话通知不能将激活截止时间倒退。
+    gate.clear(cutoff - 150000000);
+    EXPECT_TRUE(receive(cutoff - 100000000, cutoff).empty());
+    EXPECT_TRUE(receive(cutoff + 1, cutoff + 1).empty());
+    EXPECT_TRUE(receive(cutoff + 2, cutoff + 2).empty());
+    EXPECT_EQ(receive(cutoff + 3, cutoff + 3).size(), 1u);
+    EXPECT_FALSE(recognition::isNewSession(session, next));
+  }
+}

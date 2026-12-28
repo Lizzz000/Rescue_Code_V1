@@ -103,8 +103,12 @@ void OmniMissionStateMachine::seekFirstSafeZone(const MissionInput & in, Mission
   const double max_rate = std::min(cfg_.safe_search_wz_rad_s, cfg_.nav_max_wz_rad_s);
   const auto half = selectedHalf(in, cfg_, delivery_.drop_side);
   const bool field = in.active_vision_task == "field";
+  if (!field || !in.field_frame_fresh) {
+    out.detail = "waiting_for_field";
+    return;
+  }
   // 进入己方搜索扇区后看到目标半区，就让视觉同时处理转向和平移。
-  const bool direct = field && half.visible && std::fabs(error) <= cfg_.safe_search_half_angle_rad;
+  const bool direct = half.visible && std::fabs(error) <= cfg_.safe_search_half_angle_rad;
   if (delivery_.safe_scan_dir == 0) {
     if (!delivery_.heading_ref_lost && !direct && std::fabs(error) > cfg_.nav_yaw_tol_rad) {
       out.twist.wz = clampAbs(cfg_.nav_kp_yaw * error, max_rate);
@@ -114,9 +118,7 @@ void OmniMissionStateMachine::seekFirstSafeZone(const MissionInput & in, Mission
     // 粗转完成后由画面修正摆车偏差，不再反复拉回名义航向。
     delivery_.safe_scan_dir = delivery_.drop_side == DropSide::Left ? 1 : -1;
   }
-  if (!field) {
-    out.detail = "waiting_for_field";
-  } else if (half.visible) {
+  if (half.visible) {
     enterState(MissionState::AlignSafeHalfZone, in.now_s);
     out.detail = "align_half";
   } else if (in.whole_valid) {
@@ -156,8 +158,16 @@ void OmniMissionStateMachine::navigateToSafeZone(const MissionInput & in, Missio
   out.publish_twist = true;
   if (delivery_.safe_step == SafeStep::Reacquire) {
     out.desired_vision_task = "field";
+    if (!in.field_frame_fresh) {
+      out.detail = "waiting_for_field";
+      return;
+    }
     const double elapsed = in.now_s - phase_start_s_;
     if (elapsed < kReacquireMaxRetreatS) {
+      if (in.active_vision_task != "field") {
+        out.detail = "waiting_for_field";
+        return;
+      }
       // 以到达最短退距时的帧号为基准，只接受之后采集的画面。
       if (!delivery_.reacquire_min_elapsed && elapsed >= kReacquireMinRetreatS) {
         delivery_.safe_field_seq = in.field_seq;
@@ -187,6 +197,10 @@ void OmniMissionStateMachine::navigateToSafeZone(const MissionInput & in, Missio
         delivery_.detour = planBlueDetour(cfg_.camera, in.raw_detections, cfg_.cargo_ids.blue,
           cfg_.blue_avoid_min_confidence, arena_pose_, goal_x, goal_y, goal_yaw,
           cfg_.blue_avoid_clearance_m, cfg_.blue_avoid_lookahead_m, cfg_.arena_half_extent_m);
+        if (delivery_.detour.blocked) {
+          out.detail = "blue_path_blocked";
+          return;
+        }
         if (delivery_.detour.active) {
           clampArenaGoal(delivery_.detour.side_step.x_m, delivery_.detour.side_step.y_m);
           clampArenaGoal(delivery_.detour.pass.x_m, delivery_.detour.pass.y_m);
@@ -218,7 +232,9 @@ void OmniMissionStateMachine::navigateToSafeZone(const MissionInput & in, Missio
   }
 
   out.desired_vision_task = "field";
-  if (in.active_vision_task != "field" || in.field_seq == delivery_.safe_field_seq) {
+  if (in.active_vision_task != "field" || !in.field_frame_fresh ||
+    in.field_seq == delivery_.safe_field_seq)
+  {
     if (in.now_s - phase_start_s_ >= cfg_.safe_wait_field_timeout_s) {
       delivery_.safe_step = SafeStep::Reacquire;
       phase_start_s_ = in.now_s;
@@ -244,6 +260,11 @@ void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutp
   // 每趟都用安全区实际横边纠偏，避免里程计漂移被误认为已经平行。
   const double yaw_err = in.field_yaw_error_rad;
   out.publish_twist = true;
+  if (!in.field_frame_fresh) {
+    delivery_.align_confirm_count = 0U;
+    out.detail = "waiting_for_field";
+    return;
+  }
   if (in.active_vision_task != "field" || !half.visible) {
     delivery_.align_confirm_count = 0U;
     if (first_fix) {
@@ -305,6 +326,16 @@ void OmniMissionStateMachine::alignSafeHalf(const MissionInput & in, MissionOutp
 void OmniMissionStateMachine::releaseAndRetreat(const MissionInput & in, MissionOutput & out)
 {
   out.desired_vision_task = "field";
+  if ((delivery_.release_step == ReleaseStep::VisualApproach ||
+    (delivery_.release_step == ReleaseStep::OpenGripper && gripper_.attempts == 0U)) &&
+    (!in.field_frame_fresh || in.active_vision_task != "field"))
+  {
+    delivery_.release_step = ReleaseStep::VisualApproach;
+    delivery_.align_confirm_count = 0U;
+    out.publish_twist = true;
+    out.detail = "waiting_for_field";
+    return;
+  }
   if (delivery_.release_step == ReleaseStep::VisualApproach) {
     out.publish_twist = true;
     if (in.now_s - phase_start_s_ >= cfg_.zone_align_timeout_s) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side C99 (STM32/Interface), C++17, zero-legacy-scan, and Python verification for Rescue_omni."""
+"""Host-side C99 (STM32/Core/Communication), C++17, zero-legacy-scan, and Python verification for Rescue_omni."""
 from __future__ import annotations
 
 import ast
@@ -210,10 +210,14 @@ def main() -> int:
         return 1
     skipped: list[str] = []
 
-    # 0. Verify STM32/Interface/ contains zero .c implementation files (pure C99 contract)
-    stm32_interface_c_files = list((REPO_ROOT / 'STM32' / 'Interface').rglob('*.c'))
-    assert not stm32_interface_c_files, f'Unexpected .c files in STM32/Interface/: {stm32_interface_c_files}'
-    print('[OK] STM32/Interface/ contains 0 .c files (interface contract only)')
+    core_includes = [
+        flag for folder in ('Algorithm', 'Bsp', 'Communication', 'Control', 'Devices', 'Inc', 'Task')
+        for flag in ('-I', f'../STM32/Core/{folder}')
+    ]
+    # Keep the serial protocol header-only.
+    protocol_sources = list((REPO_ROOT / 'STM32' / 'Core' / 'Communication').rglob('*.c'))
+    assert not protocol_sources, f'Unexpected .c files in STM32/Core/Communication/: {protocol_sources}'
+    print('[OK] STM32/Core/Communication/ contains 0 .c files (interface contract only)')
     _check_cmake_sources()
 
     with tempfile.TemporaryDirectory(prefix='omni_host_tests_') as tmp:
@@ -222,25 +226,23 @@ def main() -> int:
         # 1. C99 STM32 interface headers check
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
-            '-fsyntax-only', '../STM32/Interface/chassis_protocol.h',
+            *core_includes, '-fsyntax-only', '../STM32/Core/Communication/chassis_protocol.h',
         ], env)
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
-            '-fsyntax-only', '../STM32/Interface/chassis_hal_hooks.h',
+            *core_includes, '-fsyntax-only', '../STM32/Core/Bsp/chassis_hal_hooks.h',
         ], env)
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
-            '-fsyntax-only', '../STM32/Interface/chassis_core.h',
+            *core_includes, '-fsyntax-only', '../STM32/Core/Control/chassis_core.h',
         ], env)
 
         # 2. C99 golden-vector round trip, kinematics, watchdog, and 6-axis Quaternion INS
         ins_command = [
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
-            '-I', '../STM32/Interface',
-            '-I', '../STM32/components/devices',
-            '-I', '../STM32/components/algorithm',
-            '../STM32/components/algorithm/quaternion_ins.c',
-            '../STM32/components/algorithm/heading_eskf.c',
+            *core_includes,
+            '../STM32/Core/Algorithm/quaternion_ins.c',
+            '../STM32/Core/Algorithm/heading_eskf.c',
         ]
         for test in ('test_stm32_c99_protocol', 'test_heading'):
             exe = tmp_dir / f'{test}.exe'
@@ -252,38 +254,45 @@ def main() -> int:
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
             '-DDM_MOTOR_HOST_TEST',
-            '-I', '../STM32/bsp/boards',
-            '-I', '../STM32/application',
-            '../STM32/application/dm_motor_drv.c',
-            '../STM32/application/dm_motor_ctrl.c',
+            *core_includes,
+            '../STM32/Core/Devices/dm_motor_drv.c',
+            '../STM32/Core/Control/dm_motor_ctrl.c',
             '../tools/protocol/test_dm_h3510_protocol.c',
             '-o', str(dm_exe),
             '-lm',
         ], env)
         _run([str(dm_exe)], env)
 
+        # 仅本目标使用模拟寄存器。不要将桩 main.h 加入 core_includes。
+        uart_exe = tmp_dir / 'test_bsp_usart.exe'
+        _run([
+            gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', '-DBSP_UART_HOST_TEST',
+            '-I', '../tools/protocol/uart', '-I', '../STM32/Core/Bsp',
+            '-I', '../STM32/Core/Communication',
+            '../STM32/Core/Bsp/bsp_usart.c', '../tools/protocol/uart/test_bsp_usart.c',
+            '-o', str(uart_exe),
+        ], env)
+        _run([str(uart_exe)], env)
+
         # Jetson 编解码器与 C 板生产代码互通，只有串口与 CAN 外设用桩替换。
         motor_objects = []
-        for name in ('dm_motor_drv', 'dm_motor_ctrl', 'detect_task', 'chassis_task'):
+        for folder, name in (('Devices', 'dm_motor_drv'), ('Control', 'dm_motor_ctrl'),
+                             ('Task', 'detect_task'), ('Task', 'chassis_task')):
             obj = tmp_dir / f'{name}.o'
             _run([
                 gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
-                '-I', '../STM32/bsp/boards', '-I', '../STM32/components/devices',
-                '-I', '../STM32/components/algorithm',
-                '-I', '../STM32/application', '-I', '../STM32/Interface', '-I', '../STM32/Inc',
-                '-c', f'../STM32/application/{name}.c', '-o', str(obj),
+                *core_includes,
+                '-c', f'../STM32/Core/{folder}/{name}.c', '-o', str(obj),
             ], env)
             motor_objects.append(str(obj))
         heading_obj = tmp_dir / 'heading_eskf.o'
         _run([gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-c',
-              '../STM32/components/algorithm/heading_eskf.c', '-o', str(heading_obj)], env)
+              '../STM32/Core/Algorithm/heading_eskf.c', '-o', str(heading_obj)], env)
         motor_objects.append(str(heading_obj))
         motor_loop = tmp_dir / 'test_motor_loop.exe'
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
-            '-I', 'src/omni_control/include', '-I', 'src', '-I', '../STM32/bsp/boards',
-            '-I', '../STM32/components/devices', '-I', '../STM32/components/algorithm',
-            '-I', '../STM32/application', '-I', '../STM32/Inc',
+            '-I', 'src/omni_control/include', '-I', 'src', *core_includes,
             '../tools/protocol/test_motor_loop.cpp', *motor_objects,
             'src/omni_control/src/driver/control/velocity_arbiter.cpp',
             'src/omni_control/src/driver/chassis_session.cpp',

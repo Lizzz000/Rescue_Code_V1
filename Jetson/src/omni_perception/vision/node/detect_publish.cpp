@@ -170,13 +170,18 @@ bool DetectNode::publishField(const DetectFrame & frame, const FieldResult & run
 
 void DetectNode::publishRaw(const DetectFrame & frame)
 {
-  if (!rclcpp::ok(get_node_base_interface()->get_context()) || !rescue::qos::hasSubscribers(raw_pub_)) {return;}
+  if (!rclcpp::ok(get_node_base_interface()->get_context())) {return;}
+  const bool raw = rescue::qos::hasSubscribers(raw_pub_);
+  const bool calibration = rescue::qos::hasSubscribers(calibration_pub_);
+  if (!raw && !calibration) {return;}
   std_msgs::msg::Header header;
   header.stamp = rclcpp::Time(frame.stamp_ns);
   header.frame_id = params_.frame_id;
-  auto message = vision_ros::makeBgrImageMessage(frame.image, header);
+  auto gray = calibration ? vision_ros::makeCalibrationImage(frame.image, header) : nullptr;
+  auto message = raw ? vision_ros::makeBgrImageMessage(frame.image, header) : nullptr;
   runtime_->publishCurrent(frame, 0, [&] {
-    raw_pub_->publish(std::move(message));
+    if (gray) {calibration_pub_->publish(std::move(gray));}
+    if (message) {raw_pub_->publish(std::move(message));}
   });
 }
 
@@ -198,7 +203,8 @@ void DetectNode::publishStatus()
   status.seg_inference_ms = sample.seg_inference_ms;
   status.field_inference_ms = sample.field_inference_ms;
   status.raw_fps = sample.raw_fps;
-  status.raw_subscribers = rescue::qos::subscriberCount(raw_pub_);
+  status.raw_subscribers = rescue::qos::subscriberCount(raw_pub_) +
+    rescue::qos::subscriberCount(calibration_pub_);
   status.inference_replaced = sample.inference_replaced;
   status.raw_replaced = sample.raw_replaced;
   status.camera_reopens = sample.camera_reopens;
@@ -223,8 +229,7 @@ void DetectNode::publishStatus()
                        sample.seg_gpu_ms, sample.seg_post_ms,
                        sample.field_fps, sample.field_inference_ms, sample.field_gpu_ms,
                        sample.field_post_ms, sample.raw_fps,
-                       static_cast<unsigned long>(
-                         rescue::qos::subscriberCount(raw_pub_)),
+                       static_cast<unsigned long>(status.raw_subscribers),
                        static_cast<unsigned long>(sample.inference_replaced),
                        static_cast<unsigned long>(sample.raw_replaced),
                        static_cast<unsigned long>(sample.result_replaced));

@@ -28,14 +28,14 @@ typedef struct
     uint8_t error_exist;
     uint8_t is_lost;
     uint8_t data_is_error;
-} error_t;
+} detect_error_t;
 
 void detect_init(uint32_t now_ms);
 void detect_hook(uint8_t toe, uint32_t now_ms);
 void detect_set_data_error(uint8_t toe, bool is_error);
 void detect_tick(uint32_t now_ms);
 bool toe_is_error(uint8_t toe);
-const error_t *get_error_list_point(void);
+const detect_error_t *get_error_list_point(void);
 
 #ifdef __cplusplus
 }

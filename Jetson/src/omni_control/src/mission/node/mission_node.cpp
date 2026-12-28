@@ -60,6 +60,8 @@ MissionNode::CallbackReturn MissionNode::on_activate(const rclcpp_lifecycle::Sta
   }
   last_drive_mode_ = 255U;
   chassis_drive_mode_ = 255U;
+  input_.chassis_disabled = false;
+  clearVision(now().nanoseconds());
   last_drive_mode_req_s_ = -1.0;
   last_requested_vision_task_.clear();
   publishStatus("activated");
@@ -147,17 +149,22 @@ void MissionNode::onStepTimer()
     feedback_.expired(t_now))
   {
     input_.link_online = false;
+    input_.chassis_disabled = false;
     input_.raw_robot_pose.valid = false;
   }
   if (!target_window_.fresh(t_now)) {
     input_.target_valid = false;
   }
   if (!field_window_.fresh(t_now)) {
+    input_.field_frame_fresh = false;
     input_.whole_valid = false;
     input_.left_valid = false;
     input_.right_valid = false;
   }
   if (!detections_window_.fresh(t_now)) {
+    if (input_.raw_detections_fresh) {
+      fsm_.resetVisionConfirmation(input_.raw_detections_seq);
+    }
     input_.raw_detections_fresh = false;
   }
 
@@ -235,6 +242,10 @@ void MissionNode::onStepTimer()
     last_vision_req_s_ = t_now;
   }
 
+  // 重复请求失能会取消尚未发出的夹爪命令。启动事务已经由真实的失能回报授权。
+  if (out.gripper_cmd_seq != 0U && input_.chassis_disabled && out.desired_drive_mode == 0U) {
+    last_drive_mode_ = 0U;
+  }
   const bool mode_request_due = out.desired_drive_mode != last_drive_mode_ ||
     (chassis_drive_mode_ != out.desired_drive_mode &&
     (last_drive_mode_req_s_ < 0.0 || (t_now - last_drive_mode_req_s_) >= 0.30));

@@ -46,6 +46,7 @@ public:
 private:
   double monotonicNowSeconds() const;  // 返回单调时钟秒数（兼容仿真时间）
   void createInterfaces();
+  void clearVision(std::int64_t cutoff_ns);
   void onStepTimer();  // 50 Hz 状态机步进与指令下发
   void publishStatus(const std::string & detail);  // 发布任务状态摘要
   void publishZeroTwist();  // 发布零速度指令

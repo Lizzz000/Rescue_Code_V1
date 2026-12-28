@@ -50,14 +50,8 @@ void dm_motor_mark_reg_pending(uint16_t id, uint8_t cmd, uint8_t rid)
         {
             motor[i].tmp.pending_reg_cmd = cmd;
             motor[i].tmp.pending_reg_id  = rid;
-            if (cmd == 0x55U)
-            {
-                motor[i].tmp.write_flag = 1U;
-            }
-            else if (cmd == 0xAAU)
-            {
-                motor[i].tmp.save_flag = 1U;
-            }
+            motor[i].tmp.write_flag = (cmd == 0x55U);
+            motor[i].tmp.save_flag = (cmd == 0xAAU);
             return;
         }
     }
@@ -324,22 +318,24 @@ void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_t
         const uint8_t id_l = (uint8_t)(m->id & 0xFFU);
         const uint8_t id_h = (uint8_t)((m->id >> 8) & 0x07U);
 
-        if ((rx_data[0] == id_l) && (rx_data[1] == id_h) &&
-            (rx_data[2] == m->tmp.pending_reg_cmd))
+        if (rx_data[0] == id_l && rx_data[1] == id_h &&
+            (rx_data[2] == 0x33U || rx_data[2] == 0x55U || rx_data[2] == 0xAAU))
         {
-            if (((rx_data[2] == 0x33U) || (rx_data[2] == 0x55U)) &&
-                (dlc >= 8U) && (rx_data[3] == m->tmp.pending_reg_id))
+            /* 读写应答 8 字节，Flash 保存应答 4 字节。过期或错 RID 的应答
+             * 不得被误当成新的在线、速度或使能反馈。 */
+            const uint8_t expected_len = rx_data[2] == 0xAAU ? 4U : 8U;
+            if (dlc == expected_len && rx_data[2] == m->tmp.pending_reg_cmd &&
+                rx_data[3] == m->tmp.pending_reg_id)
             {
+                if (dlc == sizeof(m->tmp.last_reg_ack))
+                {
+                    memcpy(m->tmp.last_reg_ack, rx_data, sizeof(m->tmp.last_reg_ack));
+                    m->tmp.last_reg_ack_ms = now_tick;
+                }
                 receive_motor_data(m, rx_data);
                 m->tmp.pending_reg_cmd = 0U;
-                return;
             }
-            if ((rx_data[2] == 0xAAU) && (rx_data[3] == 0x01U))
-            {
-                receive_motor_data(m, rx_data);
-                m->tmp.pending_reg_cmd = 0U;
-                return;
-            }
+            return;
         }
     }
 
@@ -348,6 +344,13 @@ void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_t
         return;
     }
 
+    /* 完整的重复应答可能与失能轮速帧同长同 ID。短时逐字节比对，
+     * 不能只按位置低字节 0x33/0x55 排除真实反馈。 */
+    if (m->tmp.last_reg_ack[2] && now_tick - m->tmp.last_reg_ack_ms <= DM_MOTOR_OFFLINE_MS &&
+        memcmp(rx_data, m->tmp.last_reg_ack, sizeof(m->tmp.last_reg_ack)) == 0)
+    {
+        return;
+    }
     dm_motor_fbdata(m, rx_data);
     m->para.rx_cnt++;
     m->para.last_rx_tick = now_tick;

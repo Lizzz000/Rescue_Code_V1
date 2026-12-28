@@ -15,6 +15,7 @@ static uint16_t g_tx_id[8];
 static uint8_t  g_tx_data[8][8];
 static uint32_t g_tx_len[8];
 static uint32_t g_tx_count = 0U;
+static uint8_t g_tx_fail;
 
 static uint16_t g_rx_id = 0U;
 static uint8_t  g_rx_data[8];
@@ -48,7 +49,7 @@ uint8_t canx_send_data(hcan_t *hcan, uint16_t id, uint8_t *data, uint32_t len)
         memcpy(g_tx_data[g_tx_count], data, len);
     }
     g_tx_count++;
-    return 0U;
+    return g_tx_fail;
 }
 
 uint8_t canx_receive(hcan_t *hcan, uint16_t *rec_id, uint8_t *buf)
@@ -97,6 +98,13 @@ static void test_float_uint_clamping(void)
     assert(u_low == 0);
     assert(u_high == 65535);
     assert(u_nan == 0);
+    assert(float_to_uint(1.0f, -1.0f, 1.0f, -1) == 0);
+    assert(float_to_uint(1.0f, -1.0f, 1.0f, 32) == 0);
+    assert(float_to_uint(1.0f, -1.0f, 1.0f, 24) == 16777215);
+    assert(float_to_uint(1.0f, -1.0f, 1.0f, 30) == 1073741823);
+    assert(float_to_uint(nextafterf(1.0f, 0.0f), -1.0f, 1.0f, 30) <= 1073741823);
+    assert(uint_to_float(0, -1.0f, 1.0f, -1) == -1.0f);
+    assert(uint_to_float(0, -1.0f, 1.0f, 32) == -1.0f);
     assert(near_f(uint_to_float(u_low, -12.5f, 12.5f, 16), -12.5f, 0.001f));
     assert(near_f(uint_to_float(u_high, -12.5f, 12.5f, 16), 12.5f, 0.001f));
     assert(near_f(uint_to_float(999999, -1.0f, 1.0f, 12), 1.0f, 0.001f));
@@ -206,11 +214,19 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     reg_ack[3] = RID_PMAX;
     memcpy(&reg_ack[4], &pmax_reply, 4U);
 
+    reg_ack[3] = RID_VMAX;
+    mock_inject_rx(0x12U, reg_ack, 8U);
+    reg_ack[3] = RID_PMAX;
+    mock_inject_rx(0x12U, reg_ack, 4U);
+    assert(motor[Motor2].tmp.pending_reg_cmd == 0x33U);
+    assert(motor[Motor2].para.rx_cnt == 1U);
     mock_inject_rx(0x12U, reg_ack, 8U);
     assert(near_f(motor[Motor2].tmp.PMAX, 25.0f, 1e-6f));
     assert(motor[Motor2].tmp.pending_reg_cmd == 0U);
     assert(motor[Motor2].para.rx_cnt == 1U); /* Feedback counter unchanged */
     assert(near_f(motor[Motor2].para.pos, 3.5f, 0.002f));
+    dm_motor_rx_frame(&motor[Motor2], reg_ack, 8U, 1U);
+    assert(motor[Motor2].para.rx_cnt == 1U && motor[Motor2].para.last_rx_tick == 0U);
 
     /* Offline timeout polling */
     dm_motor_poll_online(DM_MOTOR_OFFLINE_MS + 10U);
@@ -235,6 +251,60 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     save_motor_data(0x123U, RID_CMODE);
     assert(g_tx_id[0] == 0x7FFU && g_tx_len[0] == 4U);
     assert(g_tx_data[0][0] == 0x23U && g_tx_data[0][1] == 0x01U && g_tx_data[0][2] == 0xAAU && g_tx_data[0][3] == 0x01U);
+
+    mock_tx_reset();
+    assert(spd_ctrl(&hcan1, 2U, NAN) != 0U && g_tx_count == 0U);
+    mit_ctrl(&hcan1, &motor[Motor2], 2U, 0.0f, 0.0f, 0.0f, 0.0f, NAN);
+    pos_ctrl(&hcan1, 2U, NAN, 0.0f);
+    psi_ctrl(&hcan1, 2U, 1.0f, 2.0f, INFINITY);
+    assert(g_tx_count == 0U);
+    g_tx_fail = 1U;
+    assert(write_motor_data(2U, RID_CMODE, 3U, 0U, 0U, 0U) != 0U);
+    assert(!motor[Motor2].tmp.write_flag && !motor[Motor2].tmp.pending_reg_cmd);
+    g_tx_fail = 0U;
+    assert(save_motor_data(2U, RID_CMODE) == 0U);
+    reg_ack[2] = 0xAAU;
+    reg_ack[3] = 1U;
+    mock_inject_rx(0x12U, reg_ack, 8U);
+    assert(motor[Motor2].tmp.save_flag);
+    mock_inject_rx(0x12U, reg_ack, 4U);
+    assert(!motor[Motor2].tmp.save_flag && !motor[Motor2].tmp.pending_reg_cmd);
+    assert(motor[Motor2].para.rx_cnt == 1U);
+
+    /* 失能位置码和速度高位可能与寄存器头相同，不能按前四字节去重。 */
+    reg_ack[2] = 0x33U;
+    reg_ack[3] = RID_PMAX;
+    reg_ack[6] = 38U;
+    reg_ack[7] = 31U;
+    dm_motor_rx_frame(&motor[Motor2], reg_ack, 8U, 2U);
+    assert(motor[Motor2].para.rx_cnt == 2U && motor[Motor2].para.Tmos == 38.0f);
+    memcpy(&reg_ack[4], &pmax_reply, 4U);
+    dm_motor_rx_frame(&motor[Motor2], reg_ack, 8U, DM_MOTOR_OFFLINE_MS + 1U);
+    assert(motor[Motor2].para.rx_cnt == 3U);
+}
+
+static void test_ack_and_feedback_tick_wrap(void)
+{
+    const uint32_t start = UINT32_MAX - 8U;
+    const float vmax = 40.0f;
+    uint8_t ack[8] = {0x01, 0x00, 0x33, RID_VMAX};
+    uint8_t fb[8] = {0x11, 0x80, 0x00, 0x7F, 0xF8, 0x00, 40, 31};
+    motor_t *m = &motor[Motor1];
+    dm_motor_init();
+    mock_tx_reset();
+    assert(read_motor_data(m->id, RID_VMAX) == 0U);
+    memcpy(&ack[4], &vmax, sizeof(vmax));
+    dm_motor_rx_frame(m, ack, 8U, start);
+    assert(m->tmp.VMAX == vmax && !m->tmp.pending_reg_cmd && !m->para.online);
+    dm_motor_rx_frame(m, fb, 8U, start + 2U);
+    // 毫秒计数回绕后，窗口末端的重复应答不能覆盖真实状态或延长在线时间。
+    dm_motor_rx_frame(m, ack, 8U, start + DM_MOTOR_OFFLINE_MS);
+    assert(m->para.rx_cnt == 1U && m->para.last_rx_tick == start + 2U);
+    assert(m->para.state == DM_STATE_ENABLE && m->para.v_int == 2047);
+    dm_motor_poll_online(start + 2U + DM_MOTOR_OFFLINE_MS);
+    assert(m->para.online);
+    dm_motor_poll_online(start + 3U + DM_MOTOR_OFFLINE_MS);
+    assert(!m->para.online);
 }
 
 int main(void)
@@ -243,6 +313,7 @@ int main(void)
     test_float_uint_clamping();
     test_commands_and_modes();
     test_reg_ack_disambiguation_and_feedback();
+    test_ack_and_feedback_tick_wrap();
     printf("test_dm_h3510_protocol PASSED\n");
     return 0;
 }

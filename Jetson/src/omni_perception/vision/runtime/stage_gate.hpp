@@ -73,15 +73,22 @@ public:
     announce(active(), cutoff(), generation());
   }
 
-  // 重连使在途结果失效，但不改变识别阶段；锁序与 transition() 一致。
-  // flush 只清待处理邮箱，不等待工作线程，也不能再次获取发布锁。
-  template<class Flush>
-  void resetCamera(Flush flush)
+  // 同一任务重新开始。锁内检查故障帧身份，旧任务的迟到异常不能撤销新任务。
+  // 与切换共用锁序，公布新截止时间前清掉所有待处理帧。返回 0 表示已过期。
+  template<class Valid, class Clock, class Flush, class Announce>
+  std::uint64_t renew(bool camera_changed, Valid valid, Clock clock, Flush flush, Announce announce)
   {
     auto publication = lockPublication();
-    std::lock_guard<std::mutex> capture(capture_mutex_);
-    camera_session_.fetch_add(1);
-    flush();
+    {
+      std::lock_guard<std::mutex> capture(capture_mutex_);
+      if (!valid()) {return 0;}
+      cutoff_.store(std::max(cutoff(), static_cast<std::int64_t>(clock())));
+      generation_.fetch_add(1);
+      if (camera_changed) {camera_session_.fetch_add(1);}
+      flush();
+    }
+    announce(active(), cutoff(), generation());
+    return generation();
   }
 
   // admit 持有采集锁，只完成帧准入和入槽；不要从中获取发布锁，否则与 transition() 的顺序相反。
@@ -89,7 +96,7 @@ public:
   void capture(std::int64_t stamp, Admit admit)
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (stamp >= cutoff() && active() != 0) {admit(generation());}
+    if (cutoff() > 0 && stamp >= cutoff() && active() != 0) {admit(generation());}
   }
 
 private:

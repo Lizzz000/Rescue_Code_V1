@@ -60,10 +60,13 @@ ChassisNode::CallbackReturn ChassisNode::on_configure(const rclcpp_lifecycle::St
     cfg.arbiter_limits.teleop_timeout = std::chrono::milliseconds(teleop_timeout_ms);
     cfg.arbiter_limits.cmd_timeout = std::chrono::milliseconds(cmd_timeout_ms);
     loop_hz_ = rescue::declareRequired<double>(*this, "loop_hz");
+    // 取数周期须短于停车确认允许的 40 ms 主机间隔。
+    if (!std::isfinite(loop_hz_) || loop_hz_ <= 25.0 || loop_hz_ > 1000.0) {
+      throw rescue::ConfigurationError("chassis.loop_hz must be in (25, 1000] Hz (100 Hz recommended)");
+    }
 
     // 校验限速、防静摩擦、加加速度与超时参数范围
-    if (!std::isfinite(loop_hz_) || loop_hz_ <= 1.0 || loop_hz_ > 1000.0 ||
-      !std::isfinite(cfg.arbiter_limits.max_linear_mps) || cfg.arbiter_limits.max_linear_mps < 0.0 ||
+    if (!std::isfinite(cfg.arbiter_limits.max_linear_mps) || cfg.arbiter_limits.max_linear_mps < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.max_wz_rad_s) || cfg.arbiter_limits.max_wz_rad_s < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.min_linear_mps) || cfg.arbiter_limits.min_linear_mps < 0.0 ||
       !std::isfinite(cfg.arbiter_limits.min_wz_rad_s) || cfg.arbiter_limits.min_wz_rad_s < 0.0 ||
@@ -200,6 +203,7 @@ ChassisNode::CallbackReturn ChassisNode::on_activate(const rclcpp_lifecycle::Sta
   if (ret != CallbackReturn::SUCCESS) {
     return ret;
   }
+  session_->requireStopFeedback();
   publishSnapshot();
   const auto period_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::duration<double>(1.0 / loop_hz_));

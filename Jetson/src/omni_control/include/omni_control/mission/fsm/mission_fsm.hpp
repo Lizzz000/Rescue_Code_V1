@@ -67,6 +67,8 @@ struct MissionInput
   Pose2D raw_robot_pose{};
 
   bool link_online{false};
+  // 启动夹爪前需同时确认驱动已切换到失能模式、下位机已撤销使能。
+  bool chassis_disabled{false};
   bool operator_override{false};
   bool odom_reset{false};
   bool imu_ready{false};
@@ -86,6 +88,8 @@ struct MissionInput
   double target_norm_y{0.5};
 
   std::uint64_t field_seq{0U};
+  // 当前相机仍在产出场地帧。空场景可继续搜索，断流时不能按空场景处理。
+  bool field_frame_fresh{false};
   double field_yaw_error_rad{0.0};
   double yaw_rate_rad_s{0.0};
   bool whole_valid{false};
@@ -232,6 +236,7 @@ public:
 
   MissionOutput step(const MissionInput & in);
   bool handleControl(MissionControlCmd cmd, double now_s);
+  void resetVisionConfirmation(std::uint32_t detections_seq);
 
   const MissionConfig & config() const noexcept { return cfg_; }
   MissionState state() const noexcept { return state_; }
@@ -336,6 +341,7 @@ private:
     bool unverified_grasp{false};
     bool waiting{false};
     bool wants_open{false};
+    std::uint32_t rejected_attempts{0U};
     std::uint32_t attempts{0U};
     std::uint32_t cmd_seq{0U};
     double wait_start_s{-1.0};
@@ -405,6 +411,7 @@ private:
     MissionState resume_state{MissionState::Idle};
     double pause_started_s{-1.0};
     std::string software_fault;
+    bool startup_rejected{false};
     bool clear_fault_requested{false};
     double fault_healthy_since_s{-1.0};
 

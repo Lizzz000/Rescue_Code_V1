@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
 
+if(NOT CMAKE_TOOLCHAIN_FILE)
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_LIST_DIR}/cmake/arm-none-eabi-gcc.cmake")
+endif()
+
 project(rescue_omni_stm32 C ASM)
 
 set(CMAKE_C_STANDARD 99)
@@ -13,29 +17,29 @@ set(MCU_FLAGS
     -mthumb
 )
 
-# DJI RoboMaster Type-C official directory layout + Damiao DM-H3510 motor layer
+# RoboMaster Type-C + Damiao DM-H3510
 set(USER_SOURCES
-    Src/main.c
-    Src/gpio.c
-    Src/can.c
-    Src/tim.c
-    Src/stm32f4xx_it.c
-    Src/stm32f4xx_hal_msp.c
-    Src/system_stm32f4xx.c
-    Src/syscalls.c
-    bsp/boards/bsp_can.c
-    bsp/boards/bsp_usart.c
-    bsp/boards/bsp_adc.c
-    bsp/boards/bsp_dwt.c
-    bsp/boards/bsp_imu_pwm.c
-    bsp/boards/bsp_led.c
-    components/devices/BMI088driver.c
-    components/algorithm/quaternion_ins.c
-    components/algorithm/heading_eskf.c
-    application/dm_motor_drv.c
-    application/dm_motor_ctrl.c
-    application/detect_task.c
-    application/chassis_task.c
+    Core/Src/main.c
+    Core/Src/gpio.c
+    Core/Src/can.c
+    Core/Src/tim.c
+    Core/Src/stm32f4xx_it.c
+    Core/Src/stm32f4xx_hal_msp.c
+    Core/Src/system_stm32f4xx.c
+    Core/Src/syscalls.c
+    Core/Bsp/bsp_can.c
+    Core/Bsp/bsp_usart.c
+    Core/Bsp/bsp_adc.c
+    Core/Bsp/bsp_dwt.c
+    Core/Bsp/bsp_imu_pwm.c
+    Core/Bsp/bsp_led.c
+    Core/Devices/BMI088driver.c
+    Core/Algorithm/quaternion_ins.c
+    Core/Algorithm/heading_eskf.c
+    Core/Devices/dm_motor_drv.c
+    Core/Control/dm_motor_ctrl.c
+    Core/Task/detect_task.c
+    Core/Task/chassis_task.c
 )
 
 set(HAL_SOURCES
@@ -66,12 +70,13 @@ add_executable(${PROJECT_NAME}
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
-    Inc
-    Interface
-    bsp/boards
-    components/devices
-    components/algorithm
-    application
+    Core/Algorithm
+    Core/Bsp
+    Core/Communication
+    Core/Control
+    Core/Devices
+    Core/Inc
+    Core/Task
     Drivers/STM32F4xx_HAL_Driver/Inc
     Drivers/STM32F4xx_HAL_Driver/Inc/Legacy
     Drivers/CMSIS/Device/ST/STM32F4xx/Include

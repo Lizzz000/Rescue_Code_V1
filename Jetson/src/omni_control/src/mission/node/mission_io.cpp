@@ -10,7 +10,6 @@ namespace omni_control
 
 using omni_control_mission::GripperFeedback;
 using omni_control_mission::MissionControlCmd;
-using omni_control_mission::NormDetection;
 
 namespace
 {
@@ -23,6 +22,21 @@ bool acceptObservation(
          window.accept(stamp_ns, now_ns, arrival_s);
 }
 }  // namespace
+
+void MissionNode::clearVision(std::int64_t cutoff_ns)
+{
+  field_window_.clear(cutoff_ns);
+  target_window_.clear(cutoff_ns);
+  detections_window_.clear(cutoff_ns);
+  input_.field_frame_fresh = false;
+  input_.whole_valid = false;
+  input_.left_valid = false;
+  input_.right_valid = false;
+  input_.target_valid = false;
+  input_.raw_detections_fresh = false;
+  input_.raw_detections.clear();
+  fsm_.resetVisionConfirmation(input_.raw_detections_seq);
+}
 
 void MissionNode::createInterfaces()
 {
@@ -58,6 +72,8 @@ void MissionNode::createInterfaces()
         pose_finite ? msg->yaw_rad : 0.0,
         msg->link_online && pose_finite};
       chassis_drive_mode_ = msg->drive_mode;
+      input_.chassis_disabled = msg->link_online && msg->drive_mode == msg->MODE_DISABLED &&
+        !msg->stm32_enabled && !msg->operator_override;
       // 外部遥控在 AUTO 下仍有速度优先权。接管期间不能继续累计进爪或退坡时间。
       const bool manual = msg->operator_override || msg->active_source == msg->SOURCE_TELEOP;
       if (!msg->link_online || manual || msg->watchdog_latched ||
@@ -90,15 +106,7 @@ void MissionNode::createInterfaces()
       if (!recognition::isNewSession(vision_session_, next)) {
         return;
       }
-      field_window_.clear(cutoff);
-      target_window_.clear(cutoff);
-      detections_window_.clear(cutoff);
-      input_.whole_valid = false;
-      input_.left_valid = false;
-      input_.right_valid = false;
-      input_.target_valid = false;
-      input_.raw_detections_fresh = false;
-      input_.raw_detections.clear();
+      clearVision(cutoff);
       vision_session_ = next;
       input_.active_vision_task = msg->task;
     },
@@ -110,8 +118,9 @@ void MissionNode::createInterfaces()
       if (!acceptObservation(field_window_, msg->header, now().nanoseconds(), monotonicNowSeconds())) {
         return;
       }
-      ++input_.field_seq;
+      input_.field_frame_fresh = !msg->valid || !msg->committed;
       if (!omni_control_mission::field_geometry::validObservation(*msg)) {
+        if (input_.field_frame_fresh) {++input_.field_seq;}
         input_.whole_valid = false;
         input_.left_valid = false;
         input_.right_valid = false;
@@ -127,6 +136,8 @@ void MissionNode::createInterfaces()
         input_.whole_valid = input_.left_valid = input_.right_valid = false;
         return;
       }
+      ++input_.field_seq;
+      input_.field_frame_fresh = true;
       input_.field_yaw_error_rad = *yaw_err;
       input_.whole_valid = clean.whole_center.valid;
       input_.whole_norm_x = clean.whole_center.x;
@@ -174,32 +185,14 @@ void MissionNode::createInterfaces()
         return;
       }
       ++input_.raw_detections_seq;
-      input_.raw_detections.clear();
-      input_.raw_detections_fresh = false;
-      if (params_.image_width <= 0 || params_.image_height <= 0) {
-        return;
+      input_.raw_detections_fresh = omni_control_mission::normalizeDetections(
+        msg->detections, params_.image_width, params_.image_height, input_.raw_detections);
+      if (!input_.raw_detections_fresh) {
+        // 同一源帧派生的目标即使晚于原始检测到达，也不能被用来驱动底盘。
+        target_window_.clear(rclcpp::Time(msg->header.stamp).nanoseconds() + 1);
+        input_.target_valid = false;
+        fsm_.resetVisionConfirmation(input_.raw_detections_seq);
       }
-      const double width = static_cast<double>(params_.image_width);
-      const double height = static_cast<double>(params_.image_height);
-      input_.raw_detections.reserve(msg->detections.size());
-      for (const auto & detection : msg->detections) {
-        const double cx = detection.bbox.center.position.x;
-        const double cy = detection.bbox.center.position.y;
-        if (!RecognitionValidation::axisAlignedBox(detection.bbox) || detection.results.empty()) {
-          continue;
-        }
-        const auto & hypothesis = detection.results.front().hypothesis;
-        if (!RecognitionValueValidation::hypothesis(hypothesis.class_id, hypothesis.score)) {continue;}
-        NormDetection item;
-        item.cx = cx / width;
-        item.cy = cy / height;
-        item.w = detection.bbox.size_x / width;
-        item.h = detection.bbox.size_y / height;
-        item.class_id = RecognitionValueValidation::classId(hypothesis.class_id);
-        item.score = hypothesis.score;
-        input_.raw_detections.push_back(std::move(item));
-      }
-      input_.raw_detections_fresh = true;
     });
 
   control_srv_ = create_service<omni_interfaces::srv::MissionControl>(
@@ -245,16 +238,7 @@ void MissionNode::createInterfaces()
         input_.odom_reset = false;
         input_.gripper_ack_seq = 0U;
         input_.gripper_state = GripperFeedback::Idle;
-        const auto reset_cutoff = now().nanoseconds();
-        field_window_.clear(reset_cutoff);
-        target_window_.clear(reset_cutoff);
-        detections_window_.clear(reset_cutoff);
-        input_.whole_valid = false;
-        input_.left_valid = false;
-        input_.right_valid = false;
-        input_.target_valid = false;
-        input_.raw_detections_fresh = false;
-        input_.raw_detections.clear();
+        clearVision(now().nanoseconds());
         last_requested_vision_task_.clear();
         last_vision_req_s_ = -1.0;
       }

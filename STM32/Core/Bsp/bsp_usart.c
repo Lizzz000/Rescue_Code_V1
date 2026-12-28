@@ -5,6 +5,7 @@
 
 #define JETSON_BAUD 921600U
 #define RX_ERRORS (USART_SR_ORE | USART_SR_NE | USART_SR_FE | USART_SR_PE)
+#define MIRROR_BURST_BYTES 36U
 
 /* 单生产者、单消费者。8 位下标自然回绕，留一格区分满和空。 */
 static volatile uint8_t rx_data[UINT8_MAX + 1U];
@@ -21,10 +22,16 @@ typedef struct
 
 static UartTx jetson_tx;
 static UartTx debug_tx;
+/* 队列只由 TIM3 访问。USART6 中断仅消费已复制到 debug_tx 的分段。 */
+static uint8_t mirror_pending[sizeof(debug_tx.data)];
+static size_t mirror_len;
+static bool mirror_gap;
 
 void bsp_usart_init(void)
 {
     GPIO_InitTypeDef pins = {0};
+    mirror_len = 0U;
+    mirror_gap = false;
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOG_CLK_ENABLE();
@@ -99,12 +106,30 @@ bool bsp_usart_write(const uint8_t *src, size_t size)
         return false;
     }
     start_tx(USART1, &jetson_tx, src, size);
-    /* 调试口忙时跳过本帧，不阻塞主链路。 */
-    if ((USART6->CR1 & USART_CR1_TXEIE) == 0U)
+    /* 调试口积压时只丢整批新数据，绝不反压主串口。 */
+    if (size <= sizeof(mirror_pending) - mirror_len)
     {
-        start_tx(USART6, &debug_tx, src, size);
+        memcpy(mirror_pending + mirror_len, src, size);
+        mirror_len += size;
     }
     return true;
+}
+
+void bsp_usart_debug_tick(void)
+{
+    /* DAPLink 在 70 字节连续突发的 64 字节边界附近偶有丢字节。
+     * 常规轮帧 36 B 和遥测 34 B 分两次发，起始时刻至少相隔两个控制拍。 */
+    if (mirror_gap)
+    {
+        mirror_gap = false;
+        return;
+    }
+    if (!mirror_len || (USART6->CR1 & USART_CR1_TXEIE) != 0U) {return;}
+    const size_t n = mirror_len < MIRROR_BURST_BYTES ? mirror_len : MIRROR_BURST_BYTES;
+    start_tx(USART6, &debug_tx, mirror_pending, n);
+    mirror_len -= n;
+    if (mirror_len) {memmove(mirror_pending, mirror_pending + n, mirror_len);}
+    mirror_gap = true;
 }
 
 static void send_next(USART_TypeDef *uart, UartTx *tx)

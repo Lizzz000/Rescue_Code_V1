@@ -64,7 +64,9 @@ DetectNode::CallbackReturn DetectNode::on_configure(const rclcpp_lifecycle::Stat
     params_.loadParameters(*this);
     runtime_ = std::make_unique<DetectRuntime>(DetectRuntime::Ports{
       [this] {return now().nanoseconds();},
-      [this] {return rescue::qos::hasSubscribers(raw_pub_);},
+      [this] {
+        return rescue::qos::hasSubscribers(raw_pub_) || rescue::qos::hasSubscribers(calibration_pub_);
+      },
       [this] {
         return rescue::qos::hasSubscribers(seg_mask_pub_);
       },
@@ -123,7 +125,7 @@ DetectNode::CallbackReturn DetectNode::on_activate(const rclcpp_lifecycle::State
   }
   try {
     failure_handled_ = false;
-    runtime_->refreshTask();
+    runtime_->renewTask();
     runtime_->start(static_cast<bool>(raw_pub_));
     publishStatus();
     status_timer_ = create_wall_timer(std::chrono::seconds(1), [this] {
@@ -161,6 +163,7 @@ DetectNode::CallbackReturn DetectNode::on_deactivate(const rclcpp_lifecycle::Sta
   status_timer_.reset();
   if (runtime_) {
     runtime_->stop();
+    runtime_->renewTask();
     publishStatus();
   }
   RCLCPP_INFO(get_logger(), "detect_node deactivated");
@@ -196,6 +199,7 @@ void DetectNode::releaseResources()
     runtime_.reset();
   }
   raw_pub_.reset();
+  calibration_pub_.reset();
   processed_pub_.reset();
   preview_pub_.reset();
   seg_det_pub_.reset();
@@ -260,6 +264,8 @@ void DetectNode::createRosOutputs()
   if (params_.publish_raw) {
     raw_pub_ = create_publisher<sensor_msgs::msg::Image>(
       "~/image_raw", rescue::qos::sensorDataQos(1));
+    calibration_pub_ = create_publisher<sensor_msgs::msg::Image>(
+      "~/calibration_gray", rescue::qos::sensorDataQos(1));
   }
   if (params_.publish_processed) {
     processed_pub_ = create_publisher<sensor_msgs::msg::Image>(

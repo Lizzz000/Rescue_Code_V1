@@ -5,6 +5,7 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,24 @@ inline std::unique_ptr<sensor_msgs::msg::Image> makeBgrImageMessage(
   message->encoding = sensor_msgs::image_encodings::BGR8;
   message->is_bigendian = 0;
   detail::packPixels(image, *message);
+  return message;
+}
+
+// 与标定脚本原有的 INTER_AREA 缩放、BGR 转灰度顺序一致，避免跨进程传整幅彩色原图。
+inline std::unique_ptr<sensor_msgs::msg::Image> makeCalibrationImage(
+  const cv::Mat & bgr, const std_msgs::msg::Header & header)
+{
+  if (bgr.type() != CV_8UC3 || bgr.cols < 2 || bgr.rows < 2) {
+    throw std::invalid_argument("calibration needs a BGR image of at least 2x2");
+  }
+  cv::Mat small, gray;
+  cv::resize(bgr, small, cv::Size(bgr.cols / 2, bgr.rows / 2), 0, 0, cv::INTER_AREA);
+  cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
+  auto message = std::make_unique<sensor_msgs::msg::Image>();
+  message->header = header;
+  message->encoding = sensor_msgs::image_encodings::MONO8;
+  message->is_bigendian = 0;
+  detail::packPixels(gray, *message);
   return message;
 }
 }  // namespace vision_ros

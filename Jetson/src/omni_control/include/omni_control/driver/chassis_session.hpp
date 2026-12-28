@@ -60,6 +60,8 @@ public:
   std::uint32_t requestGripper(
     GripperAction action, double target_deg, std::uint16_t timeout_ms, Clock::time_point now);
   void requestClearWatchdog();
+  // 生命周期重新激活时也要丢弃旧命令，等配对反馈证实已停稳。
+  void requireStopFeedback();
 
   void step(
     Clock::time_point now,
@@ -72,6 +74,8 @@ public:
   const Stm32Telemetry & latestTelemetry() const noexcept { return latest_telemetry_; }
 
 private:
+  void observeStop(const Stm32Telemetry & st, Clock::time_point now);
+  void sendDisable(std::uint16_t seq, Clock::time_point now);
   void stopGripperRetries();
   bool acceptGripperAck(const GripperAck & ack, Clock::time_point now);
   void serviceGripper(Clock::time_point now, const GripperAckCallback & on_gripper_ack);
@@ -84,6 +88,7 @@ private:
   bool operator_override_{false};
   SerialFrameParser parser_;
   std::optional<WheelFeedback> pending_wheels_;
+  Clock::time_point pending_wheels_rx_{};
 
   Clock::time_point last_reconnect_try_{};
   bool reconnect_attempted_{false};
@@ -107,6 +112,15 @@ private:
   int unlock_burst_remaining_{0};
   bool prev_watchdog_latched_{false};
   Clock::time_point last_unlock_attempt_{};
+
+  // 成功写入失能帧与车轮停稳是两件事。只允许本轮失能的近期回显参与判定。
+  struct StopFeedback
+  {
+    std::optional<std::uint16_t> disable_seq;
+    std::optional<Clock::time_point> since;
+  };
+  std::optional<StopFeedback> stop_feedback_;
+  bool drive_issued_{false};
 
   bool has_stm32_stamp_{false};
   std::uint32_t last_stm32_stamp_ms_{0U};

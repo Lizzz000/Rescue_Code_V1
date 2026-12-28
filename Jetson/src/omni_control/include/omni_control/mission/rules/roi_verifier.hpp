@@ -67,24 +67,21 @@ struct RoiVerifier
         {
           continue;
         }
-        if (std::abs(body_y) > gripper.half_width_m) {
-          // 多块并排会把外侧块心挤出夹区。压在夹口上的边框只用于判超载，不能计入交付。
-          const double depth = camera.opticalDepth(body_x, camera.plane_z_m);
-          if (std::isfinite(depth) && depth > 0.0 &&
-            std::isfinite(camera.fx_px) && camera.fx_px > 0.0 &&
-            std::isfinite(camera.image_width_px) && camera.image_width_px > 0.0)
+        // 用投影宽度估算方块半边长。夹口前方的散块可能因停车余动短暂进入中心范围，
+        // 但前缘仍在夹口外。与侧面压框一样，只用于否决混夹或超载，不增加交付件数。
+        const double depth = camera.opticalDepth(body_x, camera.plane_z_m);
+        const double half_width_m = 0.5 * det.w * camera.image_width_px * depth / camera.fx_px;
+        if (!std::isfinite(half_width_m) || half_width_m <= 0.0) {continue;}
+        if (std::abs(body_y) > gripper.half_width_m || body_x + half_width_m > gripper.x_max_m) {
+          if (std::abs(body_y) < gripper.half_width_m + half_width_m &&
+            roi.coversObstacle(det.cx, det.cy, det.w, det.h))
           {
-            const double half_width_m = 0.5 * det.w * camera.image_width_px * depth / camera.fx_px;
-            if (std::abs(body_y) < gripper.half_width_m + half_width_m &&
-              roi.coversObstacle(det.cx, det.cy, det.w, det.h))
-            {
-              if (det.class_id == ids.green) {
-                ++edge.green;
-              } else if (det.class_id == ids.black) {
-                ++edge.black;
-              } else if (det.class_id == ids.orange) {
-                ++edge.orange;
-              }
+            if (det.class_id == ids.green) {
+              ++edge.green;
+            } else if (det.class_id == ids.black) {
+              ++edge.black;
+            } else if (det.class_id == ids.orange) {
+              ++edge.orange;
             }
           }
           continue;

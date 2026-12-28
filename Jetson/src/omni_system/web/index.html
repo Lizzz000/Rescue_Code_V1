@@ -69,6 +69,8 @@
     .metrics { display: grid; grid-template-columns: repeat(5,1fr); margin-top: 16px; gap: 12px; }
     .metrics span { font-size: 12px; display: block; }
     .metrics b { font-size: clamp(19px,1.7vw,27px); font-weight: 500; display: block; margin-top: 5px; }
+    .drive-state { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; }
+    #serial { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .actions { gap: 8px; margin-top: 14px; }
     .actions button { flex: 1; padding: 0 5px; }
     .sub { padding-top: 14px; margin-top: 15px; border-top: 1px solid var(--line); }
@@ -157,7 +159,18 @@
             <div><span>位置 X / m</span><b id="pos-x">—</b></div>
             <div><span>位置 Y / m</span><b id="pos-y">—</b></div>
             <div><span>航向 / °</span><b id="yaw">—</b></div>
+            <div><span>前向 / m/s</span><b id="vx">—</b></div>
+            <div><span>横向 / m/s</span><b id="vy">—</b></div>
+            <div><span>转速 / rad/s</span><b id="wz">—</b></div>
+            <div><span>陀螺 Z / rad/s</span><b id="gyro">—</b></div>
+            <div><span>回显序号</span><b id="seq">—</b></div>
           </div>
+          <div class="sub drive-state">
+            <span id="drive">使能未知</span>
+            <span id="wheels">等待轮速</span>
+            <span id="source">等待控制源</span>
+          </div>
+          <p id="serial">等待串口数据</p>
         </section>
         <details>
           <summary>原始遥测数据 · JSON</summary>
@@ -188,9 +201,9 @@
             <span class="pill" id="mode">未连接</span>
           </div>
           <div class="actions" id="modes">
-            <button title="DISABLE" onclick="post('/api/drive_mode', {mode: 0})">禁用</button>
-            <button title="TELEOP_ONLY" onclick="post('/api/drive_mode', {mode: 1})">手动</button>
-            <button title="AUTO" onclick="post('/api/drive_mode', {mode: 2})">自动</button>
+            <button title="DISABLE" onclick="setDriveMode(0)">禁用</button>
+            <button disabled title="TELEOP_ONLY" onclick="setDriveMode(1)">手动</button>
+            <button disabled title="AUTO" onclick="setDriveMode(2)">自动</button>
           </div>
           <p id="manual-status">等待底盘状态</p>
           <div class="actions">
@@ -290,14 +303,19 @@
       post('/api/release', {});
     }
 
+    function setDriveMode(mode) {
+      // 模式切换可能快于下一次状态轮询，先停止按键续租。
+      setManualEnabled(false);
+      post('/api/drive_mode', {mode});
+    }
+
     function estop() {
-      stopAll();
-      post('/api/drive_mode', {mode: 3});
+      setDriveMode(3);
     }
 
     function clearEstop() {
       if (!window.confirm('确认现场安全并解除急停？解除后底盘保持禁用。')) return;
-      stopAll();
+      setManualEnabled(false);
       post('/api/clear_estop', {});
     }
 
@@ -355,6 +373,7 @@
       label('mode', online ? ['已禁用', '手动', '自动', '急停'][mode] || '未知' : '未连接',
         online && mode === 3 ? 'bad' : '');
       byId('modes').querySelectorAll('button').forEach((button, i) => {
+        if (i === 1 || i === 2) button.disabled = !status.drive_mode_ready;
         button.classList.toggle('current', online && i === mode);
         button.setAttribute('aria-pressed', String(online && i === mode));
       });
@@ -364,6 +383,26 @@
       label('pos-x', value(status.odom?.x, 3));
       label('pos-y', value(status.odom?.y, 3));
       label('yaw', value(status.odom?.yaw * 180 / Math.PI, 1));
+      label('vx', value(status.vx_mps, 3));
+      label('vy', value(status.vy_mps, 3));
+      label('wz', value(status.wz_rad_s, 3));
+      label('gyro', value(status.gyro_z_rad_s, 3));
+      label('seq', status.wheels_valid ? value(status.command_seq, 0) : '—');
+      label('drive', !online ? '使能未知' : status.stm32_enabled ? '电机已使能' : '电机未使能',
+        online && status.stm32_enabled ? 'good' : '');
+      label('wheels', !online ? '等待轮速' : status.wheels_valid ? '三轮反馈有效' : '三轮反馈无效',
+        !online ? '' : status.wheels_valid ? 'good' : 'bad');
+      label('source', online ? ['无速度指令', '自主指令', '遥控指令'][status.active_source] || '控制源未知'
+        : '等待控制源');
+      label('serial', status.baudrate ? `${status.baudrate} bps · 收 ${status.rx_frames} 帧 · 发 ${status.tx_frames} 帧 · CRC 错误 ${status.crc_errors}`
+        : '等待串口数据');
+      if (!status.manual_enabled && online) {
+        if (mode === 3) label('manual-status', '急停已锁定，请确认现场安全后解除。');
+        else if (!status.drive_mode_ready) label('manual-status', '等待底盘模式服务。');
+        else if (status.pending_mode != null) label('manual-status', '尚未确认目标模式，请检查操作结果。');
+        else if (status.motor_fault || status.watchdog_latched || !status.imu_ready)
+          label('manual-status', '底盘尚未就绪，手动调试已暂停。');
+      }
       label('imu', !online ? '等待底盘' : status.imu_ready ? 'IMU 就绪' : 'IMU 未就绪',
         online && status.imu_ready ? 'good' : '');
       const faults = [];

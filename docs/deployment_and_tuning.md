@@ -23,8 +23,8 @@ source /opt/ros/jazzy/setup.bash
 colcon build --base-paths src --packages-skip omni_recorder --cmake-args -DBUILD_TESTING=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 source install/local_setup.bash
 
-# 推荐使用 use_composable:=true 启用全部 4 个 C++ Lifecycle 节点的单进程零拷贝容器
-ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyACM0 baudrate:=921600 departure_zone:=zone_1
+# 当前无夹爪实车先调试底盘，控制台在 http://127.0.0.1:8092/
+ros2 launch omni_system bringup.launch.py profile:=teleop serial_device:=/dev/ttyACM0 baudrate:=921600
 ```
 
 ### 节点启动与关停
@@ -33,28 +33,32 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true
 
 在 Ubuntu 上使用 `ros2 launch` 时，启动器通过 GNU Coreutils 的 `env --block-signal=INT` 暂缓直接送达的 SIGINT。管理器和控制台检查待处理信号，避免 Ctrl+C 打断 Python 导入或资源清理。正常关停时管理器逆序停用并清理节点，退出后由 launch 向独立进程或组件容器及状态发布器发送 SIGTERM。
 
-管理器每 100 ms 通过本机 Linux 抽象域套接字发送心跳。启动器等待首个心跳最多 10 秒，此后每 100 ms 检查一次。连续 750 ms 没有心跳，或任一启动进程意外退出时，启动器请求终止受管进程并关停整组。已激活组件丢失生命周期服务时，管理器也会触发关停。按 Ctrl+C 后若管理器无法完成清理，launch 在 0.8 秒后开始对受管进程升级信号。上述时间是软件超时设置，实际响应还受系统调度影响。
+管理器每 100 ms 通过本机 Linux 抽象域套接字发送心跳。启动器等待首个心跳最多 10 秒，此后每 100 ms 检查一次。连续 750 ms 没有心跳，或任一启动进程意外退出时，启动器请求终止受管进程并关停整组。已激活组件丢失生命周期服务时，管理器也会触发关停。
+
+按 Ctrl+C 后若进程仍未退出，launch 从 SIGINT 升级到 SIGTERM 的等待时间为底盘进程及含底盘的容器 0.8 秒，独立检测、跟踪进程及含视觉但不含底盘的容器 2.5 秒。管理器正常退出时会立即触发 SIGTERM。实际响应还受系统调度影响。
 
 若底盘进程或所在容器被强制杀死，无法再发送停车帧。此时由 STM32 在有效速度命令中断超过 250 ms 后锁存看门狗。调试时需区分正常关停的失能帧、急停状态的主动制动帧，以及进程崩溃后的串口断流。故障退出时保留异常及超时日志。
 
 ### 自动搬运与调试
 
-默认配置 `auto_start: true`，任务节点在底盘在线且无故障时自动启动搬运，无需打开控制台或手动点击 START。TELEOP_ONLY 仅用于调试。需要先检查底盘时，启动参数使用 `auto_start:=false`。
+`profile:=autonomy` 默认启用 `match.auto_start`。底盘在线、位姿有效、IMU 就绪、无故障且无人接管时，任务自动进入启动检查。先确认底盘失能，再等待夹爪到位。当前 C 板未接夹爪，两次返回 `REJECTED` 后任务保持失能，停在 `FAULT_RECOVERY` 并报告 `startup_gripper_failed`，等待人工清障。完整搬运流程可用下方虚拟底盘验证。
+
+底盘节点激活、驱动失能或解除急停后，先等[停转确认](serial_protocol_v2.md)。三轮速度绝对值均低于 0.25 rad/s、竖直轴角速度绝对值低于 0.08 rad/s，且对应失能指令的配对反馈连续有效 150 ms 后，再发送新的速度指令。等待期间的速度指令不会排队，仅切换模式不会使能车轮。
 
 #### 急停和恢复
 
-升级时一起重新构建并部署 `omni_interfaces` 及其依赖方，确保遥测消息包含 `operator_override`。STM32 串口协议保持不变。
+升级时一起重新构建并部署 `omni_interfaces` 及其依赖方，确保遥测消息包含 `operator_override`、`wheels_valid` 和 `command_seq`。配套 C 板固件需发送 `0x12` 三轮反馈帧。
 
 点击 ESTOP 后，任务不能覆盖急停，清看门狗也不能解除急停。底盘停止重发夹爪命令，已下发的动作可能仍在执行。确认现场安全后点击“解除急停”，底盘保持 DISABLE。自主恢复依次点击 AUTO、START，手动操作选择 TELEOP_ONLY。
 
 ### 上车前核对路线
 
-在仓库根目录运行第一条打印四条路线。加载 ROS 工作区后，第二条只预览配置，第三条启动节点并等待控制台的 START。
+在仓库根目录运行第一条打印四条路线。加载 ROS 工作区后，第二条只预览配置。先用 Ctrl+C 退出此前的遥控进程，再运行第三条启动自主节点并等待控制台的 START。
 
 ```bash
 python3 tools/sim/ros2_sim_harness.py --preview
 ros2 launch omni_system bringup.launch.py preview:=true departure_zone:=2 safe_zone:=blue
-ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto_start:=false enable_console:=true
+ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true departure_zone:=2 safe_zone:=auto auto_start:=false enable_console:=true
 ```
 
 | 想调整的项 | 临时启动参数 | [robot.yaml](../Jetson/src/omni_system/config/robot.yaml) 中的默认配置 |
@@ -63,9 +67,9 @@ ros2 launch omni_system bringup.launch.py departure_zone:=2 safe_zone:=auto auto
 | 安全区 | `safe_zone:=auto` 随起点，`red` 指向 −X，`blue` 指向 +X（大小写自动归一化） | `match.safe_zone` |
 | 等待手动开始 | `auto_start:=false`（`preview` 与 `auto_start` 均自动去除空白并转小写） | `match.auto_start` 默认为 true |
 
-启动参数优先，留空使用 YAML。手选安全区会同时改变搜区方向、停靠位、对方围栏和视觉内场颜色，起点与直行时长保持不变。对侧组合用于单独调试。预览中的转角相对摆车航向，实际搜区还要扣除找块时已转过的角度。Python 预览读取源码，ROS 默认读取安装目录。现场改源码后可传 `config:=$PWD/src/omni_system/config/robot.yaml`。
+启动参数优先，留空使用 YAML。手选安全区会同时改变搜区方向、停靠位、对方围栏和视觉内场颜色，起点与直行时长保持不变。对侧组合用于单独调试。预览中的转角相对摆车航向，实际搜区还要扣除找块时已转过的角度。Python 预览读取源码，ROS 默认读取安装目录。从仓库根目录启动时，可传 `config:="$PWD/Jetson/src/omni_system/config/robot.yaml"` 使用源码中的配置。
 
-`profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘（不依赖 `omni_perception` 构建），`profile:=autonomy` 运行全流程。当前 STM32 固件未接夹爪，返回 `REJECTED`，自主启动检查将报 `startup_gripper_failed`。要验证完整搬运流程可使用下方虚拟底盘。`use_composable:=true` 将 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node` 放入同一容器进程并由 `lifecycle_manager` 有序激活。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
+`profile:=observe` 只看视觉和选块，`profile:=teleop` 可单测底盘（不依赖 `omni_perception` 构建），`profile:=autonomy` 启动完整任务链路。自主模式下，`use_composable:=true` 将 `chassis_node`、`detect_node`、`target_tracker_node`、`mission_node` 放入同一容器进程并由 `lifecycle_manager` 有序激活。`serial_device` 和 `baudrate` 只有非空时才覆盖配置。
 
 控制台连续 250 ms 未收到底盘遥测时会显示离线，释放遥控租约并丢弃上次接管期间排队的夹爪动作。任务和视觉消息不会延长底盘在线时间。
 
@@ -104,7 +108,7 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/
 
 ### 自动搬运的底盘反馈
 
-- `control.command_delay_s` 默认 0.040 s，范围 0～0.15 s。按实车发送指令到下位机开始执行的测量值设置。当前遥测没有速度命令序号回传，不能由两端时间戳直接得到单程延迟。该参数为导航接近目标时的制动预留时间。
+- `control.command_delay_s` 默认 0.040 s，范围 0～0.15 s。按实车发送指令到下位机开始执行的测量值设置。三轮反馈有效时，`command_seq` 只确认下位机收到的指令序号，无法据此直接计算执行延迟。该参数为导航接近目标时的制动预留时间。
 - `control.load_boost_limit` 默认 0.10，范围 0～0.15，设为 0 关闭持物速度补偿。仅在持物导航直行、反馈有效且速度稳定时补偿沿指令方向的速度缺口。接近堵转、明显侧偏、缺少 IMU 或转向打滑时取消补偿。实车先以 0 建立空载和持物基线，再按实测调高。
 - 轮速角速度与陀螺仪的偏差只能提示转向滑移。三轮同时沿同一方向空转时，编码器可能仍报告正常行程。要测量这种滑移，需要独立的地面速度或视觉位移观测。
 
@@ -113,7 +117,7 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/
 
 - **底盘平滑与防静摩擦启动**：`chassis.max_jerk_linear_mps3`（默认 `30.0`）与 `chassis.max_jerk_wz_rad_s3`（默认 `90.0`）控制 2D 平移/旋转 S 曲线的加加速度上限；`chassis.min_linear_mps`（默认 `0.06`）与 `chassis.min_wz_rad_s`（默认 `0.25`）用于克服轮地静摩擦死区，`0` 表示关闭且须满足 `min <= max`。零速指令仍保持严格为零。
 - **开局直行**用 `control.initial_speed_mps` 和 `control.initial_duration_s`。默认速度为 0.50 m/s，时长填 0 表示启动时用起点到物块堆的距离除以速度。四个区默认都是 1.909 m，约 3.82 s。从发出第一条直行速度开始计时，暂停后继续剩余时间。需要独立标定某一区时，在 `arena.departure_zones.zone_2` 等对应条目下写入同名的速度或时长。正时长直接生效。旧配置中非空的 `transit_waypoints` 需要移除。
-- **陀螺仪**只提供相对转角。把车头朝向中心后再启动，核对 `/chassis/telemetry` 的 `imu_ready`，左转时 `yaw_rad` 应增大（跨 ±π 时回绕）。直行时保持出发航向，撞散时累计实测转角，接近一圈时减速。IMU 未就绪时底盘禁止使能，检查上电静止条件、SPI 通信和数据就绪中断。实车分轮参数按[标定流程](../Jetson/tools/chassis_calibration/README.md)生成。
+- **陀螺仪**只提供相对转角。把车头朝向中心后再启动，核对 `/chassis/telemetry` 的 `imu_ready`，左转时 `yaw_rad` 应增大（跨 ±π 时回绕）。直行时保持出发航向，撞散时累计实测转角，接近一圈时减速。IMU 未就绪时底盘禁止使能，检查上电静止条件、SPI 通信和数据就绪中断。实车分轮参数按[标定流程](../Jetson/tools/chassis_calibration/README.md)生成。标定脚本在底盘失能后等待首帧图像，最长 5 秒，再开始静止采样。
 - **首次搜区**用初始朝向加上实测转角，沿最短方向转到己方朝向，上限为 `control.safe_search_wz_rad_s`（1.50 rad/s）。若没看到目标，用 `control.scan_wz_rad_s`（0.45 rad/s）在己方朝向两侧各 `control.safe_search_half_angle_deg`（45°）范围内往复扫描。首次定位前不使用里程计的 x、y。
 - **首次定位**：进入己方搜索扇区后，目标半区可见就直接对准该半区，同时转向和靠近。只有整框时先向它靠近。首次朝向误差由整框/目标半区远边两端点经 `camera.projection` 反投影到地面 z=0 后按 `atan2(右x−左x, 左y−右y)` 求出。远边不能反投影或退化时，该帧不参与对准。相机需要能看到远处安全区，且车头正对时远边应在图像中水平。确认帧数由 `drop.zone_align_confirm_frames` 控制；首次对准前不会因超时盲推，丢失半区会重新寻找。确认后用半区停靠点建立场地坐标，后续返程和运送使用里程计。
 - **紫框与红蓝内场阈值**：在 [robot_advanced.yaml](../Jetson/src/omni_system/config/robot_advanced.yaml) 的 `vision.field` 调整。紫框为 `purple_hue_range_deg` `[-80, -15]`、`purple_chroma_ratio_min` `0.5`、`purple_L_range` `[8, 96]`；红内场为 `red_hue_range_deg` `[-12, 46]`、`red_chroma_ratio_min` `0.6`、`red_L_min` `15`；蓝内场为 `blue_hue_range_deg` `[-140, -80]`、`blue_chroma_ratio_min` `0.6`、`blue_L_min` `12`。`use_blue_interior` 由出发区和安全区决定，由 `match.safe_zone` / 出发区的 `safe_zone` / launch 的 `safe_zone:=` 同步，通常不要只手改 `robot_advanced.yaml` 的 `use_blue_interior`。两种内场共用 `red_inside_min` `0.15`、`red_cells_min` `4`、`red_outside_max` `0.25`、`red_cell_min` `0.10`，提交门槛为 `min_total_score` `0.45`、`min_purple_score` `0.28`。
@@ -147,7 +151,7 @@ ros2 launch omni_system bringup.launch.py profile:=autonomy serial_device:=/dev/
 
 ## 6. 连续运行与配置迁移
 
-自动模式启动后持续搬运，可用 PAUSE 暂停、START 继续。找不到可夹块时继续巡查。累计投放只做统计。`match.max_targets_per_trip` 默认是单爪绿黑容量 3 件，首抓默认只夹一块绿。后续绿黑可同夹，橙色必须单独夹。闭爪后必须验收，启动夹爪未到位时进入故障处理。
+通过启动检查后，自动模式持续搬运，可用 PAUSE 暂停、START 继续。找不到可夹块时继续巡查。累计投放只做统计。`match.max_targets_per_trip` 默认是单爪绿黑容量 3 件，首抓默认只夹一块绿。后续绿黑可同夹，橙色必须单独夹。闭爪后必须验收。
 
 从旧配置升级时同步更新接口、跟踪、控制和系统包并重新构建。删除 `match` 或 `mission` 中的 `max_supply_count`、`max_total_deliveries`、`match_duration_s`，删除 `gripper.roi.enabled`。用 `control.servo_kp_cargo` 替换旧的 `servo_kp_cargo_x` 和 `servo_kp_cargo_y`。旧键会触发配置错误，防止把有时限的任务无提示地切成持续运行。原 `blue_min_distance_ratio` 和锁定切换裕量已停用。
 

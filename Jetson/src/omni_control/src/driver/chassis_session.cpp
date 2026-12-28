@@ -1,5 +1,6 @@
 #include "omni_control/driver/chassis_session.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <utility>
@@ -26,6 +27,7 @@ bool ChassisSession::setDriveMode(DriveMode mode)
     stopGripperRetries();
   }
   operator_override_ = mode != DriveMode::Auto;
+  if (mode == DriveMode::Disabled && drive_issued_) {requireStopFeedback();}
   if (mode == DriveMode::Estop) {
     unlock_burst_remaining_ = 0;
     active_source_ = CommandSource::None;
@@ -43,6 +45,7 @@ bool ChassisSession::requestMissionMode(DriveMode mode)
     return false;
   }
   if (mode == DriveMode::Disabled) {
+    if (drive_issued_) {requireStopFeedback();}
     active_source_ = CommandSource::None;
     stopGripperRetries();
   }
@@ -55,14 +58,18 @@ bool ChassisSession::clearEstop()
     return false;
   }
   // 保留人工接管，防止排队中的任务请求在解除后立即重新使能。
-  return arbiter_.setDriveMode(DriveMode::Disabled);
+  if (!arbiter_.setDriveMode(DriveMode::Disabled)) {return false;}
+  // 即便同一周期内再次切到遥控，也先发失能帧并验证回显与实际停转。
+  requireStopFeedback();
+  requestClearWatchdog();
+  return true;
 }
 
 void ChassisSession::updateTwist(
   CommandSource source, const Twist2D & twist, Clock::time_point now)
 {
   // 断链期间的速度不能在首帧遥测恢复时重新生效。
-  if (!linkOnline() || !latest_telemetry_.imu_ready || latest_telemetry_.watchdog_latched ||
+  if (stop_feedback_ || !linkOnline() || !latest_telemetry_.imu_ready || latest_telemetry_.watchdog_latched ||
     latest_telemetry_.motor_fault) {
     return;
   }
@@ -111,8 +118,49 @@ void ChassisSession::requestClearWatchdog()
   unlock_burst_remaining_ = 3;
 }
 
+void ChassisSession::requireStopFeedback()
+{
+  drive_issued_ = false;
+  stop_feedback_.emplace();
+  active_source_ = CommandSource::None;
+  arbiter_.clearCommands();
+}
+
+void ChassisSession::observeStop(const Stm32Telemetry & st, Clock::time_point now)
+{
+  using namespace std::chrono_literals;
+  if (!stop_feedback_) {return;}
+  auto & check = *stop_feedback_;
+  const bool stopped = check.disable_seq && st.wheels && !st.stm32_enabled &&
+    !st.watchdog_latched && !st.motor_fault && st.imu_ready && std::abs(st.gyro_z_rad_s) < 0.08 &&
+    static_cast<std::uint16_t>(*check.disable_seq - st.wheels->command_seq) <= 3U &&
+    std::all_of(st.wheels->rate_rad_s.begin(), st.wheels->rate_rad_s.end(),
+      [](double rate) {return std::abs(rate) < 0.25;});
+  if (!stopped || unlock_burst_remaining_ > 0) {
+    check.since.reset();
+  } else if (!check.since || now - last_stamp_advance_time_ > 40ms ||
+    st.stamp_ms - last_stm32_stamp_ms_ > 30U)
+  {
+    check.since = now;
+  }
+}
+
+void ChassisSession::sendDisable(std::uint16_t seq, Clock::time_point now)
+{
+  if (drive_issued_) {requireStopFeedback();}
+  active_source_ = CommandSource::None;
+  arbiter_.clearCommands();
+  if (!sendBytes(ChassisProtocol::encodeVelocity({seq, ChassisMode::Disable, 0, 0, 0}))) {return;}
+  if (stop_feedback_) {stop_feedback_->disable_seq = seq;}
+  if (unlock_burst_remaining_ > 0) {
+    --unlock_burst_remaining_;
+    last_unlock_attempt_ = now;
+  }
+}
+
 void ChassisSession::shutdownSafe()
 {
+  if (drive_issued_ || stop_feedback_) {requireStopFeedback();}
   if (port_ && port_->isOpen()) {
     VelocityCmd disable{};
     disable.mode = driveMode() == DriveMode::Estop ?
@@ -180,9 +228,10 @@ void ChassisSession::step(
       last_reconnect_try_ = now;
       std::string err;
       if (port_->open(cfg_.device, cfg_.baudrate, err)) {
+        if (drive_issued_ || stop_feedback_) {requireStopFeedback();}
         parser_.resetBuffer();
         prev_watchdog_latched_ = false;
-        unlock_burst_remaining_ = 0;
+        // 短暂断链后继续未完成的失能序列。重新急停和主动关闭仍会清除它。
         last_unlock_attempt_ = {};
         has_stm32_stamp_ = false;
         last_stm32_stamp_ms_ = 0U;
@@ -198,6 +247,7 @@ void ChassisSession::step(
 
   // 只有本次连接收到的有效 0x10 能证明位姿仍然可用，夹爪回执不续期。
   if (last_telemetry_rx_ && now - *last_telemetry_rx_ >= cfg_.telemetry_timeout) {
+    if (drive_issued_ || stop_feedback_) {requireStopFeedback();}
     gripper_ = {};
     arbiter_.clearCommands();
     last_telemetry_rx_.reset();
@@ -205,6 +255,7 @@ void ChassisSession::step(
   std::array<std::uint8_t, 512> rx_buf{};
   constexpr double kPi = 3.14159265358979323846;
   bool rebooted = false;
+  bool fresh_telemetry = false;
   for (int i = 0; i < 16 && !rebooted; ++i) {
     std::size_t n = 0U;
     std::string err;
@@ -220,13 +271,16 @@ void ChassisSession::step(
       ++rx_frames_;
       if (frame.msg_id == ChassisProtocol::kMsgWheels) {
         pending_wheels_ = ChassisProtocol::decodeWheels(frame);
+        pending_wheels_rx_ = now;
         continue;
       }
       if (frame.msg_id == ChassisProtocol::kMsgTelemetry) {
         Stm32Telemetry st;
         if (ChassisProtocol::decodeTelemetry(frame, st)) {
-          // 两帧可能跨串口读取周期。缺帧时不复用旧轮速。
-          if (pending_wheels_ && pending_wheels_->stamp_ms == st.stamp_ms && !st.motor_fault) {
+          // 两帧可能跨读取周期，首帧遥测到达前也要限制待配对轮帧的寿命。
+          if (pending_wheels_ && pending_wheels_->stamp_ms == st.stamp_ms && !st.motor_fault &&
+            now - pending_wheels_rx_ < cfg_.telemetry_timeout)
+          {
             st.wheels = pending_wheels_;
           }
           pending_wheels_.reset();
@@ -237,6 +291,7 @@ void ChassisSession::step(
           const auto dt_ms = static_cast<std::int32_t>(st.stamp_ms - last_stm32_stamp_ms_);
           if (has_stm32_stamp_ && (dt_ms < -50 || (dt_ms < 0 && st.stamp_ms == 0U))) {
             last_error_ = "stm32 timestamp reset detected";
+            if (drive_issued_ || stop_feedback_) {requireStopFeedback();}
             arbiter_.clearCommands();
             gripper_ = {};
             last_telemetry_rx_.reset();
@@ -260,6 +315,8 @@ void ChassisSession::step(
             {
               last_error_.clear();
             }
+            observeStop(st, now);
+            fresh_telemetry = true;
             last_stm32_stamp_ms_ = st.stamp_ms;
             has_stm32_stamp_ = true;
             last_stamp_advance_time_ = now;
@@ -320,33 +377,26 @@ void ChassisSession::step(
     }
   }
 
+  // 一次读取可能包含多组反馈。后续回转会撤销静止窗口，空读不能靠时间放行。
+  if (fresh_telemetry && stop_feedback_ && stop_feedback_->since &&
+    now - *stop_feedback_->since >= std::chrono::milliseconds(150))
+  {
+    stop_feedback_.reset();
+  }
   auto arb = arbiter_.sample(now);
   active_source_ = arb.active_source;
   if (arbiter_.driveMode() == DriveMode::Estop) {
     unlock_burst_remaining_ = 0;
     sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
-  } else if (!linkOnline() || !latest_telemetry_.imu_ready || latest_telemetry_.motor_fault) {
-    arbiter_.clearCommands();
-    active_source_ = CommandSource::None;
-    arb.velocity.mode = ChassisMode::Disable;
-    arb.velocity.vx_mps = 0.0;
-    arb.velocity.vy_mps = 0.0;
-    arb.velocity.wz_rad_s = 0.0;
-    sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
-  } else if (latest_telemetry_.watchdog_latched || unlock_burst_remaining_ > 0) {
-    active_source_ = CommandSource::None;
-    // 三帧解锁请求发完后仍需等待下位机确认，避免打断连续 Disable。
-    arbiter_.resetRamp();
-    arb.velocity.mode = ChassisMode::Disable;
-    arb.velocity.vx_mps = 0.0;
-    arb.velocity.vy_mps = 0.0;
-    arb.velocity.wz_rad_s = 0.0;
-    if (sendBytes(ChassisProtocol::encodeVelocity(arb.velocity)) && unlock_burst_remaining_ > 0) {
-      --unlock_burst_remaining_;
-      last_unlock_attempt_ = now;
-    }
-  } else {
-    sendBytes(ChassisProtocol::encodeVelocity(arb.velocity));
+  } else if (!linkOnline() || !latest_telemetry_.imu_ready || latest_telemetry_.motor_fault ||
+    latest_telemetry_.watchdog_latched || unlock_burst_remaining_ > 0 || stop_feedback_ ||
+    arb.velocity.mode == ChassisMode::Disable ||
+    (!drive_issued_ && arb.active_source == CommandSource::None))
+  {
+    // 启动、失能和故障恢复后，模式本身不能唤醒轮组。必须有新的速度来源。
+    sendDisable(arb.velocity.seq, now);
+  } else if (sendBytes(ChassisProtocol::encodeVelocity(arb.velocity))) {
+    drive_issued_ = true;
   }
 
   serviceGripper(now, on_gripper_ack);

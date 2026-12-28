@@ -155,7 +155,8 @@ ros2 launch omni_system bringup.launch.py profile:=calibration
 | `/detect_node/active_task` | 检测 → 跟踪、任务 | 瞬态本地，深度 1 | 切换时发布及定时刷新 |
 | `/detect_node/status` | 检测 → 监控 | SensorData | 1 Hz 及启停时 |
 | `/detect_node/preview` | 检测 → 控制台 | SensorData，深度 1 | 有订阅时最高 30 Hz |
-| `/detect_node/image_raw` | 检测 → 标定或调试工具 | SensorData，深度 1 | 默认关闭，标定上限 30 Hz |
+| `/detect_node/calibration_gray` | 检测 → 底盘标定 | SensorData，深度 1 | 标定按需发布半宽半高 mono8，上限 30 Hz |
+| `/detect_node/image_raw` | 检测 → 调试或旧版标定工具 | SensorData，深度 1 | 原尺寸 BGR8，默认关闭，标定上限 30 Hz |
 | `/detect_node/image_processed`、`/detect_node/seg/masks` | 检测 → 调试工具 | SensorData，深度 1 | 按帧，默认关闭 |
 | `/target_tracker_node/seg/tracks` | 跟踪 → 调试工具 | SensorData，深度 1 | 分割帧与清空事件 |
 | `/target_tracker_node/target` | 跟踪 → 任务 | SensorData，深度 1 | 分割帧与清空事件 |
@@ -168,7 +169,7 @@ ros2 launch omni_system bringup.launch.py profile:=calibration
 
 `DetectorStatus.failure_message` 保存首次工作线程错误。发生故障后两项 active 标志为 false。
 检测节点停止工作线程后继续按 1 Hz 上报错误，便于后来加入的监控订阅者定位故障。
-`VisionTaskState.epoch` 标识阶段。切换后跟踪和任务清除旧观测，等待新阶段的有效帧。
+`VisionTaskState.epoch` 标识视觉会话。任务切换、相机重连或分割推理异常导致会话更新时，跟踪和任务机清除旧观测，等新会话的有效帧。合法空检测仍代表本帧未发现物体。分割失败不会发布空检测。
 
 | 服务 | 提供者 | 用途 |
 | --- | --- | --- |

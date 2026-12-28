@@ -15,6 +15,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     if (htim->Instance == TIM3)
     {
         chassis_task_tick(HAL_GetTick());
+        bsp_usart_debug_tick();
     }
 }
 

@@ -1,5 +1,6 @@
 // Jetson v2 字节流 -> C 板控制拍 -> 达妙 CAN -> 实测轮速 -> Jetson 遥测。
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -69,7 +70,7 @@ void checkRegisterRequest(uint8_t rid, bool write)
   }
 }
 
-void boot(uint8_t wrong_rid = 0xff)
+void boot(uint8_t wrong_rid = 0xff, bool delayed_power = false)
 {
   chassis_task_init();
   now = 0;
@@ -78,6 +79,28 @@ void boot(uint8_t wrong_rid = 0xff)
   for (const auto rid : {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR}) {
     checkRegisterRequest(rid, true);
     auto writes = can_tx;
+    if (delayed_power && rid == RID_MST_ID) {
+      const auto first = now;
+      while (now - first < 500U) {
+        tick();
+        if (now - first < 500U) {assert(can_tx.empty());}
+      }
+      assert(can_tx.size() == 3 && telemetry.motor_fault && !telemetry.stm32_enabled);
+      for (int i = 0; i < 3; ++i) {
+        assert(can_tx[i].id == 0x7ff && can_tx[i].len == 8);
+        assert(std::memcmp(can_tx[i].data, writes[i].data, 8) == 0);
+      }
+      // 前两台先上电。等待期间故意发非零指令，不得带入恢复后的控制拍。
+      for (int i = 0; i < 2; ++i) {dm_motor_rx_frame(&motor[i], writes[i].data, 8, now);}
+      while (now - first < 1000U) {
+        rx = ChassisProtocol::encodeVelocity({static_cast<uint16_t>(now), ChassisMode::Enable, 0.25});
+        tick();
+        assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+        if (now - first < 1000U) {assert(can_tx.empty());}
+      }
+      assert(can_tx.size() == 1 && can_tx.front().id == 0x7ff && can_tx.front().len == 8);
+      assert(std::memcmp(can_tx.front().data, writes[2].data, 8) == 0);
+    }
     for (int i = 0; i < 3; ++i) {
       auto & frame = writes[i];
       uint32_t value;
@@ -91,10 +114,12 @@ void boot(uint8_t wrong_rid = 0xff)
       } else {
         float gain;
         std::memcpy(&gain, frame.data + 4, sizeof(gain));
-        assert(std::isfinite(gain) && gain > 0);
+        assert(gain == (rid == RID_KP_ASR ? 0.013f : 0.002f));
         assert(std::memcmp(writes[0].data + 4, frame.data + 4, sizeof(gain)) == 0);
       }
-      dm_motor_rx_frame(&motor[i], frame.data, 8, now);
+      if (!delayed_power || rid != RID_MST_ID || i == 2) {
+        dm_motor_rx_frame(&motor[i], frame.data, 8, now);
+      }
       assert(!motor[i].para.online);
     }
     checkRegisterRequest(rid, false);
@@ -157,6 +182,14 @@ void checkSpeed(const std::array<double, 3> & expected)
   }
 }
 
+void checkRamp(const std::array<double, 3> & target, double & peak)
+{
+  double goal = 0;
+  for (double wheel : target) {goal = std::max(goal, std::abs(wheel));}
+  peak = goal - peak <= 0.001 ? goal : peak + std::min(0.30, (goal - peak) * 0.5);
+  checkSpeed({target[0] * peak / goal, target[1] * peak / goal, target[2] * peak / goal});
+}
+
 void runLoaded()
 {
   boot();
@@ -174,10 +207,11 @@ void runLoaded()
   checkSpeed({0, 0, 0});
   const std::array<double, 3> expected = {
     322.5 / 35, (300 * std::sqrt(0.75) + 97.5) / 35, (-300 * std::sqrt(0.75) + 97.5) / 35};
+  double peak = 0;
   for (int t = 0; t < 101; ++t) {
     for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0.8 * expected[i]);}
     tick();
-    if (!can_tx.empty()) {checkSpeed(expected);}
+    if (!can_tx.empty()) {checkRamp(expected, peak);}
   }
   assert(telemetry.stm32_enabled && !telemetry.motor_fault && telemetry.imu_ready);
   assert(telemetry.stamp_ms == first_poll_ms + 110 && telemetry.gyro_z_rad_s == 1.5);
@@ -209,6 +243,20 @@ void runLoaded()
 
 void testFaults()
 {
+  // 首次寄存器帧入队失败时立即终止配置，不得等待超时后误判为未接电机。
+  chassis_task_init();
+  now = 0;
+  telemetry = {};
+  fail_can = true;
+  tick();
+  fail_can = false;
+  assert(can_tx.size() == 1 && can_tx.front().id == 0x7ff);
+  for (const auto & m : motor) {assert(!m.tmp.pending_reg_cmd);}
+  for (int i = 0; i < 12; ++i) {tick(); assert(can_tx.empty());}
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+  command(ChassisMode::Enable, 0.4);
+  assert(can_tx.empty());
+
   for (const auto rid : {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR,
                          RID_PMAX, RID_VMAX, RID_TMAX}) {
     boot(rid);
@@ -220,7 +268,7 @@ void testFaults()
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
   tick();
   tick();
-  checkSpeed({0, 400 * std::sqrt(0.75) / 35, -400 * std::sqrt(0.75) / 35});
+  checkSpeed({0, 0.30, -0.30});
   for (int t = 0; t < 42; ++t) {
     feedback(0, DM_STATE_ENABLE, 1);
     feedback(1, DM_STATE_ENABLE, 2);
@@ -246,13 +294,32 @@ void testFaults()
   checkSpecial(0xfd);
 }
 
-void testReenableRequiresNewFeedback()
+void testReenableRequiresNewFeedback(bool brake_first)
 {
   boot();
   command(ChassisMode::Enable, 0.4);
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
   tick();
   tick();
+  checkSpeed({0, 0.30, -0.30});
+  if (brake_first) {
+    // 一次串口读取拿到急停和排队的使能。确认第二帧已解析，三轮仍主动制动。
+    const auto seq = static_cast<uint16_t>(now + 2U);
+    rx = ChassisProtocol::encodeVelocity({static_cast<uint16_t>(seq - 1U), ChassisMode::EstopBrake});
+    const auto queued = ChassisProtocol::encodeVelocity({seq, ChassisMode::Enable, -0.4});
+    rx.insert(rx.end(), queued.begin(), queued.end());
+    for (int t = 0; t < 8; ++t) {
+      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+      tick();
+      tick();
+      checkSpeed({0, 0, 0});
+    }
+    assert(wheels && wheels->command_seq == seq);
+    assert(!telemetry.stm32_enabled && !telemetry.motor_fault);
+    command(ChassisMode::Enable, 0.4);
+    tick();
+    checkSpeed({0, 0, 0});
+  }
   command(ChassisMode::Disable);
   checkSpecial(0xfd);
   // 失能回包丢失。前次使能状态仍在 30 ms 在线窗口内。
@@ -265,7 +332,35 @@ void testReenableRequiresNewFeedback()
   feedback(2, DM_STATE_ENABLE, 0);
   tick();
   tick();
-  checkSpeed({0, 400 * std::sqrt(0.75) / 35, -400 * std::sqrt(0.75) / 35});
+  checkSpeed({0, 0.30, -0.30});
+}
+
+void testDisableConfirmation()
+{
+  boot();
+  command(ChassisMode::Enable, 0.06);
+  for (int m = 0; m < 3; ++m) {feedback(m, DM_STATE_ENABLE, 0);}
+  tick();
+  tick();
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+  for (unsigned t = 1; t <= DM_MOTOR_OFFLINE_MS + 10U; ++t) {
+    if (t % 10 == 1) {
+      for (int m = 0; m < 3; ++m) {feedback(m, m == 1 ? DM_STATE_ENABLE : DM_STATE_DISABLE, 0);}
+    }
+    tick();
+    if (t % 10 == 0) {
+      assert(can_tx.size() == 3 && can_tx[1].id == 0x202 && can_tx[1].data[7] == 0xfd);
+    }
+    assert(telemetry.motor_fault == (t > DM_MOTOR_OFFLINE_MS));
+  }
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+  command(ChassisMode::Enable, 0.06);
+  assert(can_tx.empty());
+  for (int m = 0; m < 3; ++m) {feedback(m, DM_STATE_DISABLE, m == 1 ? -3.0 : 0);}
+  for (int t = 0; t < 12; ++t) {tick();}
+  assert(!telemetry.motor_fault && !telemetry.stm32_enabled);
+  assert(wheels && wheels->rate_rad_s[1] < -2.9);  // 已确认失能，仍要报告回转。
 }
 
 void testWatchdog()
@@ -297,17 +392,85 @@ void testArbitrationTimeout()
 void testLimitsAndStall()
 {
   boot();
-  command(ChassisMode::Enable, 3.8, 0.0, 0.0);
-  for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
-  tick();
-  tick();
+  const std::array<double, 3> target{0, 1202.5 / 35, -1202.5 / 35};
+  double peak = 0;
+  command(ChassisMode::Enable, 3.8);
+  for (int t = 1; t <= 270; ++t) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+    if (t % 100 == 0) {command(ChassisMode::Enable, 3.8);}
+    else {tick();}
+    if (!can_tx.empty()) {checkRamp(target, peak);}
+  }
   checkSpeed({0, 1202.5 / 35, -1202.5 / 35});
-  while (now < first_poll_ms + 20) {tick();}
   assert(telemetry.stm32_enabled && telemetry.odom_x_m == 0.0);
   feedback(1, DM_ERR_OVERLOAD, 0);
   tick();
   checkSpecial(0xfd);
   assert(telemetry.motor_fault && !telemetry.stm32_enabled);
+}
+
+void testSpeedReversalAndStop()
+{
+  boot();
+  command(ChassisMode::Enable, 0.8);
+  checkSpecial(0xfc);
+  const auto send = [](double vx, double front_right) {
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+    command(ChassisMode::Enable, vx);
+    tick();
+    checkSpeed({0, front_right, -front_right});
+  };
+  send(0.8, 0.30);
+  send(0.8, 0.60);
+  send(-0.8, 0.30);
+  send(-0.8, 0.00);
+  send(-0.8, -0.30);
+  send(-0.8, -0.60);
+  send(0.0, 0.00);  // 零速指令不经过斜坡。
+  send(0.8, 0.30);
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+  for (const auto & m : motor) {assert(m.ctrl.vel_set == 0.0f);}
+}
+
+void testStationaryWheels()
+{
+  boot();
+  for (auto & m : motor) {m.tmp.VMAX = 40.0f;}
+  const auto observe = [](int position, int code) {
+    for (int i = 0; i < 3; ++i) {
+      uint8_t bytes[8] = {static_cast<uint8_t>(i + 1),
+        static_cast<uint8_t>(position >> 8), static_cast<uint8_t>(position),
+        static_cast<uint8_t>(code >> 4), static_cast<uint8_t>((code & 15) << 4), 0, 32, 35};
+      dm_motor_rx_frame(&motor[i], bytes, 8, now);
+    }
+    for (int j = 0; j < 10; ++j) {tick();}
+  };
+  for (int n = 0; n < 20; ++n) {observe(32000 + n % 6, 2045);}
+  assert(wheels && !telemetry.motor_fault);
+  const auto angles = wheels->angle_rad;
+  for (int n = 0; n < 100; ++n) {
+    observe(32000 + n % 6, n % 2 ? 2043 : 2051);
+    for (int i = 0; i < 3; ++i) {
+      assert(wheels->rate_rad_s[i] == 0 && wheels->angle_rad[i] == angles[i]);
+    }
+  }
+  // 仍处于失能，慢转每包改变 2 个编码器码值，不能仅靠低速阈值吞掉。
+  for (int n = 1; n <= 20; ++n) {observe(32000 + n * 2, 2051);}
+  assert(wheels->rate_rad_s[0] > 0.06 && wheels->angle_rad[0] > angles[0] + 0.01);
+  for (int n = 0; n < 20; ++n) {observe(32040, 2046);}
+  assert(wheels->rate_rad_s[0] == 0);
+  observe(32040, 2020);
+  assert(wheels->rate_rad_s[0] < -0.5);
+
+  // 轮速量化在零速码，编码器仍在缓慢移动，不能把慢转当成静止零偏。
+  boot();
+  for (auto & m : motor) {m.tmp.VMAX = 40.0f;}
+  gyro = 4.0f;
+  for (int n = 0; n < 300; ++n) {observe(32000 + n / 3, 2048);}
+  assert(std::abs(telemetry.gyro_z_rad_s - 0.004) < 1e-6);
+  for (int n = 0; n < 300; ++n) {observe(32100, 2048);}
+  assert(telemetry.gyro_z_rad_s == 0.0);
 }
 
 void testStandaloneHeading()
@@ -327,6 +490,28 @@ void testStandaloneHeading()
     assert(telemetry.imu_ready && telemetry.motor_fault && !telemetry.stm32_enabled);
     assert(std::abs(telemetry.gyro_z_rad_s - (one_reply ? 0.002 : 0.0)) < 1e-6);
   }
+}
+
+void testDelayedPower()
+{
+  boot(0xff, true);
+  tick();
+  assert(wheels && !telemetry.motor_fault && !telemetry.stm32_enabled);
+  assert(can_tx.size() == 3 && can_tx.front().data[2] == 0xcc);
+  for (int i = 0; i < 3; ++i) {command(ChassisMode::Disable);}
+  command(ChassisMode::Enable, 0.05);
+  checkSpecial(0xfc);
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+
+  // 握手完成之后丢失的读回答复不可当作上电等待，也不能继续配置。
+  chassis_task_init();
+  now = 0;
+  checkRegisterRequest(RID_MST_ID, true);
+  for (int i = 0; i < 3; ++i) {dm_motor_rx_frame(&motor[i], can_tx[i].data, 8, now);}
+  checkRegisterRequest(RID_MST_ID, false);
+  while (now < 1100) {tick(); assert(can_tx.empty());}
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled);
 }
 
 void testHeadingFeedback()
@@ -372,7 +557,8 @@ void testImuLoss()
   tick();
   const double correction = -0.15 * 0.4 * 115 / 35;
   const double speed = 200 * std::sqrt(0.75) / 35;
-  checkSpeed({correction, speed + correction, -speed + correction});
+  double peak = 0;
+  checkRamp({correction, speed + correction, -speed + correction}, peak);
   imu_valid = false;
   tick();
   checkSpecial(0xfd);
@@ -567,10 +753,15 @@ extern "C" uint8_t canx_receive(hcan_t *, uint16_t *, uint8_t *) {return 0;}
 
 int main()
 {
+  testStationaryWheels();
+  testSpeedReversalAndStop();
   testStandaloneHeading();
+  testDelayedPower();
   runLoaded();
   testFaults();
-  testReenableRequiresNewFeedback();
+  testReenableRequiresNewFeedback(false);
+  testReenableRequiresNewFeedback(true);
+  testDisableConfirmation();
   testWatchdog();
   testLimitsAndStall();
   testArbitrationTimeout();

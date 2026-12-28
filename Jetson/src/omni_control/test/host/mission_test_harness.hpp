@@ -198,6 +198,8 @@ inline MissionInput freshInput()
 {
   MissionInput in;
   in.link_online = true;
+  in.chassis_disabled = true;
+  in.field_frame_fresh = true;
   in.imu_ready = true;
   in.raw_robot_pose = {0.0, 0.0, 0.0, true};
   in.active_vision_task = "seg";

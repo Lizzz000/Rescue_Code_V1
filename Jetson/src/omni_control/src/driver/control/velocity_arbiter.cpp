@@ -37,9 +37,13 @@ void VelocityArbiter::updateTwist(
   const Twist2D sanitized = clampTwist(twist);
   switch (source) {
     case CommandSource::Teleop:
+      // 遥控接管前的自主指令可能比遥控本身更晚过期，交还时不能重放。
+      autonomy_ = {};
       teleop_ = {sanitized, now, true};
       break;
     case CommandSource::Autonomy:
+      // 只接受接管结束后的新命令，与 sample 的优先级和超时边界一致。
+      if (mode_ != DriveMode::Auto || isFresh(teleop_, now, limits_.teleop_timeout)) {return;}
       autonomy_ = {sanitized, now, true};
       break;
     case CommandSource::None:

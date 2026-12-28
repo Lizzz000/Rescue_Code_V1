@@ -28,7 +28,7 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
     return lost_for >= cfg_.cargo_servo_timeout_s ||
            (lost_for >= 1.0 && (in.now_s - search_.servo_lock_start_s) >= cfg_.cargo_servo_timeout_s);
   };
-  const bool vision_ready = in.active_vision_task == "seg" && in.target_valid;
+  const bool vision_ready = in.active_vision_task == "seg" && in.raw_detections_fresh && in.target_valid;
   CargoDecision decision{};
   if (vision_ready) {
     decision = evaluateCargoPolicy(in.target_class_id, cfg_.cargo_ids, trip_phase_);
@@ -166,6 +166,13 @@ void OmniMissionStateMachine::searchCargo(const MissionInput & in, MissionOutput
 void OmniMissionStateMachine::graspCargo(const MissionInput & in, MissionOutput & out)
 {
   out.desired_vision_task = "seg";
+  // 已发出的夹爪事务继续等回执。失去分割输入后，下一次进爪必须重新锁定。
+  if ((in.active_vision_task != "seg" || !in.raw_detections_fresh) && !gripper_.waiting) {
+    enterState(MissionState::SearchAndServoCargo, in.now_s);
+    out.publish_twist = true;
+    out.detail = "waiting_for_seg";
+    return;
+  }
   if (gripper_.grasp_step == GraspStep::OpenBeforeGrasp) {
     if (gripper_.waiting && !gripper_.wants_open) {
       const auto cruise = runGripper(out, in, false);
@@ -272,6 +279,11 @@ void OmniMissionStateMachine::confirmCargo(const MissionInput & in, MissionOutpu
 void OmniMissionStateMachine::recoverGrasp(const MissionInput & in, MissionOutput & out, const Pose2D & raw)
 {
   out.desired_vision_task = "seg";
+  if ((in.active_vision_task != "seg" || !in.raw_detections_fresh) && !gripper_.waiting) {
+    out.publish_twist = true;
+    out.detail = "waiting_for_seg";
+    return;
+  }
   if (search_.recover_step == RecoverStep::Reposition) {
     if (arena_pose_.valid && in.now_s - phase_start_s_ < cfg_.cargo_servo_timeout_s) {
       out.detail = "cargo_reposition";
