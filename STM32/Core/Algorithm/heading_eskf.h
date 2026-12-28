@@ -29,6 +29,7 @@ typedef struct
     uint32_t quiet_us;
     uint32_t average_us;
     float angle_sum_rad;
+    float stop_mean_square; /* 静止候选期间角速度均方值，单位 (rad/s)² */
     uint32_t standalone_us;
     uint32_t last_window_us;
     uint32_t standalone_updates;

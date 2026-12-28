@@ -173,6 +173,7 @@ static void eskf_repeated_snapshot(void)
             assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
             assert(f.quiet_us == before.quiet_us && f.average_us == before.average_us);
             assert(f.angle_sum_rad == before.angle_sum_rad && f.bias_rad_s == before.bias_rad_s);
+            assert(f.stop_mean_square == before.stop_mean_square);
         }
     }
     /* 同一快照不应提前融合；下一组回包应能完成本轮均值更新。 */
@@ -187,6 +188,65 @@ static void eskf_repeated_snapshot(void)
         assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
         assert(f.last_stop_us == (i == 2 ? s.time_us : last_stop));
     }
+}
+
+static void eskf_wheel_noise(void)
+{
+    HeadingEskf f = {0};
+    InsSample s = {.ready = true};
+    /* 100 Hz 回包、1 kHz IMU，孤立峰值落在实测静止噪声范围内。
+     * 每 100 ms 的有符号均值为 +0.001 rad/s，不能裁掉单侧样本。 */
+    for (unsigned ms = 0; ms <= 6000; ++ms)
+    {
+        const unsigned phase = ms % 100U;
+        const float noise = phase == 21 ? 0.015f : phase == 72 ? -0.015f : 0.0f;
+        s.time_us = ms * 1000U;
+        s.yaw_rate_rad_s = 0.001f + noise;
+        s.yaw_rad += s.yaw_rate_rad_s * 0.001f;
+        assert(HeadingEskf_Update(&f, &s, ms % 10 ? WHEELS_WAITING : WHEELS_STOPPED));
+        check_covariance(&f);
+    }
+    assert(fabsf(f.bias_rad_s - 0.001f) < 0.00005f);
+    assert(fabsf(f.yaw_rad) < 0.001f);
+
+    /* 先在已经完成预热的融合窗注入振动，再在预热阶段持续慢转。
+     * 两者均低于单点门限，前者有符号均值很小，仍必须拒绝。 */
+    const float saved = f.bias_rad_s;
+    for (unsigned ms = 1; ms <= 1200; ++ms)
+    {
+        s.time_us += 1000U;
+        s.yaw_rate_rad_s = ms <= 200 && (ms % 2) ? -0.012f : 0.014f;
+        s.yaw_rad += s.yaw_rate_rad_s * 0.001f;
+        assert(HeadingEskf_Update(&f, &s, ms % 10 ? WHEELS_WAITING : WHEELS_STOPPED));
+        assert(f.bias_rad_s == saved);
+        if (ms == 10) {assert(f.quiet_us < 10000U && !f.average_us);}
+    }
+    assert(f.quiet_us < 300000U && !f.average_us);
+    s.time_us += 1000U;
+    s.yaw_rate_rad_s = 0.020f;
+    assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+    assert(!f.quiet_us && !f.average_us && f.stop_mean_square == 0.0f);
+
+    /* 尖峰总与 100 Hz 新回包重合时不提交被污染的均值，也不无限累加。
+     * 清除尖峰后应重新学习，不影响同一时刻的重复读。 */
+    for (unsigned ms = 1; ms <= 1500; ++ms)
+    {
+        const bool fresh = ms % 10U == 0U;
+        s.time_us += 1000U;
+        s.yaw_rate_rad_s = (fresh && ms <= 1000) ? 0.016f : -0.001f;
+        s.yaw_rad += s.yaw_rate_rad_s * 0.001f;
+        const bool duplicate = ms == 400;
+        assert(HeadingEskf_Update(&f, &s, fresh && !duplicate ? WHEELS_STOPPED : WHEELS_WAITING));
+        if (duplicate)
+        {
+            assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+            assert(f.last_stop_us == s.time_us);
+        }
+        if (ms == 410) {assert(f.average_us >= 100000U);}
+        assert(f.average_us <= 130000U);
+        if (ms <= 1000) {assert(f.bias_rad_s == saved);}
+    }
+    assert(f.bias_rad_s < saved);
 }
 
 static void eskf_gates(void)
@@ -325,6 +385,7 @@ int main(void)
     yaw_guard();
     eskf_drift();
     eskf_repeated_snapshot();
+    eskf_wheel_noise();
     eskf_gates();
     eskf_yaw_observation();
     puts("test_heading PASSED");

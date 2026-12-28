@@ -12,6 +12,8 @@
 #define WHEEL_GAP_US       15000U
 #define STILL_US          300000U
 #define AVERAGE_US        100000U
+#define STOP_PEAK_RAD_S   0.020f
+#define STOP_RMS_TAU_US   8000.0f
 
 static float wrap(float a)
 {
@@ -24,6 +26,7 @@ static void cancel_stop(HeadingEskf *f)
     f->quiet_us = 0U;
     f->average_us = 0U;
     f->angle_sum_rad = 0.0f;
+    f->stop_mean_square = 0.0f;
 }
 
 static bool consistent(const HeadingEskf *f)
@@ -131,8 +134,8 @@ static void observe_stop(HeadingEskf *f, const InsSample *imu, WheelObservation 
         return;
     }
     f->standalone_us = 0U;
-    if (wheels == WHEELS_UNCERTAIN || imu->predicted ||
-        fabsf(imu->yaw_rate_rad_s) > INS_BIAS_LIMIT_RAD_S)
+    const float omega = imu->yaw_rate_rad_s;
+    if (wheels == WHEELS_UNCERTAIN || imu->predicted || fabsf(omega) >= STOP_PEAK_RAD_S)
     {
         cancel_stop(f);
         return;
@@ -140,16 +143,34 @@ static void observe_stop(HeadingEskf *f, const InsSample *imu, WheelObservation 
     if (imu->time_us - f->last_stop_us > WHEEL_GAP_US) {cancel_stop(f);}
     if (wheels == WHEELS_STOPPED) {f->last_stop_us = imu->time_us;}
     if (!f->quiet_us && wheels != WHEELS_STOPPED) {return;}
+    /* 静置时偶有 ±0.016 rad/s 的孤立噪声。每拍检查短时均方值，避免
+     * 单点清空整窗，也避免刚开始的振动被此前的静止样本稀释。 */
+    const float alpha = us / (STOP_RMS_TAU_US + us);
+    f->stop_mean_square += alpha * (omega * omega - f->stop_mean_square);
+    if (f->stop_mean_square > INS_BIAS_LIMIT_RAD_S * INS_BIAS_LIMIT_RAD_S)
+    {
+        cancel_stop(f);
+        return;
+    }
     if (f->quiet_us < STILL_US)
     {
         f->quiet_us += us;
         return;
     }
     f->average_us += us;
-    f->angle_sum_rad += imu->yaw_rate_rad_s * (us * 1.0e-6f);
-    if (wheels != WHEELS_STOPPED || f->average_us < AVERAGE_US) {return;}
+    f->angle_sum_rad += omega * (us * 1.0e-6f);
+    /* 融合恰逢尖峰时等下一组回包，不在转动刚开始时提交零偏。 */
+    if (f->average_us > AVERAGE_US + 2U * WHEEL_GAP_US)
+    {
+        f->average_us = 0U;
+        f->angle_sum_rad = 0.0f;
+        return;
+    }
+    if (wheels != WHEELS_STOPPED || f->average_us < AVERAGE_US ||
+        fabsf(omega) > INS_BIAS_LIMIT_RAD_S) {return;}
 
     const float rate = f->angle_sum_rad / (f->average_us * 1.0e-6f);
+    if (fabsf(rate) > INS_BIAS_LIMIT_RAD_S) {cancel_stop(f); return;}
     fuse_rate(f, rate, ZERO_RATE_VARIANCE);
     f->angle_sum_rad = 0.0f;
     f->average_us = 0U;
@@ -189,7 +210,7 @@ bool HeadingEskf_Update(HeadingEskf *f, const InsSample *imu, WheelObservation w
             /* 主循环重读同一 EXTI 快照时，仍可能收到新一组三轮回包。
              * 只刷新静止回包时间，不重复积分或提前融合均值。 */
             if (wheels == WHEELS_STOPPED && !imu->predicted &&
-                fabsf(imu->yaw_rate_rad_s) <= INS_BIAS_LIMIT_RAD_S)
+                fabsf(imu->yaw_rate_rad_s) < STOP_PEAK_RAD_S)
             {
                 f->last_stop_us = imu->time_us;
             }
