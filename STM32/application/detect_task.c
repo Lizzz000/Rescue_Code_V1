@@ -8,7 +8,7 @@ static const uint16_t kOfflineTimeoutMs[ERROR_LIST_LENGTH] = {
     30U,   /* CHASSIS_MOTOR2_TOE (DM-H3510) */
     30U,   /* CHASSIS_MOTOR3_TOE (DM-H3510) */
     5U,    /* BOARD_GYRO_TOE (BMI088) */
-    250U   /* JETSON_UART_TOE (USART6 v2) */
+    250U   /* JETSON_UART_TOE (USART1 v2) */
 };
 
 void detect_init(uint32_t now_ms)

@@ -24,7 +24,7 @@ colcon build --base-paths src --packages-skip omni_recorder --cmake-args -DBUILD
 source install/local_setup.bash
 
 # 推荐使用 use_composable:=true 启用全部 4 个 C++ Lifecycle 节点的单进程零拷贝容器
-ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyUSB0 baudrate:=921600 departure_zone:=zone_1
+ros2 launch omni_system bringup.launch.py profile:=autonomy use_composable:=true serial_device:=/dev/ttyACM0 baudrate:=921600 departure_zone:=zone_1
 ```
 
 ### 节点启动与关停

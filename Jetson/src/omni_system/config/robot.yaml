@@ -145,7 +145,7 @@ shared:
   candidate_class_points: [5.0, 10.0, 15.0]
 
 serial:
-  device: /dev/ttyUSB0
+  device: /dev/ttyACM0
   baudrate: 921600
   cmd_timeout_ms: 300
   teleop_timeout_ms: 250

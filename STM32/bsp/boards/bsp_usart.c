@@ -12,32 +12,55 @@ static volatile uint8_t rx_head;
 static volatile uint8_t rx_tail;
 static volatile bool rx_lost;
 
-static uint8_t tx_data[256];
-static size_t tx_size;
-static size_t tx_index;
+typedef struct
+{
+    uint8_t data[256];
+    size_t size;
+    size_t index;
+} UartTx;
+
+static UartTx jetson_tx;
+static UartTx debug_tx;
 
 void bsp_usart_init(void)
 {
     GPIO_InitTypeDef pins = {0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOG_CLK_ENABLE();
     __HAL_RCC_USART6_CLK_ENABLE();
+    __HAL_RCC_USART1_CLK_ENABLE();
 
-    /* 大疆 C 板三针 UART6，PG14 发，PG9 收。 */
-    pins.Pin = GPIO_PIN_14 | GPIO_PIN_9;
+    /* 大疆 C 板四针 UART1，PA9 发，PB7 收。 */
+    pins.Pin = GPIO_PIN_9;
     pins.Mode = GPIO_MODE_AF_PP;
     pins.Pull = GPIO_PULLUP;
     pins.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    pins.Alternate = GPIO_AF7_USART1;
+    HAL_GPIO_Init(GPIOA, &pins);
+    pins.Pin = GPIO_PIN_7;
+    HAL_GPIO_Init(GPIOB, &pins);
+
+    /* USART6 只向 DAP-Link 镜像遥测，不接收控制帧。 */
+    pins.Pin = GPIO_PIN_14;
     pins.Alternate = GPIO_AF8_USART6;
     HAL_GPIO_Init(GPIOG, &pins);
 
     /* APB2，16 倍过采样，8N1。84 MHz 时 BRR = 91。 */
+    USART1->CR1 = 0U;
+    USART1->CR2 = 0U;
+    USART1->CR3 = 0U;
+    USART1->BRR = (HAL_RCC_GetPCLK2Freq() + JETSON_BAUD / 2U) / JETSON_BAUD;
+    HAL_NVIC_SetPriority(USART1_IRQn, 0U, 0U);
+    HAL_NVIC_EnableIRQ(USART1_IRQn);
     USART6->CR1 = 0U;
     USART6->CR2 = 0U;
     USART6->CR3 = 0U;
-    USART6->BRR = (HAL_RCC_GetPCLK2Freq() + JETSON_BAUD / 2U) / JETSON_BAUD;
-    HAL_NVIC_SetPriority(USART6_IRQn, 0U, 0U);
+    USART6->BRR = USART1->BRR;
+    HAL_NVIC_SetPriority(USART6_IRQn, 1U, 0U);
     HAL_NVIC_EnableIRQ(USART6_IRQn);
-    USART6->CR1 = USART_CR1_UE | USART_CR1_RE | USART_CR1_TE | USART_CR1_RXNEIE;
+    USART6->CR1 = USART_CR1_UE | USART_CR1_TE;
+    USART1->CR1 = USART_CR1_UE | USART_CR1_RE | USART_CR1_TE | USART_CR1_RXNEIE;
 }
 
 size_t bsp_usart_read(uint8_t *dst, size_t capacity)
@@ -60,27 +83,54 @@ size_t bsp_usart_read(uint8_t *dst, size_t capacity)
     return count;
 }
 
+static void start_tx(USART_TypeDef *uart, UartTx *tx, const uint8_t *src, size_t size)
+{
+    memcpy(tx->data, src, size);
+    tx->size = size;
+    tx->index = 0U;
+    __DMB();
+    uart->CR1 |= USART_CR1_TXEIE;
+}
+
 bool bsp_usart_write(const uint8_t *src, size_t size)
 {
-    if (size == 0U || size > sizeof(tx_data) || (USART6->CR1 & USART_CR1_TXEIE) != 0U)
+    if (size == 0U || size > sizeof(jetson_tx.data) || (USART1->CR1 & USART_CR1_TXEIE) != 0U)
     {
         return false;
     }
-    memcpy(tx_data, src, size);
-    tx_size = size;
-    tx_index = 0U;
-    __DMB();
-    USART6->CR1 |= USART_CR1_TXEIE;
+    start_tx(USART1, &jetson_tx, src, size);
+    /* 调试口忙时跳过本帧，不阻塞主链路。 */
+    if ((USART6->CR1 & USART_CR1_TXEIE) == 0U)
+    {
+        start_tx(USART6, &debug_tx, src, size);
+    }
     return true;
+}
+
+static void send_next(USART_TypeDef *uart, UartTx *tx)
+{
+    uart->DR = tx->data[tx->index++];
+    if (tx->index == tx->size)
+    {
+        uart->CR1 &= ~USART_CR1_TXEIE;
+    }
 }
 
 void USART6_IRQHandler(void)
 {
-    const uint32_t status = USART6->SR;
+    if ((USART6->SR & USART_SR_TXE) != 0U && (USART6->CR1 & USART_CR1_TXEIE) != 0U)
+    {
+        send_next(USART6, &debug_tx);
+    }
+}
+
+void USART1_IRQHandler(void)
+{
+    const uint32_t status = USART1->SR;
     if ((status & (USART_SR_RXNE | RX_ERRORS)) != 0U)
     {
         /* STM32F4 依次读取 SR 和 DR 清接收错误。 */
-        const uint8_t byte = (uint8_t)USART6->DR;
+        const uint8_t byte = (uint8_t)USART1->DR;
         const uint8_t next = (uint8_t)(rx_head + 1U);
         if ((status & RX_ERRORS) != 0U || next == rx_tail)
         {
@@ -92,12 +142,8 @@ void USART6_IRQHandler(void)
             rx_head = next;
         }
     }
-    if ((status & USART_SR_TXE) != 0U && (USART6->CR1 & USART_CR1_TXEIE) != 0U)
+    if ((status & USART_SR_TXE) != 0U && (USART1->CR1 & USART_CR1_TXEIE) != 0U)
     {
-        USART6->DR = tx_data[tx_index++];
-        if (tx_index == tx_size)
-        {
-            USART6->CR1 &= ~USART_CR1_TXEIE;
-        }
+        send_next(USART1, &jetson_tx);
     }
 }

@@ -33,6 +33,7 @@ std::vector<uint8_t> uart_tx_raw;
 Stm32Telemetry telemetry;
 GripperAck ack;
 uint32_t now;
+uint32_t first_poll_ms;
 bool imu_valid;
 float gyro;
 float imu_yaw;
@@ -56,45 +57,78 @@ void feedback(int index, int state, double rad_s)
   dm_motor_rx_frame(&motor[index], bytes, 8, now);
 }
 
-void boot(bool wrong_mode = false)
+void checkRegisterRequest(uint8_t rid, bool write)
+{
+  tick();
+  assert(can_tx.size() == 3);
+  for (int i = 0; i < 3; ++i) {
+    const auto & frame = can_tx[i];
+    assert(frame.id == 0x7ff && frame.data[0] == i + 1 && frame.data[1] == 0);
+    assert(frame.data[3] == rid);
+    assert(frame.len == (write ? 8U : 4U) && frame.data[2] == (write ? 0x55 : 0x33));
+  }
+}
+
+void boot(uint8_t wrong_rid = 0xff)
 {
   chassis_task_init();
   now = 0;
   wheels.reset();
   telemetry = {};
-  for (const auto rid : {RID_CMODE, RID_CMODE, RID_PMAX, RID_VMAX, RID_TMAX}) {
-    tick();
-    assert(can_tx.size() == 3);
+  for (const auto rid : {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR}) {
+    checkRegisterRequest(rid, true);
+    auto writes = can_tx;
+    for (int i = 0; i < 3; ++i) {
+      auto & frame = writes[i];
+      uint32_t value;
+      std::memcpy(&value, frame.data + 4, sizeof(value));
+      if (rid == RID_MST_ID) {
+        assert(value == 0x11U + i && value == motor[i].mst_id);
+      } else if (rid == RID_CMODE) {
+        assert(value == 3U);
+      } else if (rid == RID_TIMEOUT) {
+        assert(value == 2000U);
+      } else {
+        float gain;
+        std::memcpy(&gain, frame.data + 4, sizeof(gain));
+        assert(std::isfinite(gain) && gain > 0);
+        assert(std::memcmp(writes[0].data + 4, frame.data + 4, sizeof(gain)) == 0);
+      }
+      dm_motor_rx_frame(&motor[i], frame.data, 8, now);
+      assert(!motor[i].para.online);
+    }
+    checkRegisterRequest(rid, false);
     for (int i = 0; i < 3; ++i) {
       auto frame = can_tx[i];
-      assert(frame.id == 0x7ff && frame.data[0] == i + 1 && frame.data[3] == rid);
-      if (now == 1) {
-        assert(frame.len == 8 && frame.data[2] == 0x55 && frame.data[4] == 3);
-      } else {
-        assert(frame.len == 4 && frame.data[2] == 0x33);
-        if (rid == RID_CMODE) {
-          frame.data[4] = wrong_mode && i == 1 ? 1 : 3;
-        } else {
-          float value = rid == RID_PMAX ? 12.5f : (rid == RID_VMAX ? 280.0f : 1.0f);
-          std::memcpy(frame.data + 4, &value, 4);
-        }
-      }
+      std::memcpy(frame.data + 4, writes[i].data + 4, 4);
+      if (rid == wrong_rid && i == 1) {frame.data[4] ^= 1U;}
+      dm_motor_rx_frame(&motor[i], frame.data, 8, now);
+      assert(!motor[i].para.online);
+    }
+  }
+  for (const auto rid : {RID_PMAX, RID_VMAX, RID_TMAX}) {
+    checkRegisterRequest(rid, false);
+    for (int i = 0; i < 3; ++i) {
+      auto frame = can_tx[i];
+      float value = rid == RID_PMAX ? 12.5f : (rid == RID_VMAX ? 280.0f : 1.0f);
+      if (rid == wrong_rid && i == 1) {value = 0.0f;}
+      std::memcpy(frame.data + 4, &value, sizeof(value));
       dm_motor_rx_frame(&motor[i], frame.data, 8, now);
       assert(!motor[i].para.online);
     }
   }
   tick();  // 配置完成后立即查询反馈
-  if (wrong_mode) {
-    while (now < 15) {tick();}
+  if (wrong_rid != 0xff) {
     assert(telemetry.motor_fault && can_tx.empty());
     return;
   }
+  first_poll_ms = now;
   assert(can_tx.size() == 3);
   for (int i = 0; i < 3; ++i) {
     assert(can_tx[i].id == 0x7ff && can_tx[i].data[2] == 0xcc);
     feedback(i, DM_STATE_DISABLE, 0);
   }
-  while (now < 15) {tick();}
+  while (now < first_poll_ms + 9) {tick();}
 }
 
 void command(ChassisMode mode, double x = 0, double y = 0, double w = 0)
@@ -146,7 +180,7 @@ void runLoaded()
     if (!can_tx.empty()) {checkSpeed(expected);}
   }
   assert(telemetry.stm32_enabled && !telemetry.motor_fault && telemetry.imu_ready);
-  assert(telemetry.stamp_ms == 116 && telemetry.gyro_z_rad_s == 1.5);
+  assert(telemetry.stamp_ms == first_poll_ms + 110 && telemetry.gyro_z_rad_s == 1.5);
   assert(std::abs(telemetry.battery_v - 24.6) < 0.01);
   assert(!toe_is_error(CHASSIS_MOTOR1_TOE) && !toe_is_error(BOARD_GYRO_TOE));
   assert(last_led_color == 0x8000FF00U);
@@ -154,7 +188,7 @@ void runLoaded()
   assert(std::abs(telemetry.vy_mps + 0.12) < 0.004);
   assert(std::abs(telemetry.wz_rad_s - 1.2) < 0.02);
   assert(std::abs(telemetry.odom_x_m - 0.025) < 0.002);
-  const double elapsed_s = (telemetry.stamp_ms - 19U) * 0.001;
+  const double elapsed_s = (telemetry.stamp_ms - first_poll_ms - 13U) * 0.001;
   assert(std::abs(telemetry.yaw_rad - 1.5 * (elapsed_s + 0.004)) < 0.003);
 
   assert(wheels && wheels->stamp_ms == telemetry.stamp_ms && wheels->command_seq == 1);
@@ -175,9 +209,12 @@ void runLoaded()
 
 void testFaults()
 {
-  boot(true);
-  command(ChassisMode::Enable, 0.4);
-  assert(can_tx.empty());
+  for (const auto rid : {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR,
+                         RID_PMAX, RID_VMAX, RID_TMAX}) {
+    boot(rid);
+    command(ChassisMode::Enable, 0.4);
+    assert(can_tx.empty() && !telemetry.stm32_enabled);
+  }
   boot();
   command(ChassisMode::Enable, 0.4);
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
@@ -265,7 +302,7 @@ void testLimitsAndStall()
   tick();
   tick();
   checkSpeed({0, 1202.5 / 35, -1202.5 / 35});
-  while (now < 26) {tick();}
+  while (now < first_poll_ms + 20) {tick();}
   assert(telemetry.stm32_enabled && telemetry.odom_x_m == 0.0);
   feedback(1, DM_ERR_OVERLOAD, 0);
   tick();
@@ -340,7 +377,7 @@ void testImuLoss()
   tick();
   checkSpecial(0xfd);
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0);}
-  while (now < 26) {command(ChassisMode::Enable, 0.2);}
+  while (now < first_poll_ms + 20) {command(ChassisMode::Enable, 0.2);}
   assert(!telemetry.imu_ready && !telemetry.stm32_enabled);
 }
 
@@ -362,7 +399,7 @@ void testSerial()
   busy = false;
   tick();
   assert(ack.req_id == 7 && ack.status == GripperState::Rejected);
-  assert(telemetry.stamp_ms == 16);
+  assert(telemetry.stamp_ms == first_poll_ms + 10);
 }
 
 class LoopbackPort : public SerialPort

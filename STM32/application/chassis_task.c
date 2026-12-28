@@ -16,6 +16,9 @@
 #define CHASSIS_CTRL_PERIOD_MS 2U    /* 500 Hz 速度环下发 */
 #define CHASSIS_POLL_PERIOD_MS 10U   /* 100 Hz 失能轮速查询与遥测 */
 #define CHASSIS_AUX_PERIOD_MS  100U  /* 10 Hz 电池电压与 RGB 灯状态 */
+#define MOTOR_TIMEOUT          2000U /* RID_TIMEOUT 寄存器原值 */
+#define MOTOR_KP_ASR           0.009f
+#define MOTOR_KI_ASR           0.002f
 
 /* 大疆 C 板 RGB 状态指示色 (0xAARRGGBB) */
 #define LED_COLOR_CONFIGURE    0x80800080U /* 紫：配置 DM-H3510 寄存器 */
@@ -92,10 +95,28 @@ void chassis_task_init(void)
     aRGB_led_show(LED_COLOR_CONFIGURE);
 }
 
-/* 每台 DM-H3510 只挂一个寄存器请求。写 RAM 模式后读回核验，不写 Flash。 */
+static void write_motor_setting(const motor_t *m, uint8_t rid)
+{
+    float_type_u value;
+    switch (rid)
+    {
+        case RID_MST_ID:  value.u_val = m->mst_id; break;
+        case RID_CMODE:   value.u_val = spd_mode; break;
+        case RID_TIMEOUT: value.u_val = MOTOR_TIMEOUT; break;
+        case RID_KP_ASR:  value.f_val = MOTOR_KP_ASR; break;
+        case RID_KI_ASR:  value.f_val = MOTOR_KI_ASR; break;
+        default: return;
+    }
+    write_motor_data(m->id, rid, value.b_val[0], value.b_val[1], value.b_val[2], value.b_val[3]);
+}
+
+/* 每台电机只挂一个请求。先写 MST_ID，写应答已使用新 ID。各项只写 RAM 并逐项读回。 */
 static void chassis_configure_motors(uint32_t now)
 {
-    static const uint8_t reads[] = {RID_CMODE, RID_PMAX, RID_VMAX, RID_TMAX};
+    static const uint8_t settings[] = {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR};
+    static const uint8_t limits[] = {RID_PMAX, RID_VMAX, RID_TMAX};
+    const size_t setting_steps = 2U * (sizeof(settings) / sizeof(settings[0]));
+    const size_t step = chassis_move.config_step;
     for (unsigned i = 0; i < num; ++i)
     {
         if (motor[i].tmp.pending_reg_cmd)
@@ -107,12 +128,14 @@ static void chassis_configure_motors(uint32_t now)
             return;
         }
     }
-    if (chassis_move.config_step > sizeof(reads) / sizeof(reads[0]))
+    if (step == setting_steps + sizeof(limits) / sizeof(limits[0]))
     {
         for (unsigned i = 0; i < num; ++i)
         {
             const esc_inf_t *p = &motor[i].tmp;
-            if (p->cmode != spd_mode || !(p->PMAX > 0 && isfinite(p->PMAX)) ||
+            if (p->MST_ID != motor[i].mst_id || p->cmode != spd_mode || p->TIMEOUT != MOTOR_TIMEOUT ||
+                p->KP_ASR != MOTOR_KP_ASR || p->KI_ASR != MOTOR_KI_ASR ||
+                !(p->PMAX > 0 && isfinite(p->PMAX)) ||
                 !(p->VMAX > 0 && isfinite(p->VMAX)) || !(p->TMAX > 0 && isfinite(p->TMAX)))
             {
                 chassis_move.state = CHASSIS_DRV_FAILED;
@@ -131,13 +154,17 @@ static void chassis_configure_motors(uint32_t now)
     }
     for (unsigned i = 0; i < num; ++i)
     {
-        if (chassis_move.config_step == 0U)
+        if (step >= setting_steps)
         {
-            write_motor_data(motor[i].id, RID_CMODE, spd_mode, 0U, 0U, 0U);
+            read_motor_data(motor[i].id, limits[step - setting_steps]);
+        }
+        else if (step % 2U == 0U)
+        {
+            write_motor_setting(&motor[i], settings[step / 2U]);
         }
         else
         {
-            read_motor_data(motor[i].id, reads[chassis_move.config_step - 1U]);
+            read_motor_data(motor[i].id, settings[step / 2U]);
         }
     }
     ++chassis_move.config_step;
