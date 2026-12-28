@@ -2,6 +2,7 @@
 #include "BMI088reg.h"
 #include "chassis_core.h"
 #include "quaternion_ins.h"
+#include "heading_eskf.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -66,6 +67,7 @@ static void slow_rotation(void)
     QuaternionInsState ins;
     QuaternionINS_Init(&ins);
     ChassisCoreState st = {0};
+    HeadingEskf f = {0};
     uint32_t t = UINT32_MAX - 600U;
     for (unsigned i = 0; i < INS_BIAS_SAMPLES; ++i) {sample(&ins, ++t, 0, 9.81f);}
     assert(ins.converged);
@@ -73,7 +75,8 @@ static void slow_rotation(void)
     {
         const InsSample s = sample(&ins, ++t, 1, 9.81f);
         assert(s.ready && !s.predicted);
-        ChassisCore_TickWithHeading(&st, t, NULL, true, s.yaw_rate_rad_s * 1000, &s.yaw_rad);
+        assert(HeadingEskf_Update(&f, &s, WHEELS_UNCERTAIN));
+        ChassisCore_TickWithHeading(&st, t, NULL, true, s.yaw_rate_rad_s * 1000, &f.yaw_rad);
     }
     assert(fabsf(st.yaw_rad - 10.0f * BMI088_GYRO_500_SEN) < 2e-6f);
     assert(st.gyro_z_mradps > 0.26f && st.gyro_z_mradps < 0.27f);
@@ -108,11 +111,116 @@ static void yaw_guard(void)
     assert(guard.fault && !InsYawGuard_Update(&guard, &s, 0.001f));
 }
 
+static void check_covariance(const HeadingEskf *f)
+{
+    assert(f->p_yy > 0.0f && f->p_bb > 0.0f);
+    assert((double)f->p_yb * f->p_yb <= (double)f->p_yy * f->p_bb);
+    assert(fabsf(f->yaw_rad) <= CHASSIS_CORE_PI);
+    assert(fabsf(f->bias_rad_s) <= INS_BIAS_LIMIT_RAD_S);
+}
+
+static void eskf_drift(void)
+{
+    HeadingEskf f = {0};
+    const float bias = 0.004f;
+    InsSample s = {.ready = true, .time_us = UINT32_MAX - 450000U, .yaw_rate_rad_s = bias};
+    /* 静止 60 s，每 10 ms 收到一组三轮回包。跨越微秒时钟回绕。 */
+    for (unsigned i = 0; i <= 60000; ++i)
+    {
+        s.time_us += 1000U;
+        s.yaw_rad = i * 0.001f * bias;
+        assert(HeadingEskf_Update(&f, &s, i % 10 ? WHEELS_WAITING : WHEELS_STOPPED));
+        check_covariance(&f);
+    }
+    printf("60 s stationary: INS=%.6f rad ESKF=%.6f rad bias=%.6f rad/s\n",
+           s.yaw_rad, f.yaw_rad, f.bias_rad_s);
+    assert(fabsf(f.bias_rad_s - bias) < 0.0001f);
+    assert(fabsf(f.yaw_rad) < 0.006f);
+    const float start = f.yaw_rad;
+    const float saved_bias = f.bias_rad_s;
+    const float base = s.yaw_rad;
+    /* 保持已学偏置，正反转多圈。打滑及回包缺失时不学习轮速误差。 */
+    for (unsigned i = 1; i <= 40000; ++i)
+    {
+        s.time_us += 1000U;
+        s.yaw_rate_rad_s = (i <= 20000 ? 2.0f : -2.0f) + bias;
+        const float turn = (i <= 20000 ? i : 40000 - i) * 0.002f;
+        s.yaw_rad = ChassisCore_WrapAngle(base + turn + i * 0.001f * bias);
+        assert(HeadingEskf_Update(&f, &s, WHEELS_UNCERTAIN));
+        assert(fabsf(ChassisCore_WrapAngle(f.yaw_rad - start - turn)) < 0.005f);
+        assert(f.bias_rad_s == saved_bias);
+        check_covariance(&f);
+    }
+}
+
+static void eskf_gates(void)
+{
+    HeadingEskf f = {0};
+    InsSample s = {.ready = true, .yaw_rate_rad_s = 0.004f};
+    assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+    /* 无连续新回包、运动指令、预测替代帧都不能触发静止校正。 */
+    for (unsigned i = 1; i <= 3000; ++i)
+    {
+        s.time_us += 1000U;
+        s.yaw_rad = i * 0.000004f;
+        s.predicted = i % 100U == 0U;
+        assert(HeadingEskf_Update(&f, &s, i < 1000 ? WHEELS_WAITING :
+            (i < 2000 ? WHEELS_UNCERTAIN : WHEELS_STOPPED)));
+        assert(f.bias_rad_s == 0.0f);
+        const float angle = f.yaw_rad, variance = f.p_yy;
+        assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+        assert(f.yaw_rad == angle && f.p_yy == variance);
+    }
+    const float saved = f.yaw_rad;
+    assert(!HeadingEskf_Update(&f, NULL, WHEELS_UNCERTAIN));
+    s.time_us += 300000U;
+    s.yaw_rad = 1.0f;
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_WAITING)); /* 预测帧不作基准 */
+    s.predicted = false;
+    assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    assert(f.yaw_rad == saved);
+    s.time_us += 20000U;
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    assert(f.yaw_rad == saved);
+    s.time_us += 1000U;
+    assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    s.yaw_rate_rad_s = NAN;
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+    s.yaw_rate_rad_s = 0.0f;
+    assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    f.p_yb = 1.0f; /* 模拟非法协方差，禁止继续输出 */
+    s.time_us += 1000U;
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_WAITING) && f.fault);
+}
+
+static void eskf_yaw_observation(void)
+{
+    HeadingEskf f = {0};
+    InsSample s = {.ready = true};
+    assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    for (unsigned i = 1; i <= 10; ++i)
+    {
+        s.time_us += 1000U;
+        s.predicted = i == 10;
+        s.yaw_rad = 0.01f;
+        assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    }
+    assert(f.yaw_rad == 0.0f); /* 预测帧不能作为航向观测 */
+    s.time_us += 1000U;
+    s.predicted = false;
+    assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    assert(f.yaw_rad > 0.004f && f.yaw_rad < 0.006f);
+    assert(f.bias_rad_s == 0.0f);
+}
+
 int main(void)
 {
     calibration();
     slow_rotation();
     yaw_guard();
+    eskf_drift();
+    eskf_gates();
+    eskf_yaw_observation();
     puts("test_heading PASSED");
     return 0;
 }

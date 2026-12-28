@@ -273,6 +273,39 @@ void testLimitsAndStall()
   assert(telemetry.motor_fault && !telemetry.stm32_enabled);
 }
 
+void testHeadingFeedback()
+{
+  // 架空静置，模拟 4 mrad/s 温漂。只有持续更新的三轮零速反馈允许学习。
+  boot();
+  gyro = 4.0f;
+  for (int i = 0; i < 3000; ++i) {
+    if (i % 10 == 0) {
+      for (int m = 0; m < 3; ++m) {feedback(m, DM_STATE_DISABLE, 0.0);}
+    }
+    tick();
+  }
+  assert(telemetry.imu_ready && !telemetry.motor_fault);
+  assert(telemetry.gyro_z_rad_s == 0.0 && std::abs(telemetry.yaw_rad) < 0.005);
+
+  // 非零速度指令下，电机堵转时的零速码不能当成静止标定依据。
+  boot();
+  gyro = 4.0f;
+  command(ChassisMode::Enable, 0.2);
+  for (int i = 0; i < 2000; ++i) {
+    for (int m = 0; m < 3; ++m) {feedback(m, DM_STATE_ENABLE, 0.0);}
+    if (i % 100 == 0) {command(ChassisMode::Enable, 0.2);}
+    else {tick();}
+  }
+  assert(telemetry.stm32_enabled && std::abs(telemetry.gyro_z_rad_s - 0.004) < 1e-6);
+  assert(std::abs(telemetry.yaw_rad - 0.008) < 0.001);
+
+  gyro = 8500.0f;
+  tick();
+  checkSpecial(0xfd);
+  for (int i = 0; i < 10; ++i) {tick();}
+  assert(!telemetry.imu_ready && !telemetry.stm32_enabled);
+}
+
 void testImuLoss()
 {
   boot();
@@ -483,6 +516,7 @@ int main()
   testArbitrationTimeout();
   testSerial();
   testImuLoss();
+  testHeadingFeedback();
   testSessionMotorFaultAndCanPollFailure();
   std::puts("test_motor_loop PASSED");
 }

@@ -3,7 +3,7 @@
 物理层：USB 转串口（CH340 / CP2102N / FT232），**`921600 bps, 8N1`**。Linux POSIX 串口端禁用 `HUPCL` 并开启 `ASYNC_LOW_LATENCY`，配合 `99-omni-chassis.rules` 将 FTDI `latency_timer` 设为 `1`。
 C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[chassis_protocol.h](../STM32/Interface/chassis_protocol.h)、[chassis_core.h](../STM32/Interface/chassis_core.h)。
 
-[C 板电机固件](../STM32/application/chassis_task.c) 通过 USART6 收发。0x10 每 10 ms 发送，电机故障发生时提前上报。车体速度由三轮反馈计算，航向由 BMI088 积分，电池电压由 C 板 ADC3_IN8 采样上报。夹爪测量字段为 0，0x02 请求以 0x11 返回 REJECTED。
+[C 板电机固件](../STM32/application/chassis_task.c) 通过 USART6 收发。0x10 每 10 ms 发送，电机故障发生时提前上报。车体速度由三轮反馈计算，航向由 BMI088 与平面 ESKF 估计，电池电压由 C 板 ADC3_IN8 采样上报。夹爪测量字段为 0，0x02 请求以 0x11 返回 REJECTED。
 
 ## 1. 帧格式
 
@@ -21,7 +21,7 @@ C99 权威定义见：[serial_frame.h](../STM32/Interface/serial_frame.h)、[cha
 | `0x12` | STM32 → Jetson | 30 B | `<IH6i` | `stamp_ms`、最后收到的速度帧 `seq`、三轮累计角 mrad、三轮角速度 mrad/s |
 | `0x11` | STM32 → Jetson | 7 B | `<IBh` | `req_id`, `status(0=IDLE,1=MOVING,2=REACHED,3=STALLED,4=TIMEOUT,5=REJECTED)`, `gripper_pos_01deg` |
 
-`0x10` 状态位 `flags` 定义：`bit0 = ENABLED`、`bit1 = WATCHDOG_LATCHED`、`bit2 = IMU_READY`、`bit3 = MOTOR_FAULT`；IMU 就绪时 `gyro_z_mradps` 上报经静止零偏校准后的角速度。
+`0x10` 状态位 `flags` 定义：`bit0 = ENABLED`、`bit1 = WATCHDOG_LATCHED`、`bit2 = IMU_READY`、`bit3 = MOTOR_FAULT`；IMU 就绪时 `gyro_z_mradps` 上报扣除启动零偏和静止期间估计的残余偏置后的竖直轴角速度。`yaw_mrad` 是融合后的相对航向。两者仅在生成遥测时取整，`wz_mradps` 仍为三轮正解角速度。
 
 轮序为后、右前、左前。C 板按新 CAN 反馈的时间间隔梯形积分轮速，避免假设位置寄存器回绕周期。反馈有效时先发 `0x12` 再发同时间戳的 `0x10`。Jetson 仅发布配对成功的 /joint_states，ChassisTelemetry.wheels_valid 标记本周期数据可用，command_seq 是收帧序号，不表示电机已到达目标。轮帧不单独续期。
 

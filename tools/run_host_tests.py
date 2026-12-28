@@ -240,6 +240,7 @@ def main() -> int:
             '-I', '../STM32/components/devices',
             '-I', '../STM32/components/algorithm',
             '../STM32/components/algorithm/quaternion_ins.c',
+            '../STM32/components/algorithm/heading_eskf.c',
         ]
         for test in ('test_stm32_c99_protocol', 'test_heading'):
             exe = tmp_dir / f'{test}.exe'
@@ -273,6 +274,10 @@ def main() -> int:
                 '-c', f'../STM32/application/{name}.c', '-o', str(obj),
             ], env)
             motor_objects.append(str(obj))
+        heading_obj = tmp_dir / 'heading_eskf.o'
+        _run([gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-c',
+              '../STM32/components/algorithm/heading_eskf.c', '-o', str(heading_obj)], env)
+        motor_objects.append(str(heading_obj))
         motor_loop = tmp_dir / 'test_motor_loop.exe'
         _run([
             gxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',

@@ -1,6 +1,7 @@
 #include "chassis_task.h"
 
 #include "BMI088driver.h"
+#include "heading_eskf.h"
 #include "bsp_adc.h"
 #include "bsp_led.h"
 #include "bsp_usart.h"
@@ -38,6 +39,8 @@ typedef enum
 typedef struct
 {
     ChassisCoreState core;
+    HeadingEskf heading;
+    uint32_t stop_rx_count[num];
     uint32_t sample_ms[num];
     int32_t angle_mrad[num];
     int32_t rate_mradps[num];
@@ -196,6 +199,31 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
     }
     (void)now;
     return true;
+}
+
+/* 角速度最小量化步长不适合直接估算小零偏。只接受三轮都回到零速码、
+ * 同一轮询周期内且未消费的反馈。运动/故障期间直接撤销静止判定。 */
+static WheelObservation wheel_observation(uint32_t now, bool healthy, const float wheels[num])
+{
+    const ChassisCoreState *c = &chassis_move.core;
+    if (!healthy || chassis_move.state == CHASSIS_DRV_ENABLING ||
+        c->cmd_vx_mmps != 0.0f || c->cmd_vy_mmps != 0.0f || c->cmd_wz_mradps != 0.0f)
+    {
+        return WHEELS_UNCERTAIN;
+    }
+    bool fresh = true;
+    for (unsigned i = 0; i < num; ++i)
+    {
+        const motor_fbpara_t *fb = &motor[i].para;
+        if (wheels[i] != 0.0f) {return WHEELS_UNCERTAIN;}
+        if (fb->rx_cnt == chassis_move.stop_rx_count[i] || now - fb->last_rx_tick > 2U)
+        {
+            fresh = false;
+        }
+    }
+    if (!fresh) {return WHEELS_WAITING;}
+    for (unsigned i = 0; i < num; ++i) {chassis_move.stop_rx_count[i] = motor[i].para.rx_cnt;}
+    return WHEELS_STOPPED;
 }
 
 static void chassis_read_command(uint32_t now)
@@ -368,8 +396,10 @@ void chassis_task_tick(uint32_t now)
 
     chassis_read_command(now);
     InsSample imu = {0};
-    const bool imu_ready = BMI088_ins_read(now, &imu) && isfinite(imu.yaw_rad) &&
-        isfinite(imu.yaw_rate_rad_s) && fabsf(imu.yaw_rate_rad_s) <= INS_MAX_RATE_RAD_S;
+    const bool fresh = BMI088_ins_read(now, &imu);
+    HeadingEskf *heading = &chassis_move.heading;
+    const bool imu_ready = HeadingEskf_Update(heading, fresh ? &imu : NULL,
+        wheel_observation(now, healthy, wheels));
     if (imu_ready) {detect_hook(BOARD_GYRO_TOE, now);}
     detect_tick(now);
     if (!imu_ready && chassis_move.core.mode == CHASSIS_MODE_ENABLE)
@@ -379,7 +409,7 @@ void chassis_task_tick(uint32_t now)
     }
 
     ChassisCore_TickWithHeading(&chassis_move.core, now, valid ? wheels : NULL,
-        imu_ready, imu.yaw_rate_rad_s * 1000.0f, &imu.yaw_rad);
+        imu_ready, (imu.yaw_rate_rad_s - heading->bias_rad_s) * 1000.0f, &heading->yaw_rad);
     if (configured) {chassis_control_loop(now, healthy, enabled);}
     if (chassis_move.send_failed) {ChassisCore_SetMotorFault(&chassis_move.core, true);}
     if (chassis_move.state == CHASSIS_DRV_RUNNING &&

@@ -31,6 +31,7 @@ set(USER_SOURCES
     bsp/boards/bsp_led.c
     components/devices/BMI088driver.c
     components/algorithm/quaternion_ins.c
+    components/algorithm/heading_eskf.c
     application/dm_motor_drv.c
     application/dm_motor_ctrl.c
     application/detect_task.c
