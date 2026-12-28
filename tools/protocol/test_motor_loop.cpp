@@ -105,7 +105,8 @@ void checkBadReadback(Frame reply)
   assert(telemetry.motor_fault && !telemetry.stm32_enabled && last_led_color == 0xFFFF0000U);
 }
 
-void boot(uint8_t wrong_rid = 0xff, Startup startup = Startup::Normal, float gain_error = 2e-6f)
+void boot(uint8_t wrong_rid = 0xff, Startup startup = Startup::Normal, float gain_error = 2e-6f,
+          std::array<float, 3> can_vmax = {280.0f, 280.0f, 280.0f})
 {
   chassis_task_init();
   now = 0;
@@ -179,7 +180,7 @@ void boot(uint8_t wrong_rid = 0xff, Startup startup = Startup::Normal, float gai
     checkRegisterRequest(rid, false, startup);
     for (int i = 0; i < 3; ++i) {
       auto frame = can_tx[i];
-      float value = rid == RID_PMAX ? 12.5f : (rid == RID_VMAX ? 280.0f : 1.0f);
+      float value = rid == RID_PMAX ? 12.5f : (rid == RID_VMAX ? can_vmax[i] : 1.0f);
       if (rid == wrong_rid && i == 1) {value = 0.0f;}
       std::memcpy(frame.data + 4, &value, sizeof(value));
       if (rid == wrong_rid && i == 1) {bad = frame;}
@@ -216,6 +217,7 @@ void checkSpecial(uint8_t code)
   }
 }
 
+// 始终按总线发送顺序比较 CAN 1/2/3，测试桩不调用固件的轮序或极性映射。
 void checkSpeed(const std::array<double, 3> & expected)
 {
   assert(can_tx.size() == 3);
@@ -235,6 +237,53 @@ void checkRamp(const std::array<double, 3> & target, double & peak)
   checkSpeed({target[0] * peak / goal, target[1] * peak / goal, target[2] * peak / goal});
 }
 
+void testWheelAxes()
+{
+  using Triple = std::array<double, 3>;
+  const auto check = [](Triple cmd, Triple can_target, Triple can_measured,
+                        Triple logical_rate, Triple body_measured) {
+    boot();
+    gyro = static_cast<float>(cmd[2] * 1000.0);  // 角速度跟随指令，消除航向环修正。
+    const auto seq = now;
+    command(ChassisMode::Enable, cmd[0], cmd[1], cmd[2]);
+    checkSpecial(0xfc);
+    double peak = 0;
+    // 斜行峰值 13.66 rad/s，经过限加速度和末段滤波需 54 个发送拍才能到达目标。
+    for (unsigned t = 1; t <= 120; ++t) {
+      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, can_measured[i]);}
+      tick();
+      if (t % 2 == 0) {checkRamp(can_target, peak);}
+      else {assert(can_tx.empty());}
+      if (t % 10 != 0) {continue;}
+      assert(telemetry.stm32_enabled && !telemetry.motor_fault && telemetry.stamp_ms == now);
+      assert(wheels && wheels->stamp_ms == now && wheels->command_seq == seq);
+      assert(std::abs(telemetry.vx_mps - body_measured[0]) < 1e-6);
+      assert(std::abs(telemetry.vy_mps - body_measured[1]) < 1e-6);
+      assert(std::abs(telemetry.wz_rad_s - body_measured[2]) < 1e-6);
+      for (unsigned i = 0; i < 3; ++i) {
+        assert(motor[i].id == i + 1 && motor[i].para.id == static_cast<int>(i + 1));
+        assert(std::abs(motor[i].para.vel - can_measured[i]) < 0.069);
+        assert(std::abs(wheels->rate_rad_s[i] - logical_rate[i]) < 1e-6);
+        // 使能后第一帧建立积分起点，0x12 的角度取整至 mrad。
+        const double angle = logical_rate[i] * (t - 1) * 0.001;
+        assert(std::abs(wheels->angle_rad[i] - angle) < 0.000501);
+      }
+    }
+    checkSpeed(can_target);
+    command(ChassisMode::Disable);
+    checkSpecial(0xfd);
+  };
+  // 原始指令和反馈按 CAN 1/2/3，0x12 按后、右前、左前。反馈刻意与目标不同。
+  // VMAX=280 的 12 位速度码可精确表示 ±8，-4 量化为 -4.034 rad/s。
+  const double front = 350 * std::sqrt(0.75) / 35;
+  const double spin = -3 * 100.4 / 35;
+  check({0.35, 0, 0}, {0, front, -front}, {0, 8, -8}, {0, 8, -8}, {0.323, 0, 0});
+  check({0, 0.35, 0}, {10, -5, -5}, {8, -4, -4}, {-8, 4.034, 4.034}, {0, 0.281, 0.008});
+  check({0, 0, 3}, {spin, spin, spin}, {-8, -8, -8}, {8, 8, 8}, {0, 0, 2.789});
+  check({0.35, 0.35, 0}, {10, front - 5, -front - 5},
+        {8, 0, -8}, {-8, 8, 0}, {0.162, 0.280, 0});
+}
+
 void runLoaded()
 {
   boot();
@@ -250,8 +299,12 @@ void runLoaded()
   tick();
   tick();
   checkSpeed({0, 0, 0});
+  const double spin = 100.4 * 1.5;
+  const double front = 300 * std::sqrt(0.75);
   const std::array<double, 3> expected = {
-    322.5 / 35, (300 * std::sqrt(0.75) + 97.5) / 35, (-300 * std::sqrt(0.75) + 97.5) / 35};
+    -(150 + spin) / 35, (front + 75 - spin) / 35, (-front + 75 - spin) / 35};
+  const std::array<double, 3> logical = {
+    (150 + spin) / 35, (front - 75 + spin) / 35, (-front - 75 + spin) / 35};
   double peak = 0;
   for (int t = 0; t < 101; ++t) {
     for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0.8 * expected[i]);}
@@ -273,7 +326,7 @@ void runLoaded()
   for (unsigned i = 0; i < 3; ++i) {
     const auto & fb = motor[i].para;
     assert(fb.online && fb.state == DM_STATE_ENABLE && now - fb.last_rx_tick == 1U);
-    assert(std::abs(wheels->rate_rad_s[i] - expected[i] * 0.8) < 0.07);
+    assert(std::abs(wheels->rate_rad_s[i] - logical[i] * 0.8) < 0.07);
     assert(std::abs(wheels->angle_rad[i] - wheels->rate_rad_s[i] * elapsed_s) < 0.02);
   }
   rx = ChassisProtocol::encodeVelocity({2, ChassisMode::Enable, -0.6, 0, 0});
@@ -411,7 +464,9 @@ void testDisableConfirmation()
   for (int m = 0; m < 3; ++m) {feedback(m, DM_STATE_DISABLE, m == 1 ? -3.0 : 0);}
   for (int t = 0; t < 12; ++t) {tick();}
   assert(!telemetry.motor_fault && !telemetry.stm32_enabled);
-  assert(wheels && wheels->rate_rad_s[1] < -2.9);  // 已确认失能，仍要报告回转。
+  // 已确认失能，CAN 2 的负向回转仍须报告为逻辑左前轮正转。
+  assert(wheels && wheels->rate_rad_s[2] > 2.9);
+  assert(wheels->rate_rad_s[0] == 0 && wheels->rate_rad_s[1] == 0);
 }
 
 void testWatchdog()
@@ -443,7 +498,7 @@ void testArbitrationTimeout()
 void testLimitsAndStall()
 {
   boot();
-  const std::array<double, 3> target{0, 1202.5 / 35, -1202.5 / 35};
+  const std::array<double, 3> target{0, 1151.4 / 35, -1151.4 / 35};
   double peak = 0;
   command(ChassisMode::Enable, 3.8);
   for (int t = 1; t <= 270; ++t) {
@@ -452,7 +507,7 @@ void testLimitsAndStall()
     else {tick();}
     if (!can_tx.empty()) {checkRamp(target, peak);}
   }
-  checkSpeed({0, 1202.5 / 35, -1202.5 / 35});
+  checkSpeed(target);
   assert(telemetry.stm32_enabled && telemetry.odom_x_m == 0.0);
   feedback(1, DM_ERR_OVERLOAD, 0);
   tick();
@@ -460,16 +515,41 @@ void testLimitsAndStall()
   assert(telemetry.motor_fault && !telemetry.stm32_enabled);
 }
 
+void testFrontWheelLimits()
+{
+  // CAN 2 是左前轮，CAN 3 是右前轮。两次斜行分别仅有一只前轮需要限速。
+  const double front = 350 * std::sqrt(0.75) / 35;
+  for (const int direction : {-1, 1}) {
+    boot(0xff, Startup::Normal, 2e-6f, {280, 6, 10});
+    assert(motor[1].tmp.VMAX == 6 && motor[2].tmp.VMAX == 10);
+    command(ChassisMode::Enable, 0.35, direction * 0.35);
+    checkSpecial(0xfc);
+    const double scale = (direction < 0 ? 6.0 : 10.0) / (front + 5);
+    const std::array<double, 3> target = {
+      direction * 10 * scale, (front - direction * 5) * scale, (-front - direction * 5) * scale};
+    double peak = 0;
+    for (unsigned t = 1; t <= 100; ++t) {
+      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+      tick();
+      if (t % 2 == 0) {checkRamp(target, peak);}
+    }
+    checkSpeed(target);
+    assert(telemetry.stm32_enabled && !telemetry.motor_fault);
+    command(ChassisMode::Disable);
+    checkSpecial(0xfd);
+  }
+}
+
 void testSpeedReversalAndStop()
 {
   boot();
   command(ChassisMode::Enable, 0.8);
   checkSpecial(0xfc);
-  const auto send = [](double vx, double front_right) {
+  const auto send = [](double vx, double can2) {
     for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
     command(ChassisMode::Enable, vx);
     tick();
-    checkSpeed({0, front_right, -front_right});
+    checkSpeed({0, can2, -can2});
   };
   send(0.8, 0.30);
   send(0.8, 0.60);
@@ -508,11 +588,11 @@ void testStationaryWheels()
   }
   // 仍处于失能，慢转每包改变 2 个编码器码值，不能仅靠低速阈值吞掉。
   for (int n = 1; n <= 20; ++n) {observe(32000 + n * 2, 2051);}
-  assert(wheels->rate_rad_s[0] > 0.06 && wheels->angle_rad[0] > angles[0] + 0.01);
+  assert(wheels->rate_rad_s[0] < -0.06 && wheels->angle_rad[0] < angles[0] - 0.01);
   for (int n = 0; n < 20; ++n) {observe(32040, 2046);}
   assert(wheels->rate_rad_s[0] == 0);
   observe(32040, 2020);
-  assert(wheels->rate_rad_s[0] < -0.5);
+  assert(wheels->rate_rad_s[0] > 0.5);
 
   // 16 位位置码在零点两侧静置抖动。相对锚点 ±7 码仍静止，±8 码须恢复实测速度。
   for (int n = 0; n < 20; ++n) {observe(n % 2 ? 1 : 65534, 2051);}
@@ -520,12 +600,12 @@ void testStationaryWheels()
   observe(5, 2051);  // 65534 + 7
   assert(wheels->rate_rad_s[0] == 0);
   observe(6, 2051);  // 65534 + 8，更新锚点
-  assert(wheels->rate_rad_s[0] > 0.06);
+  assert(wheels->rate_rad_s[0] < -0.06);
   for (int n = 0; n < 12; ++n) {observe(6, 2044);}
   observe(65535, 2044);  // 6 - 7
   assert(wheels->rate_rad_s[0] == 0);
   observe(65534, 2044);  // 6 - 8
-  assert(wheels->rate_rad_s[0] < -0.06);
+  assert(wheels->rate_rad_s[0] > 0.06);
 
   // 轮速量化在零速码，编码器仍在缓慢移动，不能把慢转当成静止零偏。
   boot();
@@ -629,7 +709,7 @@ void testImuLoss()
   gyro = 400;
   tick();
   tick();
-  const double correction = -0.15 * 0.4 * 115 / 35;
+  const double correction = 0.15 * 0.4 * 100.4 / 35;  // 负向航向修正在原始 CAN 上取反。
   const double speed = 200 * std::sqrt(0.75) / 35;
   double peak = 0;
   checkRamp({correction, speed + correction, -speed + correction}, peak);
@@ -736,14 +816,15 @@ void testSessionMotorFaultAndCanPollFailure()
   assert(wire->last_tx.size() >= 7 &&
     wire->last_tx[6] == static_cast<std::uint8_t>(ChassisMode::Disable));
 
-  // Recover all 3 motors in DISABLED state and verify wheel 0 & 1 angles were not skewed by the fault tick
+  // Recover all 3 motors in DISABLED state and verify all logical wheel angles stayed consistent.
   for (int t = 1; t <= 10; ++t) {
     for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0.0);}
     tick();
   }
   assert(!telemetry.motor_fault && wheels.has_value());
-  assert(std::abs(wheels->angle_rad[0] - angles_before_fault[0]) < 0.02);
-  assert(std::abs(wheels->angle_rad[1] - angles_before_fault[1]) < 0.02);
+  for (unsigned i = 0; i < 3; ++i) {
+    assert(std::abs(wheels->angle_rad[i] - angles_before_fault[i]) < 0.02);
+  }
 
   // 3. CAN TX failure on 0xCC feedback poll while DISABLED must immediately raise motor_fault
   for (int t = 0; t < 15; ++t) {
@@ -839,6 +920,8 @@ extern "C" uint8_t canx_receive(hcan_t *, uint16_t *id, uint8_t *data)
 
 int main()
 {
+  testWheelAxes();
+  testFrontWheelLimits();
   testStationaryWheels();
   testSpeedReversalAndStop();
   testStandaloneHeading();

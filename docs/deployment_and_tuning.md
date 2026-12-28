@@ -47,6 +47,8 @@ ros2 launch omni_system bringup.launch.py profile:=teleop serial_device:=/dev/tt
 
 底盘节点激活、驱动失能或解除急停后，先等[停转确认](serial_protocol_v2.md)。三轮速度绝对值均低于 0.25 rad/s、竖直轴角速度绝对值低于 0.08 rad/s，且对应失能指令的配对反馈连续有效 150 ms 后，再发送新的速度指令。等待期间的速度指令不会排队，仅切换模式不会使能车轮。
 
+本次轮序、方向和旋臂修订尚未上板验证。烧录后先架空，按[电机映射和轮速符号表](../STM32/README.md)逐轴低速核对，再做落地复测。`0x12` 和 `/joint_states` 仍按后、右前、左前读取。保留 `robot.yaml` 的名义轮心半径 0.115 m，手转估得的等效旋臂用于固件运动学和轮缘限速。
+
 #### 急停和恢复
 
 升级时一起重新构建并部署 `omni_interfaces` 及其依赖方，确保遥测消息包含 `operator_override`、`wheels_valid` 和 `command_seq`。配套 C 板固件需发送 `0x12` 三轮反馈帧。

@@ -30,14 +30,14 @@ extern "C" {
 typedef enum
 {
     Motor1 = 0, /* 后轮   Rear:        CAN_ID 0x01, MST_ID 0x11 */
-    Motor2 = 1, /* 右前轮 Front-Right: CAN_ID 0x02, MST_ID 0x12 */
-    Motor3 = 2, /* 左前轮 Front-Left:  CAN_ID 0x03, MST_ID 0x13 */
+    Motor2 = 1, /* 左前轮 Front-Left:  CAN_ID 0x02, MST_ID 0x12 */
+    Motor3 = 2, /* 右前轮 Front-Right: CAN_ID 0x03, MST_ID 0x13 */
     num
 } motor_num;
 
 #define MOTOR_REAR         Motor1
-#define MOTOR_FRONT_RIGHT  Motor2
-#define MOTOR_FRONT_LEFT   Motor3
+#define MOTOR_FRONT_RIGHT  Motor3
+#define MOTOR_FRONT_LEFT   Motor2
 
 typedef enum
 {

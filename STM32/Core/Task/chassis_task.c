@@ -12,9 +12,9 @@
 #include "chassis_core.h"
 #include "dm_motor_ctrl.h"
 
-/* 与 robot.yaml 的 chassis 一致。正轮速为底盘逆时针旋转时的切向速度。 */
-#define CHASSIS_RADIUS_MM      115.0f
-#define MAX_WHEEL_MMPS         (800.0f + CHASSIS_RADIUS_MM * 3.5f)
+/* 与 robot.yaml 的 chassis 一致，轮缘合速上限按各轮标定旋臂计算。 */
+#define MAX_LINEAR_MMPS        800.0f
+#define MAX_YAW_RAD_S          3.5f
 #define CHASSIS_CTRL_PERIOD_MS 2U    /* 500 Hz 速度环下发 */
 #define CHASSIS_POLL_PERIOD_MS 10U   /* 100 Hz 失能轮速查询与遥测 */
 #define CHASSIS_AUX_PERIOD_MS  100U  /* 10 Hz 电池电压与 RGB 灯状态 */
@@ -37,7 +37,17 @@
 #define LED_COLOR_WARN         0x80FFFF00U /* 黄：看门狗锁存或急停 */
 #define LED_COLOR_FAULT        0xFFFF0000U /* 红：电机/总线故障 */
 
-static const float wheel_sign[num] = {1.0f, 1.0f, 1.0f}; /* 后、右前、左前 */
+/* 运动学、静止观测和 0x12 统一按后、右前、左前排列。底盘逆时针自转时
+ * 逻辑轮速为正。反馈和命令在此共用同一映射，驱动仍按 CAN ID 收发。 */
+static const struct
+{
+    motor_t *motor;
+    float sign;
+} wheel_drive[num] = {
+    {&motor[MOTOR_REAR],        -1.0f},
+    {&motor[MOTOR_FRONT_RIGHT], -1.0f},
+    {&motor[MOTOR_FRONT_LEFT],  -1.0f}
+};
 
 typedef enum
 {
@@ -95,7 +105,6 @@ void chassis_task_init(void)
     {
         chassis_move.state = CHASSIS_DRV_FAILED;
     }
-    chassis_move.core.max_wheel_mmps = MAX_WHEEL_MMPS;
     chassis_move.core.gripper_hook = reject_gripper;
     chassis_move.core.battery_mv = bsp_adc_read_battery_mv();
     dm_motor_init();
@@ -216,9 +225,11 @@ static void chassis_configure_motors(uint32_t now)
     {
         for (unsigned i = 0; i < num; ++i)
         {
-            chassis_move.core.wheel_limit_mmps[i] =
-                motor[i].tmp.VMAX * chassis_move.core.geometry.wheel_radius_mm[i];
-            motor[i].para.online = 0U;
+            motor_t *m = wheel_drive[i].motor;
+            const float drive_limit = m->tmp.VMAX * chassis_move.core.geometry.wheel_radius_mm[i];
+            const float body_limit = MAX_LINEAR_MMPS + MAX_YAW_RAD_S * chassis_calibration[i][2];
+            chassis_move.core.wheel_limit_mmps[i] = fminf(drive_limit, body_limit);
+            m->para.online = 0U;
         }
         chassis_move.state = CHASSIS_DRV_DISABLED;
         chassis_move.disabled_ms = now;
@@ -288,16 +299,16 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
 
     for (unsigned i = 0; i < num; ++i)
     {
-        const motor_fbpara_t *fb = &motor[i].para;
+        const motor_fbpara_t *fb = &wheel_drive[i].motor->para;
         const bool enabling = chassis_move.state == CHASSIS_DRV_ENABLING;
         const bool confirmed = fb->state == DM_STATE_ENABLE && (!enabling || fb->after_enable);
         if (!confirmed) {*enabled = false;}
-        const float vel = measured_wheel_rate(i, fb);
+        const float vel = wheel_drive[i].sign * measured_wheel_rate(i, fb);
         if (!enabling || confirmed)
         {
-            sample_wheel(i, fb->last_rx_tick, wheel_sign[i] * vel);
+            sample_wheel(i, fb->last_rx_tick, vel);
         }
-        wheels[i] = wheel_sign[i] * vel * chassis_move.core.geometry.wheel_radius_mm[i];
+        wheels[i] = vel * chassis_move.core.geometry.wheel_radius_mm[i];
     }
     (void)now;
     return true;
@@ -330,7 +341,7 @@ static WheelObservation wheel_observation(uint32_t now, bool healthy, const floa
     bool fresh = true;
     for (unsigned i = 0; i < num; ++i)
     {
-        const motor_fbpara_t *fb = &motor[i].para;
+        const motor_fbpara_t *fb = &wheel_drive[i].motor->para;
         if (wheels[i] != 0.0f || fb->last_rx_tick - chassis_move.motion_ms[i] < WHEEL_QUIET_MS)
         {
             return WHEELS_UNCERTAIN;
@@ -341,7 +352,10 @@ static WheelObservation wheel_observation(uint32_t now, bool healthy, const floa
         }
     }
     if (!fresh) {return WHEELS_WAITING;}
-    for (unsigned i = 0; i < num; ++i) {chassis_move.stop_rx_count[i] = motor[i].para.rx_cnt;}
+    for (unsigned i = 0; i < num; ++i)
+    {
+        chassis_move.stop_rx_count[i] = wheel_drive[i].motor->para.rx_cnt;
+    }
     return WHEELS_STOPPED;
 }
 
@@ -452,9 +466,9 @@ static bool update_speed_targets(const ChassisCoreState *core, bool enabled)
     bool moving = false;
     for (unsigned i = 0; i < num; ++i)
     {
-        target[i] = drive ? wheel_sign[i] * core->cmd_wheel_mmps[i] /
+        target[i] = drive ? wheel_drive[i].sign * core->cmd_wheel_mmps[i] /
             core->geometry.wheel_radius_mm[i] : 0.0f;
-        const float delta = target[i] - motor[i].ctrl.vel_set;
+        const float delta = target[i] - wheel_drive[i].motor->ctrl.vel_set;
         if (!isfinite(delta)) {return false;}
         max_delta = fmaxf(max_delta, fabsf(delta));
         moving |= target[i] != 0.0f;
@@ -469,8 +483,9 @@ static bool update_speed_targets(const ChassisCoreState *core, bool enabled)
     }
     for (unsigned i = 0; i < num; ++i)
     {
-        const float prev = motor[i].ctrl.vel_set;
-        motor[i].ctrl.vel_set = alpha == 1.0f ? target[i] : prev + alpha * (target[i] - prev);
+        motor_t *m = wheel_drive[i].motor;
+        const float prev = m->ctrl.vel_set;
+        m->ctrl.vel_set = alpha == 1.0f ? target[i] : prev + alpha * (target[i] - prev);
     }
     return true;
 }

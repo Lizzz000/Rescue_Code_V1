@@ -81,8 +81,8 @@ static void test_init_and_limits(void)
     assert(motor[Motor3].id == 0x03U && motor[Motor3].mst_id == 0x13U);
 
     assert(MOTOR_REAR == Motor1);
-    assert(MOTOR_FRONT_RIGHT == Motor2);
-    assert(MOTOR_FRONT_LEFT == Motor3);
+    assert(MOTOR_FRONT_RIGHT == Motor3);
+    assert(MOTOR_FRONT_LEFT == Motor2);
 
     for (uint8_t i = 0U; i < num; ++i)
     {
@@ -124,16 +124,16 @@ static void test_commands_and_modes(void)
     dm_motor_init();
     mock_tx_reset();
 
-    dm_motor_enable(&hcan1, &motor[Motor1]);
+    dm_motor_enable(&hcan1, &motor[MOTOR_REAR]);
     assert(g_tx_count == 1U && g_tx_id[0] == 0x01U && g_tx_len[0] == 8U);
     assert(g_tx_data[0][0] == 0xFFU && g_tx_data[0][6] == 0xFFU && g_tx_data[0][7] == 0xFCU);
 
     mock_tx_reset();
-    dm_motor_disable(&hcan1, &motor[Motor2]);
+    dm_motor_disable(&hcan1, &motor[MOTOR_FRONT_LEFT]);
     assert(g_tx_count == 1U && g_tx_id[0] == 0x02U && g_tx_data[0][7] == 0xFDU);
 
     mock_tx_reset();
-    dm_motor_clear_err(&hcan1, &motor[Motor3]);
+    dm_motor_clear_err(&hcan1, &motor[MOTOR_FRONT_RIGHT]);
     assert(g_tx_count == 1U && g_tx_id[0] == 0x03U && g_tx_data[0][7] == 0xFBU);
 
     mock_tx_reset();
@@ -198,8 +198,8 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     fb[7] = 48U;
 
     mock_inject_rx(0x12U, fb, 8U);
-    assert(motor[Motor2].para.state == DM_STATE_ENABLE);
-    assert(motor[Motor2].para.online == 1U);
+    assert(motor[MOTOR_FRONT_LEFT].para.state == DM_STATE_ENABLE);
+    assert(motor[MOTOR_FRONT_LEFT].para.online == 1U);
     assert(motor[Motor2].para.rx_cnt == 1U);
     assert(near_f(motor[Motor2].para.pos, 3.5f, 0.002f));
     assert(near_f(motor[Motor2].para.vel, -42.0f, 0.2f));
@@ -246,7 +246,7 @@ static void test_reg_ack_disambiguation_and_feedback(void)
     assert(motor[Motor1].para.rx_cnt == 0U && motor[Motor3].para.rx_cnt == 0U);
     mock_inject_rx(0x13U, fb, 8U);
     assert(motor[Motor3].para.rx_cnt == 1U);
-    assert(motor[Motor3].para.online == 1U);
+    assert(motor[MOTOR_FRONT_RIGHT].para.online == 1U);
 
     /* Verify write_motor_data & save_motor_data frames */
     mock_tx_reset();

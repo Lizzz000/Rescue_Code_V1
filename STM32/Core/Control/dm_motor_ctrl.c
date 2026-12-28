@@ -39,12 +39,7 @@ void dm_motor_init(void)
         rx_batches[i].overflow = 0U;
     }
 
-    /*
-     * User-confirmed 3x DM-H3510 layout on CAN1 (1 Mbps):
-     *   Motor1 (MOTOR_REAR)        : CAN_ID 0x01, MST_ID 0x11
-     *   Motor2 (MOTOR_FRONT_RIGHT) : CAN_ID 0x02, MST_ID 0x12
-     *   Motor3 (MOTOR_FRONT_LEFT)  : CAN_ID 0x03, MST_ID 0x13
-     */
+    /* 驱动按 CAN ID 排列。底盘任务负责转换到运动学和串口的轮序。 */
     motor[Motor1].id     = 0x01;
     motor[Motor1].mst_id = 0x11;
 
