@@ -7,11 +7,15 @@
 | `tools/run_host_tests.py` | 宿主机全量自检：C99 协议测试、C++17 主机单测、OpenCV 场地测试、零遗留扫描与 Python 自检 |
 | `tools/protocol/serial_codec_cli.py` | 串口 v2 协议帧编解码与 Golden Hex Vectors 自检（`self-test`） |
 | `tools/protocol/mock_stm32_chassis.py` | 虚拟底盘串口模拟器（Linux/WSL2 pty 闭环；Windows 支持 `--self-test`） |
-| `tools/protocol/test_motor_loop.cpp` | Jetson 编解码、C 板控制拍、三轮运动学和达妙 CAN 反馈跨模块回归 |
-| `tools/protocol/test_stm32_c99_protocol.c` | `STM32/Core/` 纯 C99 运动学、防静摩擦 `min_wheel_mmps`、陀螺仪零偏校准、电机故障联锁、看门狗恢复与串口编解码回归测试 |
+| `tools/protocol/test_motor_loop.cpp` | Jetson 编解码、C 板控制拍、三轮运动学、达妙 CAN 配置重试与编码器回绕 |
+| `tools/protocol/test_dm_h3510_protocol.c` | DM-H3510 控制帧、寄存器读写回包匹配、反馈解码与离线判定 |
+| `tools/protocol/test_heading.c` | 航向 ESKF 静止零偏、重复 IMU 快照、丢采和异常航向保护 |
+| `tools/protocol/uart/test_bsp_usart.c` | 模拟双串口寄存器，检查遥测镜像、收发并行、拥塞和接收错误恢复 |
+| `tools/protocol/test_stm32_c99_protocol.c` | 纯 C99 运动学、IMU 校准和温控、电机故障联锁、指令看门狗与 [5 组串口 v2 标准向量](../docs/serial_protocol_v2.md) |
 | `tools/sim/ros2_sim_harness.py` | 2027 场地路线预览（`--preview`）、自检（`--self-test`）、ROS 2 闭环与 Gazebo Harmonic 闭环 |
 | `tools/sim/gazebo_backend.py` / `gazebo_robot.py` / `gazebo_world.py` | Gazebo Sim 场地生成、三轮全向车体 SDF 与传输后端 |
 | `tools/sim/gazebo_vision/` | Gazebo 虚拟相机 + ONNX Runtime CPU 推理仿真视觉节点 |
+| `tools/sim/gazebo_vision/test_frame_input.cpp` | 使用 OpenCV 验证图像行步长、缓冲区长度和任务会话切换，无需启动 Gazebo |
 
 在 Linux 或 WSL 的 ROS 2 Jazzy 环境构建 `omni_control` 及其依赖后，从仓库根目录运行以下跨节点回归。脚本使用虚拟串口，检查任务重试、急停锁存、节点重新配置和人工恢复。请使用与实车隔离的 ROS 域。
 

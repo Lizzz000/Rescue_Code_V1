@@ -1,4 +1,4 @@
-/* C99 编解码与流式解析回归。字节必须与 4 组 Golden Hex Vectors 一致。 */
+/* C99 编解码与流式解析回归。字节必须与 5 组 Golden Hex Vectors 一致。 */
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -75,6 +75,8 @@ static void test_golden_roundtrip(void)
     static const char *kTelemetry =
         "A502101C39300000DC05000012FDFFFF460CFA009CFFF401EF01C05D0CFE07025CCC";
     static const char *kAck = "A50211072A000000020CFEFEF9";
+    static const char *kWheels =
+        "A502121E39300000FFFF18FCFFFFB80B0000F401000090EEFEFF0000000039300000141F";
     uint8_t raw[64];
     uint8_t encoded[64];
     SerialFrameParserC parser;
@@ -131,6 +133,23 @@ static void test_golden_roundtrip(void)
         assert(ack.req_id == 42U && ack.status == CHASSIS_GRIPPER_REACHED);
         assert(ack.gripper_pos_01deg == -500);
         encoded_len = ChassisProtocol_EncodeGripperAck(&ack, encoded);
+        expect_bytes(encoded, encoded_len, raw, raw_len);
+    }
+
+    raw_len = parse_hex(kWheels, raw, sizeof raw);
+    SerialFrame_ParserInit(&parser);
+    assert(feed_all(&parser, raw, raw_len, frames, 2) == 1);
+    {
+        const int32_t angles[3] = {-1000, 3000, 500};
+        const int32_t rates[3] = {-70000, 0, 12345};
+        const uint8_t *p = frames[0].payload;
+        assert(frames[0].msg_id == CHASSIS_MSG_WHEELS && frames[0].len == CHASSIS_WHEELS_LEN);
+        assert(ChassisProtocol_GetU32(p) == 12345U && ChassisProtocol_GetU16(p + 4) == UINT16_MAX);
+        for (unsigned i = 0; i < 3; ++i) {
+            assert(ChassisProtocol_GetI32(p + 6 + 4 * i) == angles[i]);
+            assert(ChassisProtocol_GetI32(p + 18 + 4 * i) == rates[i]);
+        }
+        encoded_len = ChassisProtocol_EncodeWheels(12345U, UINT16_MAX, angles, rates, encoded);
         expect_bytes(encoded, encoded_len, raw, raw_len);
     }
 }

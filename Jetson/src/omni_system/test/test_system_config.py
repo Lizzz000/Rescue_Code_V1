@@ -404,6 +404,17 @@ def test_chassis_loop_hz() -> None:
             raise AssertionError(f'invalid chassis.loop_hz accepted: {hz}')
 
 
+def test_serial_device_fallback() -> None:
+    cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
+    cfg['serial'].pop('device', None)
+    assert compile_node_params(cfg)['chassis_node']['serial_device'] == '/dev/ttyACM0'
+    cfg['serial']['device'] = '/dev/omni_chassis'
+    assert compile_node_params(cfg)['chassis_node']['serial_device'] == '/dev/omni_chassis'
+    del cfg['serial']
+    chassis = compile_node_params(cfg)['chassis_node']
+    assert chassis['serial_device'] == '/dev/ttyACM0' and chassis['baudrate'] == 921600
+
+
 def test_console_serial_params() -> None:
     cfg = load_and_validate(ROOT / 'config' / 'robot.yaml')
     cfg['serial']['teleop_timeout_ms'] = 180
@@ -741,6 +752,7 @@ if __name__ == '__main__':
     test_bringup_dry_run()
     test_node_boundaries()
     test_autonomy_startup_contract()
+    test_serial_device_fallback()
     test_console_serial_params()
     test_lifecycle_timeouts()
     test_system_config()

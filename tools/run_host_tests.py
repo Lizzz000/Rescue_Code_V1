@@ -439,6 +439,10 @@ def main() -> int:
         else:
             cflags, opencv_libs = opencv
             cflags = ['-I', 'src', *cflags]
+            _compile_and_run(
+                gxx, ['../tools/sim/gazebo_vision/test_frame_input.cpp'],
+                tmp_dir / 'test_frame_input.exe', env, before=cflags, after=opencv_libs,
+            )
             library = _build_vision_field(gxx, env, tmp_dir, cflags)
             vision_include = ['-I', 'src/omni_perception/vision', *cflags]
             _compile_and_run(

@@ -507,7 +507,7 @@ def compile_node_params(
 
     compiled = {
         'chassis_node': {
-            'serial_device': _as_str(serial.get('device', '/dev/ttyUSB0'), 'serial.device'),
+            'serial_device': _as_str(serial.get('device', '/dev/ttyACM0'), 'serial.device'),
             'baudrate': baudrate,
             'publish_odom_tf': _as_bool(chassis.get('publish_odom_tf', True), 'chassis.publish_odom_tf'),
             'cmd_timeout_ms': cmd_timeout_ms,

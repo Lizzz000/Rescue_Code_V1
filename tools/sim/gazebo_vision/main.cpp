@@ -1,4 +1,5 @@
 // 仿真只替换图像来源和推理后端。检测框、场地识别和 ROS 转换复用实车源码。
+#include "frame_input.hpp"
 #include "node/field_parameters.hpp"
 #include "node/field_ros_convert.hpp"
 #include "node/seg_ros_convert.hpp"
@@ -12,7 +13,6 @@
 #include <opencv2/imgproc.hpp>
 #include <fstream>
 #include <iomanip>
-#include <mutex>
 
 using Task = omni_interfaces::msg::VisionTaskState;
 using Image = gz::msgs::Image;
@@ -96,40 +96,30 @@ int main(int argc, char ** argv)
   log << "frame,stamp,task,result,ms\n";
   auto seg_pub = node->create_publisher<Detections>("~/seg/detections", rclcpp::SensorDataQoS());
   auto field_pub = node->create_publisher<Field>("~/field/results", rclcpp::SensorDataQoS());
-  std::string task;
-  std::mutex mutex;
-  cv::Mat latest;
-  rclcpp::Time stamp;
+  gazebo_vision::FrameInput input;
   auto mode = node->create_subscription<Task>("~/active_task",
     rclcpp::QoS(1).reliable().transient_local(), [&](Task::ConstSharedPtr msg) {
-      if (task == msg->task) {return;}
-      task = msg->task;
-      field.reset();
-      std::lock_guard<std::mutex> lock(mutex);
-      latest.release();
+      std::int64_t stamp;
+      if (RecognitionValidation::sourceTime(msg->header.stamp, node->now().nanoseconds(), stamp) &&
+        input.activate({msg->task, msg->epoch, stamp})) {
+        field.reset();
+      }
     });
 
   gz::transport::Node camera;
   std::function<void(const Image &)> receive = [&](const Image & image) {
     if (image.pixel_format_type()!=gz::msgs::PixelFormatType::RGB_INT8) {return;}
-    cv::Mat rgb(image.height(), image.width(), CV_8UC3,
-      const_cast<char *>(image.data().data()), image.step());
-    std::lock_guard<std::mutex> lock(mutex);
-    cv::cvtColor(rgb, latest, cv::COLOR_RGB2BGR);
-    stamp = node->now();
+    input.receiveRgb(image.width(), image.height(), image.step(), image.data(), node->now().nanoseconds());
   };
   if (!camera.Subscribe("/rescue/camera", receive)) {return 1;}
   int count = 0;
   auto timer = node->create_wall_timer(std::chrono::milliseconds(3), [&]() {
-    if (task.empty()) {return;}
-    cv::Mat frame;
+    auto current = input.take();
+    if (!current) {return;}
+    const auto & task = current->task;
+    const auto & frame = current->image;
     std_msgs::msg::Header header;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (latest.empty()) {return;}
-      frame = std::move(latest);
-      header.stamp = stamp;
-    }
+    header.stamp = rclcpp::Time(current->stamp_ns);
     header.frame_id = "camera_optical_frame";
     const auto start = node->now();
     const bool save = (++count % 10 == 1);

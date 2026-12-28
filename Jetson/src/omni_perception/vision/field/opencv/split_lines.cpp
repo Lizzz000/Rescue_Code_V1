@@ -205,7 +205,7 @@ SplitLine acceptLine(
     if (best[y] < 0 || !consistent(y)) {continue;}
     const auto & run = runs[best[y]];
     // JPEG 色度子采样可能整体偏移两侧边缘，精修时只使用亮度半高交点。
-    if (run.light_center < 0) {continue;}
+    if (!std::isfinite(run.light_center)) {continue;}
     const float center = run.light_center;
     if (run.reference_side == 0 && !run.weak_boundary && std::abs(center - run.x) <= kLineTolerancePx) {
       edge_centers.emplace_back(center, float(y));

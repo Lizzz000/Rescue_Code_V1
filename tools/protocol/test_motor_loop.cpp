@@ -40,6 +40,7 @@ float gyro;
 float imu_yaw;
 uint16_t battery_mv_stub = 24600U;
 uint32_t last_led_color = 0U;
+unsigned imu_reads, led_updates;
 std::optional<WheelFeedback> wheels;
 bool lost, busy, fail_can, pending;
 
@@ -58,9 +59,27 @@ void feedback(int index, int state, double rad_s)
   dm_motor_rx_frame(&motor[index], bytes, 8, now);
 }
 
-void checkRegisterRequest(uint8_t rid, bool write)
+enum class Startup {Normal, LatePower, Retry};
+
+void checkRegisterRequest(uint8_t rid, bool write, Startup startup = Startup::Normal)
 {
+  const bool retry = startup == Startup::Retry && !(rid == RID_MST_ID && write);
+  fail_can = retry && rid == RID_CMODE && write;  // 模拟握手后发送入队失败
   tick();
+  fail_can = false;
+  if (retry) {
+    // 每一步都丢掉前三次请求，在最后一次重试才响应。重试预算不能跨步骤共享。
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      for (unsigned ms = 0; ms < DM_MOTOR_OFFLINE_MS; ++ms) {
+        tick();
+        assert(can_tx.empty());
+        assert(imu_reads == now && now - telemetry.stamp_ms < 10U);
+        assert(telemetry.motor_fault && !telemetry.stm32_enabled && !wheels);
+      }
+      tick();
+      assert(can_tx.size() == 3 && can_tx[0].data[3] == rid);
+    }
+  }
   assert(can_tx.size() == 3);
   for (int i = 0; i < 3; ++i) {
     const auto & frame = can_tx[i];
@@ -70,14 +89,30 @@ void checkRegisterRequest(uint8_t rid, bool write)
   }
 }
 
-void boot(uint8_t wrong_rid = 0xff, bool delayed_power = false)
+// 持续错误只重读该轮的同一寄存器。重试耗尽后不再发配置或使能帧。
+void checkBadReadback(Frame reply)
+{
+  for (unsigned attempt = 0; attempt < 3; ++attempt) {
+    for (unsigned ms = 0; ms < DM_MOTOR_OFFLINE_MS; ++ms) {tick(); assert(can_tx.empty());}
+    tick();
+    assert(can_tx.size() == 1 && can_tx[0].id == 0x7ff && can_tx[0].len == 4);
+    assert(std::memcmp(can_tx[0].data, reply.data, 4) == 0);
+    dm_motor_rx_frame(&motor[1], reply.data, 8, now);
+  }
+  for (unsigned ms = 0; ms < 120; ++ms) {tick(); assert(can_tx.empty());}
+  assert(telemetry.motor_fault && !telemetry.stm32_enabled && last_led_color == 0xFFFF0000U);
+}
+
+void boot(uint8_t wrong_rid = 0xff, Startup startup = Startup::Normal, float gain_error = 2e-6f)
 {
   chassis_task_init();
   now = 0;
   wheels.reset();
   telemetry = {};
+  const bool delayed_power = startup == Startup::LatePower;
+  Frame bad{};
   for (const auto rid : {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR}) {
-    checkRegisterRequest(rid, true);
+    checkRegisterRequest(rid, true, startup);
     auto writes = can_tx;
     if (delayed_power && rid == RID_MST_ID) {
       const auto first = now;
@@ -122,31 +157,39 @@ void boot(uint8_t wrong_rid = 0xff, bool delayed_power = false)
       }
       assert(!motor[i].para.online);
     }
-    checkRegisterRequest(rid, false);
+    checkRegisterRequest(rid, false, startup);
     for (int i = 0; i < 3; ++i) {
       auto frame = can_tx[i];
       std::memcpy(frame.data + 4, writes[i].data + 4, 4);
-      if (rid == wrong_rid && i == 1) {frame.data[4] ^= 1U;}
+      if (i == 1 && (rid == RID_KP_ASR || rid == RID_KI_ASR)) {
+        float value;
+        std::memcpy(&value, frame.data + 4, sizeof(value));
+        value += rid == wrong_rid ? gain_error : (rid == RID_KP_ASR ? 5e-7f : -5e-7f);
+        std::memcpy(frame.data + 4, &value, sizeof(value));
+      } else if (rid == wrong_rid && i == 1) {frame.data[4] ^= 1U;}
+      if (rid == wrong_rid && i == 1) {bad = frame;}
       dm_motor_rx_frame(&motor[i], frame.data, 8, now);
       assert(!motor[i].para.online);
     }
+    if (rid == wrong_rid) {return checkBadReadback(bad);}
   }
   for (const auto rid : {RID_PMAX, RID_VMAX, RID_TMAX}) {
-    checkRegisterRequest(rid, false);
+    checkRegisterRequest(rid, false, startup);
     for (int i = 0; i < 3; ++i) {
       auto frame = can_tx[i];
       float value = rid == RID_PMAX ? 12.5f : (rid == RID_VMAX ? 280.0f : 1.0f);
       if (rid == wrong_rid && i == 1) {value = 0.0f;}
       std::memcpy(frame.data + 4, &value, sizeof(value));
+      if (rid == wrong_rid && i == 1) {bad = frame;}
       dm_motor_rx_frame(&motor[i], frame.data, 8, now);
       assert(!motor[i].para.online);
     }
+    if (rid == wrong_rid) {return checkBadReadback(bad);}
+  }
+  if (startup == Startup::Retry) {
+    assert(led_updates > 1 && last_led_color == 0x80800080U);
   }
   tick();  // 配置完成后立即查询反馈
-  if (wrong_rid != 0xff) {
-    assert(telemetry.motor_fault && can_tx.empty());
-    return;
-  }
   first_poll_ms = now;
   assert(can_tx.size() == 3);
   for (int i = 0; i < 3; ++i) {
@@ -263,6 +306,8 @@ void testFaults()
     command(ChassisMode::Enable, 0.4);
     assert(can_tx.empty() && !telemetry.stm32_enabled);
   }
+  boot(RID_KP_ASR, Startup::Normal, NAN);
+  boot(RID_KI_ASR, Startup::Normal, -INFINITY);
   boot();
   command(ChassisMode::Enable, 0.4);
   for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
@@ -507,7 +552,10 @@ void testStandaloneHeading()
 
 void testDelayedPower()
 {
-  boot(0xff, true);
+  boot(0xff, Startup::Retry);
+  tick();
+  assert(wheels && !telemetry.motor_fault && !telemetry.stm32_enabled);
+  boot(0xff, Startup::LatePower);
   tick();
   assert(wheels && !telemetry.motor_fault && !telemetry.stm32_enabled);
   assert(can_tx.size() == 3 && can_tx.front().data[2] == 0xcc);
@@ -517,13 +565,20 @@ void testDelayedPower()
   command(ChassisMode::Disable);
   checkSpecial(0xfd);
 
-  // 握手完成之后丢失的读回答复不可当作上电等待，也不能继续配置。
+  // 握手后的读回应答丢失只允许三次重试，不得回到无限等待上电。
   chassis_task_init();
   now = 0;
   checkRegisterRequest(RID_MST_ID, true);
   for (int i = 0; i < 3; ++i) {dm_motor_rx_frame(&motor[i], can_tx[i].data, 8, now);}
   checkRegisterRequest(RID_MST_ID, false);
-  while (now < 1100) {tick(); assert(can_tx.empty());}
+  unsigned retries = 0;
+  while (now < 1100) {
+    tick();
+    if (can_tx.empty()) {continue;}
+    assert(can_tx.size() == 3 && can_tx[0].data[2] == 0x33 && can_tx[0].data[3] == RID_MST_ID);
+    ++retries;
+  }
+  assert(retries == 3);
   assert(telemetry.motor_fault && !telemetry.stm32_enabled);
 }
 
@@ -702,11 +757,12 @@ void testSessionMotorFaultAndCanPollFailure()
 
 extern "C" void bsp_adc_init(void) {}
 extern "C" uint16_t bsp_adc_read_battery_mv(void) {return battery_mv_stub;}
-extern "C" void bsp_led_init(void) {last_led_color = 0U;}
-extern "C" void aRGB_led_show(uint32_t aRGB) {last_led_color = aRGB;}
-extern "C" void BMI088_gyro_init(void) {gyro = 0; imu_yaw = 0; imu_valid = true;}
+extern "C" void bsp_led_init(void) {last_led_color = 0U; led_updates = 0;}
+extern "C" void aRGB_led_show(uint32_t aRGB) {last_led_color = aRGB; ++led_updates;}
+extern "C" void BMI088_gyro_init(void) {gyro = 0; imu_yaw = 0; imu_valid = true; imu_reads = 0;}
 extern "C" bool BMI088_ins_read(uint32_t ms, InsSample *out)
 {
+  ++imu_reads;
   *out = {};
   out->stamp_ms = ms;
   out->time_us = ms * 1000U;

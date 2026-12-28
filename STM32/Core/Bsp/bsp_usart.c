@@ -16,8 +16,8 @@ static volatile bool rx_lost;
 typedef struct
 {
     uint8_t data[256];
-    size_t size;
-    size_t index;
+    volatile size_t size;
+    volatile size_t index;
 } UartTx;
 
 static UartTx jetson_tx;

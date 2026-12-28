@@ -95,7 +95,7 @@ double measuredEdge(const float * chroma, int boundary, int side, int width)
 // 实测地面比暗芯更亮、亮差超出各自局部噪声时，在半高度交点间定位。
 double darkBandCenter(const float * light, const uchar * floor, int cols, int mid, int half)
 {
-  if (mid - 2 * half < 0 || mid + 2 * half >= cols) {return -1;}
+  if (mid - 2 * half < 0 || mid + 2 * half >= cols) {return NAN;}
   const float core = *std::min_element(light + mid - half / 3, light + mid + half / 3 + 1);
   double crossing[2];
   for (int side = 0; side < 2; ++side) {
@@ -106,12 +106,12 @@ double darkBandCenter(const float * light, const uchar * floor, int cols, int mi
       if (!floor[x]) {continue;}
       sum += light[x]; noise += std::abs(light[x] - light[x + direction]); ++count;
     }
-    if (count < kReferenceShare * half || sum / count - core <= 3 * std::max(1.0, noise / count)) {return -1;}
+    if (count < kReferenceShare * half || sum / count - core <= 3 * std::max(1.0, noise / count)) {return NAN;}
     const double level = 0.5 * (sum / count + core);
-    if (light[mid] >= level) {return -1;}
+    if (light[mid] >= level) {return NAN;}
     int at = mid;
     while (std::abs(at - mid) < half && light[at + direction] < level) {at += direction;}
-    if (std::abs(at - mid) >= half) {return -1;}
+    if (std::abs(at - mid) >= half) {return NAN;}
     crossing[side] = at + direction * (level - light[at]) / (light[at + direction] - light[at]);
   }
   return 0.5 * (crossing[0] + crossing[1]);
@@ -217,7 +217,7 @@ bool measureRun(
   if (reference_side == 0) {
     const double center = darkBandCenter(light, reference_mask, context_width,
       cvRound(run.x + pad_lo), width_limit / 2);
-    if (center >= 0 && std::abs(center - pad_lo - run.x) <= kLineTolerancePx) {
+    if (std::isfinite(center) && std::abs(center - pad_lo - run.x) <= kLineTolerancePx) {
       run.light_center = float(center - pad_lo);
     }
     const double left_peak = edgePeak(chroma, left, -1, context_width);

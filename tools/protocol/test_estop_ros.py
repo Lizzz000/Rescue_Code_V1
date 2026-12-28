@@ -80,11 +80,6 @@ def main():
         teleop = node.create_publisher(Twist, prefix + '/cmd_vel/teleop', 1)
         node.create_subscription(ChassisTelemetry, prefix + '/chassis/telemetry', telemetry.append, 20)
         node.create_subscription(MissionStatus, prefix + '/mission/status', status.append, 10)
-        for name in ('chassis_node', 'mission_node'):
-            path = tmp / f'{name}.yaml'
-            path.write_text(yaml.safe_dump({'/**': {'ros__parameters': params[name]}}), encoding='utf8')
-            child = subprocess.Popen([str(binaries / name), '--ros-args', '--params-file', str(path), *remaps])
-            stack.callback(stop, child)
 
         def wait_for(predicate, timeout=5):
             deadline = time.monotonic() + timeout
@@ -92,6 +87,15 @@ def main():
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f'no expected feedback at line {sys._getframe(1).f_lineno}')
                 rclpy.spin_once(node, timeout_sec=0.03)
+
+        for name in ('chassis_node', 'mission_node'):
+            path = tmp / f'{name}.yaml'
+            path.write_text(yaml.safe_dump({'/**': {'ros__parameters': params[name]}}), encoding='utf8')
+            child = subprocess.Popen([str(binaries / name), '--ros-args', '--params-file', str(path), *remaps])
+            stack.callback(stop, child)
+            if opts.no_gripper and name == 'chassis_node':
+                # 先确认探针已收到遥测，避免 DDS 发现期间错过自动启动后的首个拒绝回执。
+                wait_for(lambda: telemetry and telemetry[-1].link_online and telemetry[-1].wheels_valid)
 
         def call(name, service, **kwargs):
             client = node.create_client(service, prefix + name)

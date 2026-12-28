@@ -17,6 +17,7 @@
 #define CHASSIS_POLL_PERIOD_MS 10U   /* 100 Hz 失能轮速查询与遥测 */
 #define CHASSIS_AUX_PERIOD_MS  100U  /* 10 Hz 电池电压与 RGB 灯状态 */
 #define MOTOR_POWER_RETRY_MS   500U  /* 电机独立供电，首轮未应答时低频重试 */
+#define MOTOR_CONFIG_RETRIES   3U    /* 握手后每个步骤的额外发送次数 */
 #define MOTOR_TIMEOUT          2000U /* RID_TIMEOUT 寄存器原值 */
 #define MOTOR_KP_ASR           0.013f
 #define MOTOR_KI_ASR           0.002f
@@ -59,6 +60,8 @@ typedef struct
     bool wheels_valid;
     chassis_drive_state_e state;
     size_t config_step;
+    uint8_t config_unsent;
+    uint8_t config_retries;
     uint32_t last_send_ms;
     uint32_t last_report_ms;
     uint32_t last_aux_ms;
@@ -120,50 +123,101 @@ static uint8_t write_motor_setting(const motor_t *m, uint8_t rid)
     return write_motor_data(m->id, rid, value.b_val[0], value.b_val[1], value.b_val[2], value.b_val[3]);
 }
 
-/* 每台电机只挂一个请求。先写 MST_ID，写应答已使用新 ID。各项只写 RAM 并逐项读回。 */
-static void chassis_configure_motors(uint32_t now)
+/* 每台电机只挂一个请求。写入只改 RAM，紧接着读回核验。 */
+static const struct
 {
-    static const uint8_t settings[] = {RID_MST_ID, RID_CMODE, RID_TIMEOUT, RID_KP_ASR, RID_KI_ASR};
-    static const uint8_t limits[] = {RID_PMAX, RID_VMAX, RID_TMAX};
-    const size_t setting_steps = 2U * (sizeof(settings) / sizeof(settings[0]));
-    const size_t step = chassis_move.config_step;
-    const uint32_t elapsed = now - chassis_move.last_send_ms;
-    bool waiting = false;
+    uint8_t rid;
+    bool write;
+} motor_config[] = {
+    {RID_MST_ID, true},  {RID_MST_ID, false},
+    {RID_CMODE, true},   {RID_CMODE, false},
+    {RID_TIMEOUT, true}, {RID_TIMEOUT, false},
+    {RID_KP_ASR, true},  {RID_KP_ASR, false},
+    {RID_KI_ASR, true},  {RID_KI_ASR, false},
+    {RID_PMAX, false},   {RID_VMAX, false}, {RID_TMAX, false}
+};
+
+static bool config_readback_ok(const motor_t *m, uint8_t rid)
+{
+    const esc_inf_t *p = &m->tmp;
+    switch (rid)
+    {
+        case RID_MST_ID:  return p->MST_ID == m->mst_id;
+        case RID_CMODE:   return p->cmode == spd_mode;
+        case RID_TIMEOUT: return p->TIMEOUT == MOTOR_TIMEOUT;
+        case RID_KP_ASR:  return isfinite(p->KP_ASR) && fabsf(p->KP_ASR - MOTOR_KP_ASR) <= 1e-6f;
+        case RID_KI_ASR:  return isfinite(p->KI_ASR) && fabsf(p->KI_ASR - MOTOR_KI_ASR) <= 1e-6f;
+        case RID_PMAX:    return isfinite(p->PMAX) && p->PMAX > 0.0f;
+        case RID_VMAX:    return isfinite(p->VMAX) && p->VMAX > 0.0f;
+        case RID_TMAX:    return isfinite(p->TMAX) && p->TMAX > 0.0f;
+        default:          return false;
+    }
+}
+
+static void send_config_step(uint32_t now, unsigned mask)
+{
+    const size_t index = chassis_move.config_step - 1U;
+    const uint8_t rid = motor_config[index].rid;
+    chassis_move.last_send_ms = now;
+    chassis_move.config_unsent = 0U;
     for (unsigned i = 0; i < num; ++i)
     {
-        if (!motor[i].tmp.pending_reg_cmd) {continue;}
-        if (elapsed <= DM_MOTOR_OFFLINE_MS) {return;}
-        /* 仅首个握手允许等待后上电的电机。其余步骤超时仍视为配置失败。 */
-        if (step != 1U || (elapsed >= MOTOR_POWER_RETRY_MS &&
-            write_motor_setting(&motor[i], RID_MST_ID)))
+        if ((mask & (1U << i)) == 0U) {continue;}
+        const uint8_t failed = motor_config[index].write ?
+            write_motor_setting(&motor[i], rid) : read_motor_data(motor[i].id, rid);
+        if (!failed) {continue;}
+        /* 首次握手发送失败不能当成电机未上电。后续入队失败也计入本步重试。 */
+        if (index == 0U)
         {
             chassis_move.state = CHASSIS_DRV_FAILED;
             return;
         }
-        waiting = true;
+        chassis_move.config_unsent |= 1U << i;
     }
-    if (waiting)
+}
+
+static void chassis_configure_motors(uint32_t now)
+{
+    const size_t step = chassis_move.config_step; /* 0 表示尚未握手，其余为当前步骤号 */
+    if (step != 0U)
     {
-        chassis_move.state = CHASSIS_DRV_WAIT_POWER;
-        if (elapsed >= MOTOR_POWER_RETRY_MS) {chassis_move.last_send_ms = now;}
-        return;
+        unsigned missing = chassis_move.config_unsent;
+        for (unsigned i = 0; i < num; ++i)
+        {
+            if (motor[i].tmp.pending_reg_cmd || (!motor_config[step - 1U].write &&
+                !config_readback_ok(&motor[i], motor_config[step - 1U].rid)))
+            {
+                missing |= 1U << i;
+            }
+        }
+        if (missing)
+        {
+            const uint32_t elapsed = now - chassis_move.last_send_ms;
+            if (elapsed <= DM_MOTOR_OFFLINE_MS) {return;}
+            if (step == 1U)
+            {
+                chassis_move.state = CHASSIS_DRV_WAIT_POWER;
+                if (elapsed < MOTOR_POWER_RETRY_MS) {return;}
+            }
+            else
+            {
+                if (chassis_move.config_retries >= MOTOR_CONFIG_RETRIES)
+                {
+                    chassis_move.state = CHASSIS_DRV_FAILED;
+                    return;
+                }
+                ++chassis_move.config_retries;
+            }
+            send_config_step(now, missing);
+            return;
+        }
     }
-    chassis_move.state = CHASSIS_DRV_CONFIGURE;
-    if (step == setting_steps + sizeof(limits) / sizeof(limits[0]))
+    if (step == sizeof(motor_config) / sizeof(motor_config[0]))
     {
         for (unsigned i = 0; i < num; ++i)
         {
-            const esc_inf_t *p = &motor[i].tmp;
-            if (p->MST_ID != motor[i].mst_id || p->cmode != spd_mode || p->TIMEOUT != MOTOR_TIMEOUT ||
-                p->KP_ASR != MOTOR_KP_ASR || p->KI_ASR != MOTOR_KI_ASR ||
-                !(p->PMAX > 0 && isfinite(p->PMAX)) ||
-                !(p->VMAX > 0 && isfinite(p->VMAX)) || !(p->TMAX > 0 && isfinite(p->TMAX)))
-            {
-                chassis_move.state = CHASSIS_DRV_FAILED;
-                return;
-            }
             chassis_move.core.wheel_limit_mmps[i] =
-                p->VMAX * chassis_move.core.geometry.wheel_radius_mm[i];
+                motor[i].tmp.VMAX * chassis_move.core.geometry.wheel_radius_mm[i];
             motor[i].para.online = 0U;
         }
         chassis_move.state = CHASSIS_DRV_DISABLED;
@@ -174,29 +228,10 @@ static void chassis_configure_motors(uint32_t now)
         chassis_move.last_aux_ms = now;
         return;
     }
-    for (unsigned i = 0; i < num; ++i)
-    {
-        uint8_t failed;
-        if (step >= setting_steps)
-        {
-            failed = read_motor_data(motor[i].id, limits[step - setting_steps]);
-        }
-        else if (step % 2U == 0U)
-        {
-            failed = write_motor_setting(&motor[i], settings[step / 2U]);
-        }
-        else
-        {
-            failed = read_motor_data(motor[i].id, settings[step / 2U]);
-        }
-        if (failed)
-        {
-            chassis_move.state = CHASSIS_DRV_FAILED;
-            return;
-        }
-    }
+    chassis_move.state = CHASSIS_DRV_CONFIGURE;
+    chassis_move.config_retries = 0U;
     ++chassis_move.config_step;
-    chassis_move.last_send_ms = now;
+    send_config_step(now, (1U << num) - 1U);
 }
 
 /* 对实际速度做梯形积分，不依赖电机位置寄存器的回绕方式。保留不足 1 mrad 的余量。 */
@@ -518,14 +553,14 @@ void chassis_task_tick(uint32_t now)
     if (chassis_move.state == CHASSIS_DRV_CONFIGURE || chassis_move.state == CHASSIS_DRV_WAIT_POWER)
     {
         chassis_configure_motors(now);
-        if (chassis_move.state == CHASSIS_DRV_CONFIGURE) {return;}
         if (chassis_move.state == CHASSIS_DRV_DISABLED)
         {
             chassis_move.fault_reported = true; /* 给首批反馈留出一个遥测周期。 */
         }
     }
-    const bool configured = chassis_move.state != CHASSIS_DRV_FAILED &&
-        chassis_move.state != CHASSIS_DRV_WAIT_POWER;
+    /* 配置时照常检查 IMU、解析指令、更新 LED 和遥测，禁止下发控制帧。 */
+    const bool configured = chassis_move.state == CHASSIS_DRV_DISABLED ||
+        chassis_move.state == CHASSIS_DRV_ENABLING || chassis_move.state == CHASSIS_DRV_RUNNING;
     dm_motor_poll_online(now);
     float wheels[num];
     bool enabled = false;

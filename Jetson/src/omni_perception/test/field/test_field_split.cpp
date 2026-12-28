@@ -1,7 +1,7 @@
 #include "check.hpp"
 #include "field_scene.hpp"
 #include "harness.hpp"
-#include "field/opencv/algorithm.hpp"
+#include "field/opencv/split_measure.hpp"
 #include <opencv2/imgcodecs.hpp>
 
 namespace {
@@ -23,6 +23,23 @@ cv::Mat groundBev(const field_scene::Scene & scene, const FieldConfig & config)
 int main()
 {
   const auto config = field_test::productionConfig();
+  {
+    Group group("Subpixel brightness centers at the left edge");
+    using namespace vision_field::detail;
+    const cv::Mat eligible(24, 8, CV_8U, cv::Scalar(255));
+    std::vector<SplitRun> runs;
+    for (int y = 0; y < eligible.rows; ++y) {runs.push_back({y, 0.0f, 3.0f, 0.8f});}
+    auto fit = [&] {
+        return candidateLines(runs, eligible, config, 8, {24, 0, 23}, {}, 2.0, 1.0);
+      };
+    const auto missing = fit();
+    CHECK(std::isnan(runs.front().light_center));
+    CHECK(!missing.empty() && !missing.front().ground_edges_spanning);
+    for (auto & run : runs) {run.light_center = -0.25f;}
+    const auto measured = fit();
+    CHECK(!measured.empty() && measured.front().ground_edges_spanning);
+    CHECK(!measured.empty() && std::abs(measured.front().edge_top + 0.25) < 0.01);
+  }
   {
     Group group("Distant floor uses both divider edges above the measured near wall");
     const cv::Size size(cvRound((config.field_w_m - 2 * config.wall_thickness_m) * config.bev_px_per_m),

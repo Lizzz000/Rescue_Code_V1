@@ -3,10 +3,15 @@
 // HTTP/CLI 与录像控制共用实现；测试目标不编译程序入口。
 #include "record_web.hpp"
 #include <httplib.h>
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <csignal>
+#include <cstdint>
+#include <fstream>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <thread>
 extern "C" {
 #include <libavutil/log.h>
@@ -109,7 +114,22 @@ int main(int argc, char** argv) {
         res.status = 404;
         return;
       }
-      res.set_file_content(canon.u8string(), "video/mp4");
+      // 保留 Windows 原生宽路径。响应持有文件，断开或发送完成时自动关闭。
+      auto file = std::make_shared<std::ifstream>(canon, std::ios::binary | std::ios::ate);
+      const std::streamoff size = file->tellg();
+      if (size < 0 || static_cast<std::uintmax_t>(size) > std::numeric_limits<std::size_t>::max()) {
+        res.status = 404;
+        return;
+      }
+      res.set_header("Accept-Ranges", "bytes");
+      res.set_content_provider(static_cast<std::size_t>(size), "video/mp4",
+        [file](std::size_t offset, std::size_t length, httplib::DataSink& sink) {
+          // 拖动播放时 Range 请求不一定从头或上次读取处开始。
+          char chunk[64 * 1024];
+          const auto count = std::min(length, sizeof(chunk));
+          file->seekg(static_cast<std::streamoff>(offset));
+          return file->read(chunk, static_cast<std::streamsize>(count)) && sink.write(chunk, count);
+        });
     });
     auto control = [&](bool start, const httplib::Request& req, httplib::Response& res) {
       try {

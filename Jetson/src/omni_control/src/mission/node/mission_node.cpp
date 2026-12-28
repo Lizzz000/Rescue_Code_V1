@@ -224,19 +224,26 @@ void MissionNode::onStepTimer()
       });
   }
 
+  // 重试节奏跟随任务时钟；rclcpp 的待决请求时间戳使用系统时钟。
+  constexpr auto watchdog_retry = std::chrono::milliseconds(500);
   if (out.request_clear_watchdog && clear_wd_client_ && clear_wd_client_->service_is_ready() &&
-    (last_clear_wd_req_s_ < 0.0 || (t_now - last_clear_wd_req_s_) >= 0.50))
+    (last_clear_wd_req_s_ < 0.0 ||
+    (t_now - last_clear_wd_req_s_) >= std::chrono::duration<double>(watchdog_retry).count()))
   {
+    clear_wd_client_->prune_requests_older_than(std::chrono::system_clock::now() - watchdog_retry);
     clear_wd_client_->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
     last_clear_wd_req_s_ = t_now;
   }
 
+  constexpr auto vision_retry = std::chrono::milliseconds(300);
   const bool vision_request_due = out.desired_vision_task != last_requested_vision_task_ ||
     (input_.active_vision_task != out.desired_vision_task &&
-    (last_vision_req_s_ < 0.0 || (t_now - last_vision_req_s_) >= 0.30));
+    (last_vision_req_s_ < 0.0 ||
+    (t_now - last_vision_req_s_) >= std::chrono::duration<double>(vision_retry).count()));
   if (vision_request_due && vision_client_ && vision_client_->service_is_ready()) {
     auto req = std::make_shared<std_srvs::srv::SetBool::Request>();
     req->data = (out.desired_vision_task == "field");
+    vision_client_->prune_requests_older_than(std::chrono::system_clock::now() - vision_retry);
     vision_client_->async_send_request(req);
     last_requested_vision_task_ = out.desired_vision_task;
     last_vision_req_s_ = t_now;

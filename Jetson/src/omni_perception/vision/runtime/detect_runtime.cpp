@@ -285,12 +285,17 @@ void DetectRuntime::captureLoop()
 
 void DetectRuntime::readOptionalBgr(void * surface, cv::Mat & image)
 {
+#if VISION_ENABLE_NVMM
   std::string error;
   try {
     if (vision_camera::copyNvmmBgr(surface, image, error)) {return;}
   } catch (const cv::Exception & e) {
     error = e.what();
   }
+#else
+  (void)surface;
+  const char * error = "cannot read BGR from NVMM in a build without NVMM support";
+#endif
   image.release();
   ports_.log(Log::ReadFailed, error);
 }

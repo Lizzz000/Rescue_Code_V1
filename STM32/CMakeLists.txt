@@ -108,7 +108,6 @@ target_link_options(${PROJECT_NAME} PRIVATE
     -specs=nano.specs
     -Wl,--gc-sections
     -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.map
-    -u _printf_float
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

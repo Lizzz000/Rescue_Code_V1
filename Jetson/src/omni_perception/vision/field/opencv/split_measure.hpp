@@ -2,6 +2,7 @@
 // 同帧地面与远墙测量共享的剖面、候选线和投影数据。
 // 宽度与行坐标使用鸟瞰图像素。远墙测量禁止再次递归复核。
 #include "field/opencv/algorithm.hpp"
+#include <cmath>
 
 namespace vision_field::detail {
 
@@ -52,7 +53,7 @@ struct SplitRun {
   float core_width = 0; // 两侧材质色度阶跃之间的连续中性芯宽度（亚像素）。
   float material_peak_width = 0;
   bool sharp_left = false, sharp_right = false;
-  float light_center = -1; // 两侧地面均比带芯更亮时，在亮度原分辨率上测到的中心。
+  float light_center = NAN; // 搜索窗左缘的有效亚像素中心可能略小于 0。
 };
 // 一侧仍可见的色度边；side=-1 为左沿，+1 为右沿。只有同帧双边段给出宽度后才能用。
 struct SplitEdge {int y; float x, depth; int side;};

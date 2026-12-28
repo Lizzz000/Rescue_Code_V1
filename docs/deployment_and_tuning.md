@@ -8,7 +8,9 @@
 
 ## 2. udev 固定串口别名
 
-规则文件 `99-omni-chassis.rules` 除创建固定串口别名外，还会为 FTDI 串口设置 `latency_timer=1`（1 ms）以降低反馈延迟：
+默认配置使用 CDC-ACM 串口 `/dev/ttyACM0`，可直接启动。规则文件 `99-omni-chassis.rules` 默认只为列出的 USB 转串口芯片创建 `/dev/omni_chassis`，并为 FTDI 串口设置 `latency_timer=1`（1 ms）。
+
+需要固定 CDC-ACM 别名时，先用 `udevadm info --attribute-walk --name=/dev/ttyACM0` 核对底盘对应的 USB 父设备。按规则文件中的注释示例填写 VID、PID 和唯一序列号。没有唯一序列号时，用固定 USB 端口的 `KERNELS` 匹配代替序列号。启用示例前，注释掉其他创建同名别名的规则。安装后用 `readlink -f /dev/omni_chassis` 确认指向底盘，再以 `serial_device:=/dev/omni_chassis` 启动。
 
 ```bash
 sudo cp Jetson/src/omni_control/udev/99-omni-chassis.rules /etc/udev/rules.d/
