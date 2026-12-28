@@ -47,7 +47,7 @@ void invalidImage()
   for (const cv::Mat & input : {cv::Mat{}, cv::Mat(1, 1, CV_8UC1)}) {
     bool rejected = false;
     try {
-      vision_ros::makeBgrImageMessage(input, {});
+      vision_ros::makeBgrImageMessage(input, std_msgs::msg::Header{});
     } catch (const std::invalid_argument &) {
       rejected = true;
     }

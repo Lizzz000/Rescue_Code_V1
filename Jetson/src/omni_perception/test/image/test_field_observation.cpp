@@ -98,7 +98,7 @@ void independentRegions()
     auto result = measuredField();
     result.corners.clear();
     (left ? result.right_region : result.left_region).clear();
-    const auto msg = toFieldObservation(result, cfg, original, {});
+    const auto msg = toFieldObservation(result, cfg, original, std_msgs::msg::Header{});
     CHECK(msg.valid && msg.committed);
     CHECK(msg.corners.empty() && !msg.whole_center.valid);
     CHECK((left ? msg.right_region : msg.left_region).empty());
@@ -111,7 +111,7 @@ void independentRegions()
   result.left_region.clear();
   result.right_region.clear();
   result.split_line.clear();
-  const auto msg = toFieldObservation(result, cfg, original, {});
+  const auto msg = toFieldObservation(result, cfg, original, std_msgs::msg::Header{});
   CHECK(msg.valid && msg.committed);
   CHECK(msg.corners.size() == 4 && msg.split_line.empty());
   checkCenter(msg.whole_center, 0.50, 0.48);
@@ -129,7 +129,7 @@ void diagnosticsAndImageBounds()
   result.quality = "hold";
   result.hold_reason = "candidate rejected";
   result.candidate_corners = {{-40, 80}, {640, 80}, {880, 360}, {40, 360}};
-  const auto diagnostic = toFieldObservation(result, cfg, original, {});
+  const auto diagnostic = toFieldObservation(result, cfg, original, std_msgs::msg::Header{});
   CHECK(!diagnostic.valid && !diagnostic.committed && !diagnostic.switched);
   CHECK(diagnostic.quality == result.quality && diagnostic.hold_reason == result.hold_reason);
   CHECK(diagnostic.corners.empty() && diagnostic.split_line.empty());
@@ -144,12 +144,12 @@ void diagnosticsAndImageBounds()
   result.split_line.clear();
   // 这组成对角点的交点恰在 x=800。先舍入到 Point32 再求交会漂到画外。
   result.corners = {{659, 80}, {941, 80}, {1081, 360}, {519, 360}};
-  const auto on_edge = toFieldObservation(result, cfg, original, {});
+  const auto on_edge = toFieldObservation(result, cfg, original, std_msgs::msg::Header{});
   CHECK(on_edge.valid && on_edge.committed);
   const double expected_y = (80 + 280 * (141.0 / 422.0)) / 400.0;
   checkCenter(on_edge.whole_center, 1.0, expected_y);
   for (auto & point : result.corners) {point.x += 1;}
-  const auto beyond_edge = toFieldObservation(result, cfg, original, {});
+  const auto beyond_edge = toFieldObservation(result, cfg, original, std_msgs::msg::Header{});
   CHECK(beyond_edge.valid && beyond_edge.corners.size() == 4);
   CHECK(!beyond_edge.whole_center.valid);
 }
