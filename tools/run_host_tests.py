@@ -234,18 +234,17 @@ def main() -> int:
         ], env)
 
         # 2. C99 golden-vector round trip, kinematics, watchdog, and 6-axis Quaternion INS
-        c99_exe = tmp_dir / 'test_stm32_c99_protocol.exe'
-        _run([
+        ins_command = [
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
             '-I', '../STM32/Interface',
             '-I', '../STM32/components/devices',
             '-I', '../STM32/components/algorithm',
             '../STM32/components/algorithm/quaternion_ins.c',
-            '../tools/protocol/test_stm32_c99_protocol.c',
-            '-o', str(c99_exe),
-            '-lm',
-        ], env)
-        _run([str(c99_exe)], env)
+        ]
+        for test in ('test_stm32_c99_protocol', 'test_heading'):
+            exe = tmp_dir / f'{test}.exe'
+            _run([*ins_command, f'../tools/protocol/{test}.c', '-o', str(exe), '-lm'], env)
+            _run([str(exe)], env)
 
         # 2b. C99 DM-H3510 official motor driver & controller host test
         dm_exe = tmp_dir / 'test_dm_h3510_protocol.exe'

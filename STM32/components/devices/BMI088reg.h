@@ -12,6 +12,7 @@
 #define BMI088_ACC_CONF              0x40U
 #define BMI088_ACC_CONF_MUST_SET     0x80U
 #define BMI088_ACC_NORMAL            (0x2U << 4U)
+#define BMI088_ACC_200_HZ            0x09U
 #define BMI088_ACC_800_HZ            0x0BU
 #define BMI088_ACC_RANGE             0x41U
 #define BMI088_ACC_RANGE_6G          0x01U

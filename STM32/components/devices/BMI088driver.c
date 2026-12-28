@@ -4,6 +4,10 @@
 #include "bsp_dwt.h"
 #include "bsp_imu_pwm.h"
 #include "main.h"
+#include <math.h>
+
+#define ACC_CALIBRATION (BMI088_ACC_CONF_MUST_SET | BMI088_ACC_200_HZ) /* OSR4 */
+#define ACC_RUNTIME (BMI088_ACC_CONF_MUST_SET | BMI088_ACC_NORMAL | BMI088_ACC_800_HZ)
 
 /* EXTI 优先级低于 TIM3。写完另一槽后再切换，控制中断可随时抢占。 */
 static volatile InsSample samples[2];
@@ -11,8 +15,9 @@ static volatile unsigned active;
 static QuaternionInsState ins_state;
 static GyroTempCtrl temp_ctrl;
 static uint32_t ins_dwt_cnt;
-static float last_temp_c = 25.0f;
-static bool accel_ready;
+static float last_temp_c;
+static enum {ACC_CALIBRATING, ACC_VERIFY, ACC_SETTLING, ACC_RUNNING, ACC_FAILED} accel_stage;
+static uint32_t accel_switch_ms;
 static unsigned temp_div;
 
 static void init_pins(void)
@@ -124,7 +129,7 @@ static bool init_accel(void)
     }
     if (!accel_configure(BMI088_ACC_PWR_CONF, BMI088_ACC_PWR_ACTIVE_MODE) ||
         !accel_configure(BMI088_ACC_PWR_CTRL, BMI088_ACC_ENABLE_ACC_ON) ||
-        !accel_configure(BMI088_ACC_CONF, BMI088_ACC_NORMAL | BMI088_ACC_800_HZ | BMI088_ACC_CONF_MUST_SET) ||
+        !accel_configure(BMI088_ACC_CONF, ACC_CALIBRATION) ||
         !accel_configure(BMI088_ACC_RANGE, BMI088_ACC_RANGE_6G))
     {
         return false;
@@ -141,8 +146,9 @@ void BMI088_gyro_init(void)
     QuaternionINS_Init(&ins_state);
     temp_ctrl.iout = 0.0f;
     temp_div = 0U;
-    last_temp_c = 25.0f;
-    accel_ready = init_accel();
+    last_temp_c = NAN;
+    accel_stage = ACC_CALIBRATING;
+    if (!init_accel()) {return;}
 
     /* 仅上电、TIM3 启动前等待陀螺仪复位。 */
     uint8_t id[2] = {(uint8_t)(BMI088_GYRO_CHIP_ID | 0x80U), 0U};
@@ -167,6 +173,26 @@ void BMI088_gyro_init(void)
     HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 }
 
+/* 校准结束后分拍写寄存器、读回、等待滤波器稳定。中断中不调用 HAL_Delay。 */
+static void restore_accel_bandwidth(uint32_t now)
+{
+    if (accel_stage == ACC_CALIBRATING && ins_state.converged)
+    {
+        accel_switch_ms = now;
+        accel_stage = accel_write_reg(BMI088_ACC_CONF, ACC_RUNTIME) ? ACC_VERIFY : ACC_FAILED;
+    }
+    else if (accel_stage == ACC_VERIFY && now - accel_switch_ms >= 2U)
+    {
+        uint8_t value = 0U;
+        accel_stage = accel_read_reg(BMI088_ACC_CONF, &value) && value == ACC_RUNTIME ?
+            ACC_SETTLING : ACC_FAILED;
+    }
+    else if (accel_stage == ACC_SETTLING && now - accel_switch_ms >= 10U)
+    {
+        accel_stage = ACC_RUNNING;
+    }
+}
+
 void EXTI9_5_IRQHandler(void)
 {
     if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_5) == 0U) {return;}
@@ -180,29 +206,39 @@ void EXTI9_5_IRQHandler(void)
     const bool g_ok = gyro_transfer(gbuf, sizeof(gbuf));
 
     uint8_t abuf[8] = {(uint8_t)(BMI088_ACCEL_XOUT_L | 0x80U)};
-    const bool a_ok = accel_ready && transfer_cs(GPIOA, GPIO_PIN_4, abuf, sizeof(abuf));
+    const bool a_ok = (accel_stage == ACC_CALIBRATING || accel_stage == ACC_RUNNING) &&
+        transfer_cs(GPIOA, GPIO_PIN_4, abuf, sizeof(abuf));
 
     /* 100 Hz 恒温闭环，在 EXTI 中独占 SPI1 读温度，避免与控制中断争用总线。 */
-    if (accel_ready && (++temp_div >= 10U))
+    if (++temp_div >= 10U)
     {
         temp_div = 0U;
         uint8_t id = 0U;
         uint8_t tbuf[4] = {(uint8_t)(BMI088_TEMP_M | 0x80U), 0U, 0U, 0U};
         /* MISO 断线时全零或全一也能完成传输，先核对温度传感器所在芯片的 ID。 */
-        if (accel_read_reg(BMI088_ACC_CHIP_ID, &id) && id == BMI088_ACC_CHIP_ID_VALUE &&
+        last_temp_c = NAN;
+        if (accel_stage != ACC_FAILED &&
+            accel_read_reg(BMI088_ACC_CHIP_ID, &id) && id == BMI088_ACC_CHIP_ID_VALUE &&
             transfer_cs(GPIOA, GPIO_PIN_4, tbuf, sizeof(tbuf)))
         {
             last_temp_c = Gyro_DecodeTempC(tbuf[2], tbuf[3]);
+        }
+        if (last_temp_c >= -40.0f && last_temp_c <= 85.0f)
+        {
             imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, last_temp_c, 0.01f));
         }
         else
         {
+            temp_ctrl.iout = 0.0f;
             imu_pwm_set(0U);
         }
     }
 
-    samples[next] = QuaternionINS_Update(
+    InsSample sample = QuaternionINS_Update(
         &ins_state, stamp, dt_s, g_ok ? gbuf : NULL, a_ok ? abuf : NULL, last_temp_c);
+    restore_accel_bandwidth(stamp);
+    if (accel_stage != ACC_RUNNING) {sample.ready = false;}
+    samples[next] = sample;
     __DMB();
     active = next;
 }
@@ -217,13 +253,5 @@ bool BMI088_ins_read(uint32_t now_ms, InsSample *out)
     const bool fresh = sample.ready && !stale;
     *out = sample;
     out->ready = fresh;
-    return fresh;
-}
-
-bool BMI088_gyro_read(uint32_t now_ms, int16_t *yaw_mradps)
-{
-    InsSample sample;
-    const bool fresh = BMI088_ins_read(now_ms, &sample);
-    *yaw_mradps = fresh ? sample.yaw_rate_mradps : 0;
     return fresh;
 }

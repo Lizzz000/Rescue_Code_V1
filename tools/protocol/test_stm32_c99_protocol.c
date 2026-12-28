@@ -861,7 +861,7 @@ static void test_precision_and_safety_hardening(void)
         }
         assert(fabsf(s.pitch_rad - tilt) < 0.01f);
         assert(fabsf(s.roll_rad) < 0.01f);
-        assert(abs(s.yaw_rate_mradps) <= 1);
+        assert(fabsf(s.yaw_rate_rad_s) <= 0.001f);
 
         /* Rotate around Earth vertical +Z at 1.0 rad/s while pitched 15 deg:
            body gyro = [-sin(tilt), 0, cos(tilt)] * 1.0 rad/s + bias */
@@ -877,7 +877,7 @@ static void test_precision_and_safety_hardening(void)
         }
         assert(s.ready);
         /* Gravity-projected Earth yaw rate must be ~1000 mrad/s (not cos(15 deg)*1000 = 966) */
-        assert(abs(s.yaw_rate_mradps - 1000) <= 5);
+        assert(fabsf(s.yaw_rate_rad_s - 1.0f) <= 0.005f);
         assert(fabsf(s.yaw_rad - 0.50f) < 0.01f);
 
         /* 2g lateral shock must be gated out and not pull roll */

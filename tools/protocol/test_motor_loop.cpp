@@ -34,7 +34,8 @@ Stm32Telemetry telemetry;
 GripperAck ack;
 uint32_t now;
 bool imu_valid;
-int16_t gyro;
+float gyro;
+float imu_yaw;
 uint16_t battery_mv_stub = 24600U;
 uint32_t last_led_color = 0U;
 std::optional<WheelFeedback> wheels;
@@ -415,10 +416,16 @@ extern "C" void bsp_adc_init(void) {}
 extern "C" uint16_t bsp_adc_read_battery_mv(void) {return battery_mv_stub;}
 extern "C" void bsp_led_init(void) {last_led_color = 0U;}
 extern "C" void aRGB_led_show(uint32_t aRGB) {last_led_color = aRGB;}
-extern "C" void BMI088_gyro_init(void) {gyro = 0; imu_valid = true;}
-extern "C" bool BMI088_gyro_read(uint32_t, int16_t *rate)
+extern "C" void BMI088_gyro_init(void) {gyro = 0; imu_yaw = 0; imu_valid = true;}
+extern "C" bool BMI088_ins_read(uint32_t ms, InsSample *out)
 {
-  *rate = imu_valid ? gyro : 0;
+  *out = {};
+  out->stamp_ms = ms;
+  out->time_us = ms * 1000U;
+  out->ready = imu_valid;
+  out->yaw_rate_rad_s = imu_valid ? gyro * 0.001f : 0.0f;
+  imu_yaw = std::remainder(imu_yaw + out->yaw_rate_rad_s * 0.001f, 6.28318530718f);
+  out->yaw_rad = imu_yaw;
   return imu_valid;
 }
 

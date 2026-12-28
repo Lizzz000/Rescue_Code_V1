@@ -17,25 +17,50 @@ extern "C" {
  */
 
 #define INS_BIAS_SAMPLES    512U
-#define INS_STILL_LIMIT_LSB 131  /* 约 2 °/s (±500 °/s) */
+#define INS_STILL_LIMIT_LSB 131  /* 约 2 °/s (±500 °/s)，单点限制 */
+#define INS_BIAS_LIMIT_RAD_S 0.010f
+#define INS_GYRO_SPAN_RAD_S  0.040f
+#define INS_GRAVITY_TOL_MPS2 0.50f
+#define INS_MAX_RATE_RAD_S   8.0f
+#define INS_YAW_ERROR_RAD    0.08726646f /* 5° */
 #define INS_STALE_MS        5U
 
 typedef struct
 {
     uint32_t stamp_ms;
+    uint32_t time_us; /* 累加有效 DWT 步长，用于区分同一毫秒内的两次采样 */
     float yaw_rad;
     float pitch_rad;
     float roll_rad;
-    int16_t yaw_rate_mradps;
+    float yaw_rate_rad_s;
     float temp_c;
     bool ready;
+    bool predicted;
 } InsSample;
 
 typedef struct
 {
-    int32_t bias_sum[3];
-    unsigned bias_count;
+    float yaw_rad;
+    float rejected_s;
+    bool fault;
+} InsYawGuard;
+
+typedef struct
+{
+    int32_t gyro_sum[3];
+    int16_t gyro_min[3], gyro_max[3];
+    float accel_sum[3];
+    float norm_min, norm_max;
+    unsigned count;
+} InsCalibration;
+
+typedef struct
+{
+    InsCalibration calibration;
+    float bias_lsb[3];
     uint32_t last_ms;
+    uint32_t time_us;
+    InsYawGuard guard;
 
     float q[4];
     float err_int[3];
@@ -45,13 +70,15 @@ typedef struct
 } QuaternionInsState;
 
 void QuaternionINS_Init(QuaternionInsState *ins);
+/* 原地检查角度与角速度的一致性。持续跳变锁存至重新初始化。 */
+bool InsYawGuard_Update(InsYawGuard *guard, InsSample *sample, float dt_s);
 
 /*
  * 输入：
  *   gyro_burst : 9 字节 BMI088 陀螺仪 0x00 突发帧（含首占位字节，gyro_burst[1]==0x0F）
  *   accel_burst: 8 字节 BMI088 加速度计 0x12 突发帧（含 2 字节前导：地址+dummy，accel_burst[2..7] 为 XYZ）
- *                可传 NULL，缺失加速度计时退化为纯三轴陀螺四元数积分。
- *   dt_s       : 本拍精确步长（实车来自 DWT_GetDeltaT，范围自动限幅到 [0.0001, 0.01] s）
+ *                校准时必须有效，运行期间短时缺测只用陀螺积分。
+ *   dt_s       : 实车来自 DWT_GetDeltaT。无效步长或断采时不补算丢失的转角。
  */
 InsSample QuaternionINS_Update(
     QuaternionInsState *ins,

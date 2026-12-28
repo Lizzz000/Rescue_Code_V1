@@ -367,8 +367,9 @@ void chassis_task_tick(uint32_t now)
     ChassisCore_SetMotorFault(&chassis_move.core, !healthy);
 
     chassis_read_command(now);
-    int16_t gyro = 0;
-    const bool imu_ready = BMI088_gyro_read(now, &gyro);
+    InsSample imu = {0};
+    const bool imu_ready = BMI088_ins_read(now, &imu) && isfinite(imu.yaw_rad) &&
+        isfinite(imu.yaw_rate_rad_s) && fabsf(imu.yaw_rate_rad_s) <= INS_MAX_RATE_RAD_S;
     if (imu_ready) {detect_hook(BOARD_GYRO_TOE, now);}
     detect_tick(now);
     if (!imu_ready && chassis_move.core.mode == CHASSIS_MODE_ENABLE)
@@ -377,7 +378,8 @@ void chassis_task_tick(uint32_t now)
         chassis_move.core.mode = CHASSIS_MODE_DISABLE;
     }
 
-    ChassisCore_Tick1kHz(&chassis_move.core, now, valid ? wheels : NULL, imu_ready, gyro);
+    ChassisCore_TickWithHeading(&chassis_move.core, now, valid ? wheels : NULL,
+        imu_ready, imu.yaw_rate_rad_s * 1000.0f, &imu.yaw_rad);
     if (configured) {chassis_control_loop(now, healthy, enabled);}
     if (chassis_move.send_failed) {ChassisCore_SetMotorFault(&chassis_move.core, true);}
     if (chassis_move.state == CHASSIS_DRV_RUNNING &&

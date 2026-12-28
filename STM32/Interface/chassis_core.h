@@ -55,7 +55,7 @@ typedef struct ChassisCoreState
     float wheel_limit_mmps[3];
     float min_wheel_mmps;
     uint16_t battery_mv;
-    int16_t gyro_z_mradps;
+    float gyro_z_mradps; /* 仅在串口编码时量化 */
     int16_t gripper_pos_01deg;
     uint8_t gripper_state;
     uint32_t gripper_req_id;
@@ -371,28 +371,28 @@ static inline void ChassisCore_RefreshTelemetry(const ChassisCoreState *st, uint
     out->vx_mmps = ChassisCore_SaturateI16(st->meas_vx_mmps);
     out->vy_mmps = ChassisCore_SaturateI16(st->meas_vy_mmps);
     out->wz_mradps = ChassisCore_SaturateI16(st->meas_wz_mradps);
-    out->gyro_z_mradps = st->gyro_z_mradps;
+    out->gyro_z_mradps = ChassisCore_SaturateI16(st->gyro_z_mradps);
     out->battery_mv = st->battery_mv;
     out->gripper_pos_01deg = st->gripper_pos_01deg;
     out->flags = st->flags;
     out->gripper_state = st->gripper_state;
 }
 
-/* 轮速只决定车体速度。航向单独由 IMU 积分，缺失任一数据源都不借用另一方代替。 */
-static inline void ChassisCore_IntegrateOdometry(
+/* 平移取三轮正解。传入航向时直接使用相邻航向的最短弧，不再积分同一拍角速度。 */
+static inline void ChassisCore_AdvanceOdometry(
     ChassisCoreState *st, const float wheel_mmps[3],
-    bool imu_ready, int16_t gyro_z_mradps, float dt_s)
+    bool imu_ready, float gyro_z_mradps, const float *yaw_rad, float dt_s)
 {
     if (st == NULL || !isfinite(dt_s) || dt_s <= 0.0f || dt_s > 0.5f)
     {
         return;
     }
     float dpsi = 0.0f;
-    if (imu_ready)
+    if (imu_ready && isfinite(gyro_z_mradps) && (!yaw_rad || isfinite(*yaw_rad)))
     {
         st->gyro_z_mradps = gyro_z_mradps;
         st->flags |= CHASSIS_FLAG_IMU_READY;
-        dpsi = gyro_z_mradps * 0.001f * dt_s;
+        dpsi = yaw_rad ? ChassisCore_WrapAngle(*yaw_rad - st->yaw_rad) : gyro_z_mradps * 0.001f * dt_s;
     }
     else
     {
@@ -416,7 +416,15 @@ static inline void ChassisCore_IntegrateOdometry(
         st->meas_vy_mmps = 0.0f;
         st->meas_wz_mradps = 0.0f;
     }
-    st->yaw_rad = ChassisCore_WrapAngle(st->yaw_rad + dpsi);
+    st->yaw_rad = yaw_rad && (st->flags & CHASSIS_FLAG_IMU_READY) ?
+        ChassisCore_WrapAngle(*yaw_rad) : ChassisCore_WrapAngle(st->yaw_rad + dpsi);
+}
+
+/* 仅有角速度的旧 C99 调用方沿用积分接口。 */
+static inline void ChassisCore_IntegrateOdometry(
+    ChassisCoreState *st, const float wheel_mmps[3], bool imu_ready, float gyro_z_mradps, float dt_s)
+{
+    ChassisCore_AdvanceOdometry(st, wheel_mmps, imu_ready, gyro_z_mradps, NULL, dt_s);
 }
 
 static inline void ChassisCore_QueueFrame(ChassisCoreState *st, const uint8_t *frame, size_t len)
@@ -671,9 +679,9 @@ static inline void ChassisCore_OnRxBytes(
     }
 }
 
-static inline void ChassisCore_Tick1kHz(
+static inline void ChassisCore_TickWithHeading(
     ChassisCoreState *st, uint32_t now_ms,
-    const float wheel_mmps_meas[3], bool imu_ready, int16_t gyro_z_mradps)
+    const float wheel_mmps_meas[3], bool imu_ready, float gyro_z_mradps, const float *yaw_rad)
 {
     float dt_s = 0.001f;
     bool integrate = true;
@@ -707,9 +715,9 @@ static inline void ChassisCore_Tick1kHz(
     }
     if (integrate)
     {
-        ChassisCore_IntegrateOdometry(st, wheel_mmps_meas, imu_ready, gyro_z_mradps, dt_s);
+        ChassisCore_AdvanceOdometry(st, wheel_mmps_meas, imu_ready, gyro_z_mradps, yaw_rad, dt_s);
     }
-    else if (imu_ready)
+    else if (imu_ready && isfinite(gyro_z_mradps) && (!yaw_rad || isfinite(*yaw_rad)))
     {
         st->gyro_z_mradps = gyro_z_mradps;
         st->flags |= CHASSIS_FLAG_IMU_READY;
@@ -731,6 +739,13 @@ static inline void ChassisCore_Tick1kHz(
     {
         ChassisCore_CompleteGripper(st, CHASSIS_GRIPPER_TIMEOUT, st->gripper_pos_01deg);
     }
+}
+
+static inline void ChassisCore_Tick1kHz(
+    ChassisCoreState *st, uint32_t now_ms,
+    const float wheel_mmps_meas[3], bool imu_ready, float gyro_z_mradps)
+{
+    ChassisCore_TickWithHeading(st, now_ms, wheel_mmps_meas, imu_ready, gyro_z_mradps, NULL);
 }
 
 static inline size_t ChassisCore_BuildTelemetryFrame(
