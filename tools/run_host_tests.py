@@ -304,7 +304,10 @@ def main() -> int:
             'src/omni_control/src/driver/chassis_session.cpp',
             '-o', str(motor_loop),
         ], env)
-        _run([str(motor_loop)], env)
+        capture = tmp_dir / 'motor-debug.bin'
+        _run([str(motor_loop), str(capture)], env)
+        _run([sys.executable, '-B', '../tools/protocol/test_motor_capture.py',
+              '--fixture', str(capture)], env)
 
         # 3. omni_control driver host tests
         mission_sources = [

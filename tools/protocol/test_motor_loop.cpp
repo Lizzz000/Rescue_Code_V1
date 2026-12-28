@@ -30,6 +30,8 @@ struct Frame
 std::vector<Frame> can_tx;
 std::vector<uint8_t> rx;
 std::vector<uint8_t> uart_tx_raw;
+std::vector<uint8_t> debug_tx_raw;
+bool debug_busy;
 Stm32Telemetry telemetry;
 GripperAck ack;
 uint32_t now;
@@ -779,6 +781,79 @@ void testSerial()
   assert(telemetry.stamp_ms == first_poll_ms + 10);
 }
 
+// 离线模拟低速带载、零目标及失能后两次回包的反向位移。所有原始码按 CAN 1/2/3。
+void testMotorDiagnostics(const char * capture)
+{
+  boot(0xff, Startup::Normal, 2e-6f, {40, 40, 40});
+  motor[2].tmp.TMAX = 2.0f;
+  gyro = 160.0f;
+  command(ChassisMode::Enable, 0, 0, 0.16);
+  checkSpecial(0xfc);
+  uart_tx_raw.clear();
+  debug_tx_raw.clear();
+  std::array<int, 3> pos = {20, 32000, 51000};
+  constexpr unsigned groups = 56;
+  for (unsigned t = 1; t <= groups * 10; ++t) {
+    const bool run = t <= 200, enabled = t <= 340;
+    gyro = run ? 160.0f : 0.0f;
+    if (t % 10 == 1) {
+      rx = ChassisProtocol::encodeVelocity({static_cast<uint16_t>(1000 + t),
+        enabled ? ChassisMode::Enable : ChassisMode::Disable, 0, 0, run ? 0.16 : 0.0});
+    }
+    const bool rebound = t == 360 || t == 370;
+    std::array<std::array<uint8_t, 8>, 3> sent{};
+    if (t % (enabled ? 2 : 10) == 0) {
+      for (int i = 0; i < 3; ++i) {
+        pos[i] += run ? -2 : (rebound ? 50 + i : 0);
+        const auto p = static_cast<uint16_t>((pos[i] + 65535) % 65535);
+        const int v = run ? 2024 : (rebound ? 2145 : 2047 + (i & 1));
+        const int tor = enabled ? 1701 + 61 * i : 2048;
+        sent[i] = {static_cast<uint8_t>((enabled ? 0x10 : 0) | (i + 1)),
+          static_cast<uint8_t>(p >> 8), static_cast<uint8_t>(p),
+          static_cast<uint8_t>(v >> 4), static_cast<uint8_t>((v << 4) | (tor >> 8)),
+          static_cast<uint8_t>(tor), 30, 30};
+        dm_motor_rx_frame(&motor[i], sent[i].data(), 8, now);
+      }
+    }
+    tick();
+    if (t % 10) {continue;}
+    assert(!telemetry.motor_fault && telemetry.stm32_enabled == enabled);
+    assert(uart_tx_raw.size() == t / 10 * 70 && debug_tx_raw.size() == t / 10 * 144);
+    const auto * group = debug_tx_raw.data() + debug_tx_raw.size() - 144;
+    assert(std::memcmp(group, uart_tx_raw.data() + uart_tx_raw.size() - 70, 70) == 0);
+    SerialFrameParser parser;
+    const auto frames = parser.feed(group, 144);
+    assert(frames.size() == 4 && frames[0].msg_id == 0x12 && frames[1].msg_id == 0x10 &&
+      frames[2].msg_id == 0x13 && frames[3].msg_id == 0x14);
+    const auto & raw = frames[2].payload;
+    const auto & set = frames[3].payload;
+    assert(raw.size() == 32 && set.size() == 30 && raw[6] == (enabled ? 1 : 0));
+    assert(std::memcmp(raw.data(), frames[0].payload.data(), 6) == 0 &&
+      std::memcmp(raw.data(), set.data(), 6) == 0);
+    for (int i = 0; i < 3; ++i) {
+      assert(std::memcmp(raw.data() + 8 + 8 * i, sent[i].data(), 6) == 0);
+      assert(raw[14 + 8 * i] == 1 && raw[15 + 8 * i] == (motor[i].para.rx_cnt & 255U));
+      const auto speed = static_cast<int16_t>(set[6 + 2*i] | (set[7 + 2*i] << 8));
+      assert(std::abs(speed / 500.0 - motor[i].ctrl.vel_set) <= 0.00101);
+      if (!run) {assert(speed == 0 && !set[12 + 2*i] && !set[13 + 2*i]);}
+    }
+    const unsigned scale_id = (t / 10) % 3 + 1;  // 使能指令所在拍已发送 ID 1
+    assert(raw[7] == scale_id);
+    const float limits[] = {12.5f, 40.0f, scale_id == 3 ? 2.f : 1.f};
+    assert(std::memcmp(set.data() + 18, limits, sizeof(limits)) == 0);
+  }
+  if (capture) {
+    auto * out = std::fopen(capture, "wb");
+    assert(out && std::fwrite(debug_tx_raw.data(), 1, debug_tx_raw.size(), out) == debug_tx_raw.size());
+    assert(std::fclose(out) == 0);
+  }
+  debug_busy = true;
+  for (int i = 0; i < 10; ++i) {tick();}
+  debug_busy = false;
+  assert(!telemetry.motor_fault && !telemetry.stm32_enabled);
+  assert(uart_tx_raw.size() == (groups + 1) * 70 && debug_tx_raw.size() == groups * 144 + 70);
+}
+
 class LoopbackPort : public SerialPort
 {
 public:
@@ -920,6 +995,7 @@ extern "C" bool bsp_usart_write(const uint8_t *src, size_t size)
 {
   if (busy) {return false;}
   uart_tx_raw.insert(uart_tx_raw.end(), src, src + size);
+  debug_tx_raw.insert(debug_tx_raw.end(), src, src + size);
   SerialFrameParser parser;
   for (const auto & frame : parser.feed(src, size)) {
     if (frame.msg_id == ChassisProtocol::kMsgWheels) {
@@ -929,6 +1005,14 @@ extern "C" bool bsp_usart_write(const uint8_t *src, size_t size)
       assert(ChassisProtocol::decodeGripperAck(frame, ack));
     }
   }
+  return true;
+}
+
+extern "C" bool bsp_usart_debug_write(const uint8_t *src, size_t size)
+{
+  if (debug_busy) {return false;}
+  assert(size == 74);
+  debug_tx_raw.insert(debug_tx_raw.end(), src, src + size);
   return true;
 }
 
@@ -955,7 +1039,7 @@ extern "C" uint8_t canx_receive(hcan_t *, uint16_t *id, uint8_t *data)
   return static_cast<uint8_t>(can_rx.len);
 }
 
-int main()
+int main(int argc, char **argv)
 {
   testWheelAxes();
   testFrontWheelLimits();
@@ -976,5 +1060,6 @@ int main()
   testImuLoss();
   testHeadingFeedback();
   testSessionMotorFaultAndCanPollFailure();
+  testMotorDiagnostics(argc > 1 ? argv[1] : nullptr);
   std::puts("test_motor_loop PASSED");
 }

@@ -180,6 +180,72 @@ static void test_periodic_frames(void)
     }
 }
 
+static void test_debug_batches(void)
+{
+    uint8_t data[13 + 70 + 74], extra[74];
+    for (uint32_t group = 0; group < 100000U; ++group) {
+        primary.count = mirror.count = 0;
+        const size_t ack = group % 64U == 63U ? 13U : 0U;
+        if (ack) {make_ack(data, group);}
+        make_group(data + ack, group);
+        const size_t normal = ack + 70U;
+        for (size_t j = 0; j < sizeof(extra); ++j) {extra[j] = (uint8_t)(group + j);}
+        memcpy(data + normal, extra, sizeof(extra));
+        assert(bsp_usart_write(data, normal));
+        assert(bsp_usart_debug_write(extra, sizeof(extra)));
+        assert(!bsp_usart_debug_write(extra, 1)); /* 同拍不能重复追加。 */
+        memset(extra, 0x5a, sizeof(extra));
+        assert(tx.NDTR == normal && !(mock6.CR1 & USART_CR1_TXEIE));
+        for (unsigned ms = 0; ms < 10U; ++ms) {
+            bsp_usart_debug_tick();
+            drain_irqs(false);
+            /* 普通批次 0/2/4/6 ms 各 36 B，带 ACK 时 8 ms 再发剩余 13 B。 */
+            const size_t expected = ms < 8U ? (ms / 2U + 1U) * 36U : normal + sizeof(extra);
+            assert(primary.count == normal && memcmp(primary.bytes, data, normal) == 0);
+            assert(mirror.count == expected && memcmp(mirror.bytes, data, expected) == 0);
+        }
+    }
+}
+
+static void test_debug_congestion(void)
+{
+    uint8_t data[350], extra[74];
+    memset(extra, 0xee, sizeof(extra));
+    primary.count = mirror.count = 0;
+    assert(!bsp_usart_debug_write(NULL, 1) && !bsp_usart_debug_write(extra, 0));
+    assert(!bsp_usart_debug_write(extra, SIZE_MAX));
+    /* 阻塞 USART6 中断 50 ms。第一批已经接受，后续诊断整批跳过。 */
+    for (unsigned i = 0; i < 5; ++i) {
+        make_group(data + i * 70U, 200U + i);
+        assert(bsp_usart_write(data + i * 70U, 70U));
+        assert(bsp_usart_debug_write(extra, sizeof(extra)) == (i == 0));
+        bsp_usart_debug_tick();
+        drain_irqs(true);
+        for (unsigned ms = 1; ms < 10; ++ms) {tick(NULL, 0, true);}
+        assert(primary.count == (i + 1U) * 70U && mirror.count == 0);
+    }
+    assert(memcmp(primary.bytes, data, sizeof(data)) == 0);
+    drain_irqs(false);
+    assert(mirror.count == 36);
+    for (unsigned ms = 0; ms < 20; ++ms) {tick(NULL, 0, false);}
+    /* 与无诊断的积压用例一样保留前四组镜像，不得截断已接受的追加批次。 */
+    assert(mirror.count == 280U + sizeof(extra));
+    assert(memcmp(mirror.bytes, data, 70U) == 0);
+    assert(memcmp(mirror.bytes + 70U, extra, sizeof(extra)) == 0);
+    assert(memcmp(mirror.bytes + 144U, data + 70U, 210U) == 0);
+
+    primary.count = mirror.count = 0;
+    assert(bsp_usart_write(data, 256));
+    assert(!bsp_usart_debug_write(extra, sizeof(extra))); /* 单个主批次已超过周期预算。 */
+    drain_irqs(false);
+    for (unsigned ms = 0; ms < 16; ++ms) {tick(NULL, 0, false);}
+    assert(mirror.count == 256U && memcmp(mirror.bytes, data, 256U) == 0);
+    assert(bsp_usart_debug_write(extra, sizeof(extra)));
+    for (unsigned ms = 0; ms < 6; ++ms) {tick(NULL, 0, false);}
+    assert(mirror.count == 256U + sizeof(extra) && memcmp(mirror.bytes + 256U, extra, sizeof(extra)) == 0);
+    assert(primary.count == 256U && memcmp(primary.bytes, data, 256U) == 0);
+}
+
 static void test_interleaved_ack(void)
 {
     uint8_t data[96];
@@ -209,6 +275,8 @@ static void test_mirror_congestion(void)
         make_group(data + i * 70U, 100 + i);
         tick(data + i * 70U, 70U, true);
         assert(mock6.CR1 & USART_CR1_TXEIE);
+        /* 首段仍在发送，即使队列够用也不再插入诊断。 */
+        assert(!bsp_usart_debug_write(data, 70U));
     }
     /* USART6 has 36 in flight, queue holds 34+3*70=244. Group 5 exceeds the remaining 12 bytes. */
     assert(primary.count == 350 && memcmp(primary.bytes, data, 350) == 0);
@@ -468,6 +536,8 @@ int main(void)
     assert((rx.CR & setup) == setup && !(rx.CR & DMA_SxCR_DIR_0));
     assert(rx.FCR & DMA_SxFCR_FEIE);
     test_periodic_frames();
+    test_debug_batches();
+    test_debug_congestion();
     test_interleaved_ack();
     test_mirror_congestion();
     test_full_duplex();
@@ -477,6 +547,6 @@ int main(void)
     test_rx_dma_errors();
     test_corrupt_frame_at_wrap();
     test_tx_dma_errors();
-    puts("test_bsp_usart PASSED (100000 telemetry pairs, ACK, congestion, duplex, IDLE, DMA wrap and recovery)");
+    puts("test_bsp_usart PASSED (100000 telemetry pairs, 100000 debug batches, ACK, congestion, duplex, IDLE, DMA wrap and recovery)");
     return 0;
 }

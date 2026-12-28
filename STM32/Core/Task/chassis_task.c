@@ -12,6 +12,10 @@
 #include "chassis_core.h"
 #include "dm_motor_ctrl.h"
 
+#ifndef CHASSIS_MOTOR_DIAGNOSTICS
+#define CHASSIS_MOTOR_DIAGNOSTICS 1
+#endif
+
 /* 与 robot.yaml 的 chassis 一致，轮缘合速上限按各轮标定旋臂计算。 */
 #define MAX_LINEAR_MMPS        800.0f
 #define MAX_YAW_RAD_S          3.5f
@@ -83,6 +87,8 @@ typedef struct
     uint32_t motion_ms[num];
     int encoder_anchor[num];
     uint32_t disabled_ms;
+    float correction_rad_s[num]; /* 与 motor[] 一样按 CAN ID 排列 */
+    uint8_t scale_index;
 } chassis_move_t;
 
 static chassis_move_t chassis_move;
@@ -407,15 +413,65 @@ static void chassis_update_aux(uint32_t now)
     aRGB_led_show(color);
 }
 
+#if CHASSIS_MOTOR_DIAGNOSTICS
+/* 仅 USART6。两个帧和主口的轮帧属于同一个主循环快照，不发额外 CAN 请求。
+ * 每帧轮换一台电机的实际量程，避免把三台的 TMAX 或 VMAX 假设为相同。 */
+static void motor_debug_report(uint32_t now, uint16_t seq, uint8_t mode)
+{
+    uint8_t raw[32], set[30], batch[sizeof(raw) + sizeof(set) + 12U];
+    ChassisProtocol_PutU32(raw, now);
+    ChassisProtocol_PutU16(raw + 4, seq);
+    memcpy(set, raw, 6U);
+    raw[6] = mode;
+    raw[7] = motor[chassis_move.scale_index].id;
+    for (unsigned i = 0; i < num; ++i)
+    {
+        const motor_fbpara_t *fb = &motor[i].para;
+        const uint32_t age = now - fb->last_rx_tick;
+        uint8_t *data = raw + 8U + 8U * i;
+        /* 按电调原始前 6 字节恢复。速度码不做零点抑噪，也不反转极性。 */
+        data[0] = (uint8_t)((fb->state << 4) | fb->id);
+        data[1] = (uint8_t)(fb->p_int >> 8);
+        data[2] = (uint8_t)fb->p_int;
+        data[3] = (uint8_t)(fb->v_int >> 4);
+        data[4] = (uint8_t)((fb->v_int << 4) | (fb->t_int >> 8));
+        data[5] = (uint8_t)fb->t_int;
+        data[6] = fb->online && age <= DM_MOTOR_OFFLINE_MS ? (uint8_t)age : UINT8_MAX;
+        data[7] = (uint8_t)fb->rx_cnt;
+        ChassisProtocol_PutI16(set + 6U + 2U * i, ChassisCore_SaturateI16(motor[i].ctrl.vel_set * 500.0f));
+        ChassisProtocol_PutI16(set + 12U + 2U * i, ChassisCore_SaturateI16(chassis_move.correction_rad_s[i] * 1000.0f));
+    }
+    const esc_inf_t *m = &motor[chassis_move.scale_index].tmp;
+    const float scale[3] = {m->PMAX, m->VMAX, m->TMAX};
+    for (unsigned i = 0U; i < 3U; ++i)
+    {
+        uint32_t bits;
+        memcpy(&bits, &scale[i], sizeof(bits));
+        ChassisProtocol_PutU32(set + 18U + 4U * i, bits);
+    }
+    size_t n = SerialFrame_Encode(0x13U, raw, sizeof(raw), batch);
+    n += SerialFrame_Encode(0x14U, set, sizeof(set), batch + n);
+    if (n == sizeof(batch) && bsp_usart_debug_write(batch, n))
+    {
+        chassis_move.scale_index = (uint8_t)((chassis_move.scale_index + 1U) % num);
+    }
+}
+#endif
+
 static void chassis_telemetry_report(uint32_t now)
 {
     ChassisCoreState *core = &chassis_move.core;
     const bool fault = (core->flags & CHASSIS_FLAG_MOTOR_FAULT) != 0U;
+    const bool report_wheels = chassis_move.wheels_valid && !fault &&
+        now - chassis_move.last_report_ms >= CHASSIS_POLL_PERIOD_MS;
+#if CHASSIS_MOTOR_DIAGNOSTICS
+    const bool debug_ready = report_wheels && core->tx_len == 0U;
+#endif
     if (now - chassis_move.last_report_ms >= CHASSIS_POLL_PERIOD_MS ||
         (fault && !chassis_move.fault_reported))
     {
         uint8_t frame[SERIAL_FRAME_MAX_BYTES];
-        if (chassis_move.wheels_valid && !fault)
+        if (report_wheels)
         {
             const size_t wheel_len = ChassisProtocol_EncodeWheels(
                 now, core->last_cmd_seq, chassis_move.angle_mrad,
@@ -429,6 +485,13 @@ static void chassis_telemetry_report(uint32_t now)
     }
     if (core->tx_len && bsp_usart_write(core->tx_frame, core->tx_len))
     {
+#if CHASSIS_MOTOR_DIAGNOSTICS
+        /* 主口积压或丢弃了本拍的帧时，不把旧轮帧配上新的原始反馈。 */
+        if (debug_ready && core->tx_len == CHASSIS_WHEELS_LEN + CHASSIS_TELEMETRY_LEN + 12U)
+        {
+            motor_debug_report(now, core->last_cmd_seq, core->mode);
+        }
+#endif
         ChassisCore_ConsumeTx(core, core->tx_len);
     }
 }

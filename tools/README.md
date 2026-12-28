@@ -1,11 +1,12 @@
 # Rescue_omni 离线工具与仿真集
 
-所有工具脚本均在仓库根目录执行，不依赖下位机硬件。宿主机自检与仿真路线预览需要 Python 的 PyYAML 包。
+工具脚本均在仓库根目录执行。宿主机自检与仿真路线预览需要 Python 的 PyYAML 包，不依赖下位机硬件。实车只读采集另需 pyserial。
 
 | 路径 | 用途 |
 | --- | --- |
 | `tools/run_host_tests.py` | 宿主机全量自检：C99 协议测试、C++17 主机单测、OpenCV 场地测试、零遗留扫描与 Python 自检 |
 | `tools/protocol/serial_codec_cli.py` | 串口 v2 协议帧编解码与 Golden Hex Vectors 自检（`self-test`） |
+| `tools/protocol/motor_capture.py` | 只读记录 DAPLink 串口，离线将三轮原始反馈和同拍 IMU 解码为 CSV |
 | `tools/protocol/mock_stm32_chassis.py` | 虚拟底盘串口模拟器（Linux/WSL2 pty 闭环；Windows 支持 `--self-test`） |
 | `tools/protocol/test_motor_loop.cpp` | Jetson 编解码、C 板控制拍、三轮运动学、纯自转修正与显式反转的 CAN 输出、达妙 CAN 配置重试与编码器回绕 |
 | `tools/protocol/test_dm_h3510_protocol.c` | DM-H3510 控制帧、寄存器读写回包匹配、双缓冲快照、计时回绕、溢出恢复和离线判定 |
@@ -27,6 +28,17 @@ ROS_DOMAIN_ID=174 python3 tools/protocol/test_estop_ros.py --no-gripper
 ```
 
 第二条测试模拟当前 C 板不支持夹爪的回执，检查两次明确拒绝后任务保持故障状态，全程不使能车轮。
+
+## 三轮原始反馈
+
+仅在带诊断的固件运行时使用 DAPLink 对应的 USART6 调试口。下例中的 COM7 需替换为实际调试串口，目标目录需已存在。采集不发命令，录制与解码均拒绝覆盖旧文件。
+
+```powershell
+python -B tools/protocol/motor_capture.py capture --port COM7 --seconds 15 --output D:/Codex/motors.bin
+python -B tools/protocol/motor_capture.py decode D:/Codex/motors.bin --output D:/Codex/motors.csv
+```
+
+每个完整组生成三行。用 `segment`、`can_id` 分段，检查 `valid`、`fresh` 和 `dt_ms`。缺组、重启、量程变化和失效处不连续计算位置差。原码、转矩、速度设定和位置增量均保留电机方向，只有 `wheel_angle_rad` 与 `wheel_rate_rad_s` 使用逻辑轮方向。详见[诊断帧定义](../docs/serial_protocol_v2.md#4-三电机调试采集)。
 
 ## 常用命令（仓库根目录）
 

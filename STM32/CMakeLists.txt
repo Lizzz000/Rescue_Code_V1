@@ -5,6 +5,7 @@ if(NOT CMAKE_TOOLCHAIN_FILE)
 endif()
 
 project(rescue_omni_stm32 C ASM)
+option(CHASSIS_MOTOR_DIAGNOSTICS "Append raw motor feedback to USART6 only" ON)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -87,6 +88,7 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
     USE_HAL_DRIVER
     STM32F407xx
     HSE_VALUE=12000000U
+    CHASSIS_MOTOR_DIAGNOSTICS=$<BOOL:${CHASSIS_MOTOR_DIAGNOSTICS}>
 )
 
 target_compile_options(${PROJECT_NAME} PRIVATE

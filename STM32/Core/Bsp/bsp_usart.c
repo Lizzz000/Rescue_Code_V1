@@ -12,6 +12,8 @@
 #define TX_FLAGS (TX_DMA_ERRORS | DMA_HISR_HTIF7 | DMA_HISR_TCIF7)
 #define DMA_COMMON (DMA_SxCR_CHSEL_2 | DMA_SxCR_MINC | DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE)
 #define MIRROR_BURST_BYTES 36U
+/* 每 10 ms 最多发送 5 段。常规 70 B 加诊断 74 B 占 4 段，余下 1 段可容纳 ACK。 */
+#define MIRROR_PERIOD_BYTES (5U * MIRROR_BURST_BYTES)
 
 /* DMA2 Stream2/7 Channel4。环地址取累计字节数的低 8 位，保留整圈计数检测覆盖。 */
 static volatile uint8_t rx_data[UINT8_MAX + 1U];
@@ -23,15 +25,17 @@ static volatile bool tx_busy;
 
 typedef struct
 {
-    uint8_t data[256];
+    uint8_t data[MIRROR_BURST_BYTES];
     volatile size_t size;
     volatile size_t index;
 } UartTx;
 
 static UartTx debug_tx;
-/* 队列只由主循环访问。USART6 中断仅消费已复制到 debug_tx 的分段。 */
-static uint8_t mirror_pending[sizeof(debug_tx.data)];
+/* 队列只由主循环访问。USART6 中断仅消费已复制到 debug_tx 的分段。
+ * 一个带诊断的周期可单独占用队首，后续主帧仍有原来的 256 B 空间。 */
+static uint8_t mirror_pending[MIRROR_PERIOD_BYTES + sizeof(jetson_tx)];
 static size_t mirror_len;
+static size_t diagnostic_end; /* 队首至已接受的诊断批次末尾的剩余字节数 */
 static bool mirror_gap;
 
 /* 仅在 DMA 接收停用时清掉旧 DR，正常 IDLE 中断不能和 DMA 抢读。 */
@@ -57,6 +61,7 @@ void bsp_usart_init(void)
 {
     GPIO_InitTypeDef pins = {0};
     mirror_len = 0U;
+    diagnostic_end = 0U;
     mirror_gap = false;
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
@@ -75,7 +80,7 @@ void bsp_usart_init(void)
     pins.Pin = GPIO_PIN_7;
     HAL_GPIO_Init(GPIOB, &pins);
 
-    /* USART6 只向 DAP-Link 镜像遥测，不接收控制帧。 */
+    /* USART6 只向 DAP-Link 发送镜像和诊断，不接收控制帧。 */
     pins.Pin = GPIO_PIN_14;
     pins.Alternate = GPIO_AF8_USART6;
     HAL_GPIO_Init(GPIOG, &pins);
@@ -209,11 +214,25 @@ bool bsp_usart_write(const uint8_t *src, size_t size)
     USART1->CR3 |= USART_CR3_DMAT;
     __set_BASEPRI(saved);
     /* 调试口积压时只丢整批新数据，绝不反压主串口。 */
-    if (size <= sizeof(mirror_pending) - mirror_len)
+    if (size <= sizeof(jetson_tx) - (mirror_len - diagnostic_end))
     {
         memcpy(mirror_pending + mirror_len, src, size);
         mirror_len += size;
     }
+    return true;
+}
+
+bool bsp_usart_debug_write(const uint8_t *src, size_t size)
+{
+    /* 只允许一个未发完的诊断批次。超出本周期预算时整批跳过。 */
+    if (!src || !size || diagnostic_end || (USART6->CR1 & USART_CR1_TXEIE) ||
+        mirror_len > MIRROR_PERIOD_BYTES || size > MIRROR_PERIOD_BYTES - mirror_len)
+    {
+        return false;
+    }
+    memcpy(mirror_pending + mirror_len, src, size);
+    mirror_len += size;
+    diagnostic_end = mirror_len;
     return true;
 }
 
@@ -230,6 +249,7 @@ void bsp_usart_debug_tick(void)
     const size_t n = mirror_len < MIRROR_BURST_BYTES ? mirror_len : MIRROR_BURST_BYTES;
     start_tx(USART6, &debug_tx, mirror_pending, n);
     mirror_len -= n;
+    diagnostic_end = diagnostic_end > n ? diagnostic_end - n : 0U;
     if (mirror_len) {memmove(mirror_pending, mirror_pending + n, mirror_len);}
     mirror_gap = true;
 }
