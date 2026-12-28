@@ -315,10 +315,26 @@ void ChassisCore_RefreshTelemetry(const ChassisCoreState *st, uint32_t now_ms, C
     out->gripper_state = st->gripper_state;
 }
 
-/* 平移取三轮正解。传入航向时直接使用相邻航向的最短弧，不再积分同一拍角速度。 */
+/* 三轮正解对位移和速度都是线性映射。用公共测量区间的航向计算 SE(2) 圆弧。 */
+static void integrate_encoder(ChassisCoreState *st, const ChassisEncoderStep *step)
+{
+    if (!isfinite(step->start_yaw_rad) || !isfinite(step->end_yaw_rad)) {return;}
+    float dx, dy, wheel_turn;
+    ChassisCore_ForwardKinematics(st, step->wheel_mm, &dx, &dy, &wheel_turn);
+    if (!isfinite(dx) || !isfinite(dy) || (dx == 0.0f && dy == 0.0f)) {return;}
+    const float half = 0.5f * ChassisCore_WrapAngle(step->end_yaw_rad - step->start_yaw_rad);
+    const float mid = step->start_yaw_rad + half;
+    const float arc = fabsf(half) < 0.001f ? 1.0f - half * half / 6.0f : sinf(half) / half;
+    const float c = cosf(mid) * arc, s = sinf(mid) * arc;
+    st->x_mm += c * dx - s * dy;
+    st->y_mm += s * dx + c * dy;
+}
+
+/* 速度正解用于遥测。有编码器时只积分实测位移，绝不重复积分速度。 */
 static void ChassisCore_AdvanceOdometry(
     ChassisCoreState *st, const float wheel_mmps[3],
-    bool imu_ready, float gyro_z_mradps, const float *yaw_rad, float dt_s)
+    bool imu_ready, float gyro_z_mradps, const float *yaw_rad, float dt_s,
+    const ChassisEncoderStep *step)
 {
     if (st == NULL || !isfinite(dt_s) || dt_s <= 0.0f || dt_s > 0.5f)
     {
@@ -341,11 +357,18 @@ static void ChassisCore_AdvanceOdometry(
     {
         ChassisCore_ForwardKinematics(st, wheel_mmps,
             &st->meas_vx_mmps, &st->meas_vy_mmps, &st->meas_wz_mradps);
-        const float mid = st->yaw_rad + 0.5f * dpsi;
-        const float cosine = cosf(mid);
-        const float sine = sinf(mid);
-        st->x_mm += (cosine * st->meas_vx_mmps - sine * st->meas_vy_mmps) * dt_s;
-        st->y_mm += (sine * st->meas_vx_mmps + cosine * st->meas_vy_mmps) * dt_s;
+        if (step)
+        {
+            if (st->flags & CHASSIS_FLAG_IMU_READY) {integrate_encoder(st, step);}
+        }
+        else
+        {
+            const float mid = st->yaw_rad + 0.5f * dpsi;
+            const float cosine = cosf(mid);
+            const float sine = sinf(mid);
+            st->x_mm += (cosine * st->meas_vx_mmps - sine * st->meas_vy_mmps) * dt_s;
+            st->y_mm += (sine * st->meas_vx_mmps + cosine * st->meas_vy_mmps) * dt_s;
+        }
     }
     else
     {
@@ -361,7 +384,7 @@ static void ChassisCore_AdvanceOdometry(
 void ChassisCore_IntegrateOdometry(
     ChassisCoreState *st, const float wheel_mmps[3], bool imu_ready, float gyro_z_mradps, float dt_s)
 {
-    ChassisCore_AdvanceOdometry(st, wheel_mmps, imu_ready, gyro_z_mradps, NULL, dt_s);
+    ChassisCore_AdvanceOdometry(st, wheel_mmps, imu_ready, gyro_z_mradps, NULL, dt_s, NULL);
 }
 
 void ChassisCore_QueueFrame(ChassisCoreState *st, const uint8_t *frame, size_t len)
@@ -627,6 +650,13 @@ void ChassisCore_TickWithHeading(
     ChassisCoreState *st, uint32_t now_ms,
     const float wheel_mmps_meas[3], bool imu_ready, float gyro_z_mradps, const float *yaw_rad)
 {
+    ChassisCore_TickWithEncoder(st, now_ms, wheel_mmps_meas, imu_ready, gyro_z_mradps, yaw_rad, NULL);
+}
+
+void ChassisCore_TickWithEncoder(
+    ChassisCoreState *st, uint32_t now_ms, const float wheel_mmps_meas[3],
+    bool imu_ready, float gyro_z_mradps, const float *yaw_rad, const ChassisEncoderStep *step)
+{
     float dt_s = 0.001f;
     bool integrate = true;
     if (st == NULL)
@@ -659,7 +689,7 @@ void ChassisCore_TickWithHeading(
     }
     if (integrate)
     {
-        ChassisCore_AdvanceOdometry(st, wheel_mmps_meas, imu_ready, gyro_z_mradps, yaw_rad, dt_s);
+        ChassisCore_AdvanceOdometry(st, wheel_mmps_meas, imu_ready, gyro_z_mradps, yaw_rad, dt_s, step);
     }
     else if (imu_ready && isfinite(gyro_z_mradps) && (!yaw_rad || isfinite(*yaw_rad)))
     {

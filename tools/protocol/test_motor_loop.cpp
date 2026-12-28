@@ -55,10 +55,13 @@ void tick()
   assert(can_tx.size() <= 3);
 }
 
-void feedback(int index, int state, double rad_s)
+void feedback(int index, int state, double rad_s, double position_rad = 0)
 {
-  const int raw = static_cast<int>(std::lround((rad_s + 280.0) * 4095.0 / 560.0));
-  uint8_t bytes[8] = {static_cast<uint8_t>((state << 4) | (index + 1)), 128, 0,
+  const double vmax = motor[index].tmp.VMAX;
+  const int raw = static_cast<int>(std::lround((rad_s / vmax + 1.0) * 4095.0 / 2.0));
+  const auto p = static_cast<uint16_t>(std::lround((std::remainder(position_rad, 25.) + 12.5) * 65535 / 25.));
+  uint8_t bytes[8] = {static_cast<uint8_t>((state << 4) | (index + 1)),
+    static_cast<uint8_t>(p >> 8), static_cast<uint8_t>(p),
     static_cast<uint8_t>(raw >> 4), static_cast<uint8_t>((raw & 15) << 4), 0, 32, 35};
   dm_motor_rx_frame(&motor[index], bytes, 8, now);
 }
@@ -227,6 +230,10 @@ void checkSpeed(const std::array<double, 3> & expected)
     assert(can_tx[i].id == 0x201 + i && can_tx[i].len == 4);
     float speed;
     std::memcpy(&speed, can_tx[i].data, 4);
+    if (std::abs(speed - expected[i]) >= 1e-4) {
+      std::fprintf(stderr, "tick %u CAN %d: speed %.8g expected %.8g gyro %.8g\n",
+                   now, i + 1, speed, expected[i], gyro);
+    }
     assert(std::abs(speed - expected[i]) < 1e-4);
   }
 }
@@ -252,7 +259,9 @@ void testWheelAxes()
     double peak = 0;
     // 斜行峰值 13.66 rad/s，经过限加速度和末段滤波需 54 个发送拍才能到达目标。
     for (unsigned t = 1; t <= 120; ++t) {
-      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, can_measured[i]);}
+      for (int i = 0; i < 3; ++i) {
+        feedback(i, DM_STATE_ENABLE, can_measured[i], can_measured[i] * (t - 1) * .001);
+      }
       tick();
       if (t % 2 == 0) {checkRamp(can_target, peak);}
       else {assert(can_tx.empty());}
@@ -266,9 +275,10 @@ void testWheelAxes()
         assert(motor[i].id == i + 1 && motor[i].para.id == static_cast<int>(i + 1));
         assert(std::abs(motor[i].para.vel - can_measured[i]) < 0.069);
         assert(std::abs(wheels->rate_rad_s[i] - logical_rate[i]) < 1e-6);
-        // 使能后第一帧建立积分起点，0x12 的角度取整至 mrad。
-        const double angle = logical_rate[i] * (t - 1) * 0.001;
-        assert(std::abs(wheels->angle_rad[i] - angle) < 0.000501);
+        // 速度码与位置码各自量化，角度来自位置码。首尾差允差一位置码加半毫弧度。
+        const int id = std::array<int, 3>{0, 2, 1}[i];
+        const double angle = -can_measured[id] * (t - 1) * 0.001;
+        assert(std::abs(wheels->angle_rad[i] - angle) < 0.000882);
       }
     }
     checkSpeed(can_target);
@@ -309,7 +319,9 @@ void runLoaded()
     (150 + spin) / 35, (front - 75 + spin) / 35, (-front - 75 + spin) / 35};
   double peak = 0;
   for (int t = 0; t < 101; ++t) {
-    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0.8 * expected[i]);}
+    for (int i = 0; i < 3; ++i) {
+      feedback(i, DM_STATE_ENABLE, 0.8 * expected[i], 0.8 * expected[i] * t * .001);
+    }
     tick();
     if (!can_tx.empty()) {checkRamp(expected, peak);}
   }
@@ -603,6 +615,109 @@ void testSpinCorrectionDoesNotReverse()
   }
 }
 
+void testEncoderTravelAndTracking()
+{
+  // 速度码完全相同，但 1 号轮不动、2 号轮超前、3 号轮按指令转动。
+  for (const int sign : {1, -1}) {
+    boot(0xff, Startup::Normal, 2e-6f, {40, 40, 40});
+    const double wz = sign * .16;
+    const double speed = -wz * 100.4 / 35;
+    gyro = static_cast<float>(1000 * wz);
+    command(ChassisMode::Enable, 0, 0, wz);
+    checkSpecial(0xfc);
+    for (unsigned t = 1; t <= 200; ++t) {
+      const double distance = speed * (t - 1) * .001;
+      feedback(0, DM_STATE_ENABLE, speed, 0);
+      feedback(1, DM_STATE_ENABLE, speed, 2 * distance);
+      feedback(2, DM_STATE_ENABLE, speed, distance);
+      tick();
+    }
+    assert(wheels && wheels->angle_rad[0] == 0);
+    assert(std::abs(wheels->angle_rad[1] + speed * .199) < .001);
+    assert(std::abs(wheels->angle_rad[2] + 2 * speed * .199) < .001);
+    // 无论正转还是反转，滞后加速，超前减速。限幅不能把同向速度变成反向。
+    checkSpeed({1.15 * speed, .85 * speed, speed});
+    // 同一个旧样本不反复累加误差。超过三次发送周期后取消整个修正。
+    for (int t = 0; t < 8; ++t) {tick();}
+    checkSpeed({speed, speed, speed});
+    assert(!telemetry.motor_fault);
+    // 突然跳码不能补走一大段，收零立即退出闭环。
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0, 9.0);}
+    tick(); tick();
+    checkSpeed({speed, speed, speed});
+    gyro = 0;
+    command(ChassisMode::Enable);
+    tick();
+    checkSpeed({0, 0, 0});
+    for (int t = 1; t <= 50; ++t) {
+      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0, 9.0 + t * .001);}
+      tick();
+      if (!can_tx.empty()) {checkSpeed({0, 0, 0});}
+    }
+    command(ChassisMode::Disable);
+    checkSpecial(0xfd);
+    const double before = wheels->angle_rad[0];
+    for (int t = 1; t <= 40; ++t) {
+      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_DISABLE, 0, 9.050 - .002 * t);}
+      tick();
+      for (const auto & f : can_tx) {assert(f.id == 0x7ff && f.data[2] == 0xcc);}
+    }
+    assert(!telemetry.stm32_enabled && wheels->rate_rad_s[0] == 0);
+    assert(wheels->angle_rad[0] > before + .055);  // 原始位置有回弹，零速码不可吞掉。
+  }
+
+  // 原地保持使能零速。向前手推时即使电调速度码保持在中点，也按位置增量计算里程。
+  boot(0xff, Startup::Normal, 2e-6f, {40, 40, 40});
+  command(ChassisMode::Enable);
+  for (int t = 0; t < 200; ++t) {
+    feedback(0, DM_STATE_ENABLE, 0);
+    feedback(1, DM_STATE_ENABLE, 0, .002 * t);
+    feedback(2, DM_STATE_ENABLE, 0, -.002 * t);
+    tick();
+    if (!can_tx.empty()) {checkSpeed({0, 0, 0});}
+  }
+  assert(telemetry.vx_mps == 0 && telemetry.odom_y_m == 0);
+  assert(std::abs(telemetry.odom_x_m - .016) < .0005);
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+}
+
+void testEncoderOverspeedAndReverse()
+{
+  boot(0xff, Startup::Normal, 2e-6f, {40, 40, 40});
+  gyro = 400;
+  command(ChassisMode::Enable, 0, 0, .4);
+  const auto drive = [](double requested, float measured, int steps) {
+    gyro = measured;
+    for (int t = 0; t < steps; ++t) {
+      for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+      const double before = motor[0].ctrl.vel_set;
+      command(ChassisMode::Enable, 0, 0, requested);
+      tick();
+      const double after = motor[0].ctrl.vel_set;
+      assert(std::abs(after - before) < .30001);
+      checkSpeed({after, after, after});
+    }
+  };
+  drive(.4, 400, 45);
+  const double base = -.4 * 100.4 / 35;
+  assert(std::abs(motor[0].ctrl.vel_set - (base - .094)) < .0001);
+  // IMU 明确超速时，不允许用轮角滞后继续加速。
+  drive(.4, 510, 16);
+  assert(std::abs(motor[0].ctrl.vel_set - (-.4 + .110 * .15) * 100.4 / 35) < .0001);
+  drive(.4, 400, 12);
+  assert(motor[0].ctrl.vel_set < base - .09);
+  drive(-.4, -400, 4);
+  assert(motor[0].ctrl.vel_set < 0.0f);
+  drive(-.4, -400, 1);
+  assert(motor[0].ctrl.vel_set > 0.0f);
+  command(ChassisMode::EstopBrake);
+  tick();
+  checkSpeed({0, 0, 0});
+  command(ChassisMode::Disable);
+  checkSpecial(0xfd);
+}
+
 void testStationaryWheels()
 {
   boot();
@@ -636,14 +751,14 @@ void testStationaryWheels()
   // 16 位位置码在零点两侧静置抖动。相对锚点 ±7 码仍静止，±8 码须恢复实测速度。
   for (int n = 0; n < 20; ++n) {observe(n % 2 ? 1 : 65534, 2051);}
   assert(wheels->rate_rad_s[0] == 0);
-  observe(5, 2051);  // 65534 + 7
+  observe(6, 2051);  // 65534 + 7，正负 PMAX 为同一位置
   assert(wheels->rate_rad_s[0] == 0);
-  observe(6, 2051);  // 65534 + 8，更新锚点
+  observe(7, 2051);  // 65534 + 8，更新锚点
   assert(wheels->rate_rad_s[0] < -0.06);
-  for (int n = 0; n < 12; ++n) {observe(6, 2044);}
-  observe(65535, 2044);  // 6 - 7
+  for (int n = 0; n < 12; ++n) {observe(7, 2044);}
+  observe(65535, 2044);  // 7 - 7
   assert(wheels->rate_rad_s[0] == 0);
-  observe(65534, 2044);  // 6 - 8
+  observe(65534, 2044);  // 7 - 8
   assert(wheels->rate_rad_s[0] > 0.06);
 
   // 轮速量化在零速码，编码器仍在缓慢移动，不能把慢转当成静止零偏。
@@ -1046,6 +1161,8 @@ int main(int argc, char **argv)
   testStationaryWheels();
   testSpeedReversalAndStop();
   testSpinCorrectionDoesNotReverse();
+  testEncoderTravelAndTracking();
+  testEncoderOverspeedAndReverse();
   testStandaloneHeading();
   testDelayedPower();
   runLoaded();

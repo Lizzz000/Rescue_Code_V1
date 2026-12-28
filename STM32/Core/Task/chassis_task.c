@@ -11,6 +11,7 @@
 #include "chassis_calibration.h"
 #include "chassis_core.h"
 #include "dm_motor_ctrl.h"
+#include "wheel_encoder.h"
 
 #ifndef CHASSIS_MOTOR_DIAGNOSTICS
 #define CHASSIS_MOTOR_DIAGNOSTICS 1
@@ -31,6 +32,13 @@
 #define WHEEL_QUIET_COUNTS     7  /* PMAX=12.5 时实测静置峰峰 4~5 码，保留余量 */
 #define WHEEL_NOISE_RAD_S      0.12f
 #define WHEEL_FILTER_MS        2.0f
+#define TRACK_SPEED_RAD_S      2.0f   /* 仅在三轮均低速时按实际轮角修正 */
+#define TRACK_KP_PER_S         2.0f
+#define TRACK_DEADBAND_RAD     0.003f
+#define TRACK_MAX_ERROR_RAD    0.05f
+#define TRACK_MAX_FRACTION     0.15f
+#define TRACK_FRESH_MS         6U
+#define TRACK_YAW_MARGIN_MRAD_S 25.0f /* 角速度微小波动不切换轮角补偿 */
 #define WHEEL_SLEW_RAD_S2      150.0f
 
 /* 大疆 C 板 RGB 状态指示色 (0xAARRGGBB) */
@@ -70,6 +78,7 @@ typedef struct
     uint32_t stop_rx_count[num];
     uint32_t sample_ms[num];
     int32_t angle_mrad[num];
+    int32_t reported_mrad[num];
     int32_t rate_mradps[num];
     float remainder_mrad[num];
     bool sampled[num];
@@ -89,6 +98,12 @@ typedef struct
     uint32_t disabled_ms;
     float correction_rad_s[num]; /* 与 motor[] 一样按 CAN ID 排列 */
     uint8_t scale_index;
+    EncoderTracker encoder;
+    float common_yaw_rad;
+    bool common_yaw_valid;
+    float reference_rad_s[num]; /* 逻辑轮序，数值沿用电机轴正向 */
+    float error_rad[num];
+    bool tracking;
 } chassis_move_t;
 
 static chassis_move_t chassis_move;
@@ -251,31 +266,83 @@ static void chassis_configure_motors(uint32_t now)
     send_config_step(now, (1U << num) - 1U);
 }
 
-/* 对实际速度做梯形积分，不依赖电机位置寄存器的回绕方式。保留不足 1 mrad 的余量。 */
-static void sample_wheel(unsigned i, uint32_t stamp, float rad_s)
+static void reset_tracking(void)
 {
-    const uint32_t elapsed = stamp - chassis_move.sample_ms[i];
-    if (chassis_move.sampled[i] && elapsed == 0U) {return;}
-    const int32_t rate = (int32_t)lroundf(rad_s * 1000.0f);
-    if (chassis_move.sampled[i] && elapsed <= DM_MOTOR_OFFLINE_MS)
+    chassis_move.tracking = false;
+    memset(chassis_move.error_rad, 0, sizeof(chassis_move.error_rad));
+}
+
+/* 每个 CAN 样本只计算一次位置差。失能后保留测量，停车或重新使能时不追赶旧目标。 */
+static ChassisEncoderStep measure_travel(uint32_t now, bool enabled, bool imu_ready,
+                                         float yaw, float gyro)
+{
+    ChassisEncoderStep odom = {0};
+    EncoderTracker *s = &chassis_move.encoder;
+    if (!chassis_move.wheels_valid || (chassis_move.state == CHASSIS_DRV_ENABLING && !enabled))
     {
-        const float delta = chassis_move.remainder_mrad[i] +
-            (chassis_move.rate_mradps[i] + rate) * 0.0005f * elapsed;
-        const int32_t whole = (int32_t)lroundf(delta);
-        chassis_move.angle_mrad[i] =
-            (int32_t)((uint32_t)chassis_move.angle_mrad[i] + (uint32_t)whole);
-        chassis_move.remainder_mrad[i] = delta - whole;
+        s->initialized = false;
+        chassis_move.common_yaw_valid = false;
+        reset_tracking();
+        return odom;
     }
-    chassis_move.sampled[i] = true;
-    chassis_move.sample_ms[i] = stamp;
-    chassis_move.rate_mradps[i] = rate;
+    /* 与核心重复拍的跳过规则一致，保留尚未计入车体位移的编码器样本。 */
+    if (chassis_move.core.has_tick_ms && (int32_t)(now - chassis_move.core.last_tick_ms) <= 0)
+    {
+        return odom;
+    }
+    EncoderSample samples[num];
+    for (unsigned i = 0; i < num; ++i)
+    {
+        const motor_t *m = wheel_drive[i].motor;
+        samples[i] = (EncoderSample){m->para.last_rx_tick, (uint16_t)m->para.p_int,
+                                     m->tmp.PMAX, m->tmp.VMAX};
+    }
+    EncoderStep step;
+    const bool continuous = WheelEncoder_Update(s, samples, now, &step);
+    const uint32_t age = now - s->common_ms;
+    if (!continuous || !enabled || !imu_ready || age > TRACK_FRESH_MS ||
+        step.elapsed_ms > TRACK_FRESH_MS)
+    {
+        reset_tracking();
+    }
+    if (!imu_ready) {chassis_move.common_yaw_valid = false;}
+    if (continuous && !step.elapsed_ms) {return odom;}
+    const float end = yaw - gyro * (float)age * 0.001f;
+    const bool integrate = continuous && chassis_move.common_yaw_valid && imu_ready;
+    odom.start_yaw_rad = chassis_move.common_yaw_rad;
+    odom.end_yaw_rad = end;
+    chassis_move.common_yaw_rad = end;
+    chassis_move.common_yaw_valid = imu_ready && s->initialized;
+    for (unsigned i = 0; i < num; ++i)
+    {
+        const float measured = step.delta_rad[i];
+        const float logical = wheel_drive[i].sign * measured;
+        if (integrate) {odom.wheel_mm[i] = logical * chassis_move.core.geometry.wheel_radius_mm[i];}
+        const float mrad = logical * 1000.0f + chassis_move.remainder_mrad[i];
+        const int32_t whole = (int32_t)lroundf(mrad);
+        chassis_move.angle_mrad[i] = (int32_t)((uint32_t)chassis_move.angle_mrad[i] + (uint32_t)whole);
+        chassis_move.remainder_mrad[i] = mrad - whole;
+        /* 静置小幅跳码仅冻结显示值，真实增量始终保留，慢动越出静置窗后追平。 */
+        if (chassis_move.rate_mradps[i] || now - chassis_move.motion_ms[i] < WHEEL_QUIET_MS)
+        {
+            chassis_move.reported_mrad[i] = chassis_move.angle_mrad[i];
+        }
+        if (chassis_move.tracking)
+        {
+            const float expected = chassis_move.reference_rad_s[i] * (float)step.elapsed_ms * 0.001f;
+            const float error = chassis_move.error_rad[i] + expected - measured;
+            chassis_move.error_rad[i] = fmaxf(-TRACK_MAX_ERROR_RAD, fminf(TRACK_MAX_ERROR_RAD, error));
+        }
+    }
+    return odom;
 }
 
 /* 架空时速度码会在零点周围抖动。仅在同一只轮的编码器持续静止时抑制
  * 低速噪声，保持对慢转、失能滑行与回弹的响应。用 CAN 时间，不以缓存续期。 */
 static float measured_wheel_rate(unsigned i, const motor_fbpara_t *fb)
 {
-    const int16_t delta = (int16_t)((uint16_t)fb->p_int - (uint16_t)chassis_move.encoder_anchor[i]);
+    const int32_t delta = WheelEncoder_Difference((uint16_t)fb->p_int,
+                                                 (uint16_t)chassis_move.encoder_anchor[i]);
     if (!chassis_move.sampled[i] || delta < -WHEEL_QUIET_COUNTS || delta > WHEEL_QUIET_COUNTS ||
         fabsf(fb->vel) > WHEEL_NOISE_RAD_S ||
         fb->last_rx_tick - chassis_move.sample_ms[i] > DM_MOTOR_OFFLINE_MS)
@@ -310,10 +377,9 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
         const bool confirmed = fb->state == DM_STATE_ENABLE && (!enabling || fb->after_enable);
         if (!confirmed) {*enabled = false;}
         const float vel = wheel_drive[i].sign * measured_wheel_rate(i, fb);
-        if (!enabling || confirmed)
-        {
-            sample_wheel(i, fb->last_rx_tick, vel);
-        }
+        chassis_move.sampled[i] = !enabling || confirmed;
+        chassis_move.sample_ms[i] = fb->last_rx_tick;
+        chassis_move.rate_mradps[i] = (int32_t)lroundf(vel * 1000.0f);
         wheels[i] = vel * chassis_move.core.geometry.wheel_radius_mm[i];
     }
     (void)now;
@@ -474,7 +540,7 @@ static void chassis_telemetry_report(uint32_t now)
         if (report_wheels)
         {
             const size_t wheel_len = ChassisProtocol_EncodeWheels(
-                now, core->last_cmd_seq, chassis_move.angle_mrad,
+                now, core->last_cmd_seq, chassis_move.reported_mrad,
                 chassis_move.rate_mradps, frame);
             ChassisCore_QueueFrame(core, frame, wheel_len);
         }
@@ -498,6 +564,9 @@ static void chassis_telemetry_report(uint32_t now)
 
 static void chassis_disable_wheels(uint32_t now)
 {
+    reset_tracking();
+    memset(chassis_move.reference_rad_s, 0, sizeof(chassis_move.reference_rad_s));
+    memset(chassis_move.correction_rad_s, 0, sizeof(chassis_move.correction_rad_s));
     for (unsigned i = 0; i < num; ++i)
     {
         motor[i].ctrl.vel_set = 0.0f;
@@ -521,34 +590,66 @@ static bool disable_timed_out(uint32_t now)
 
 /* Jetson 负责轨迹规划。这里在 500 Hz 发送拍上平滑串口阶跃，三轮共用
  * 增量系数以保留逆解方向。电机内部已经闭环，板上不再叠加速度积分器。 */
-static bool update_speed_targets(const ChassisCoreState *core, bool enabled)
+static bool update_speed_targets(const ChassisCoreState *core, bool enabled, uint32_t now)
 {
     const bool drive = enabled && core->mode == CHASSIS_MODE_ENABLE;
     float target[num];
     float max_delta = 0.0f;
     bool moving = false;
+    bool track = drive && chassis_move.encoder.initialized &&
+        now - chassis_move.encoder.common_ms <= TRACK_FRESH_MS;
     for (unsigned i = 0; i < num; ++i)
     {
         target[i] = drive ? wheel_drive[i].sign * core->cmd_wheel_mmps[i] /
             core->geometry.wheel_radius_mm[i] : 0.0f;
-        const float delta = target[i] - wheel_drive[i].motor->ctrl.vel_set;
+        const float prev = chassis_move.reference_rad_s[i];
+        const float delta = target[i] - prev;
         if (!isfinite(delta)) {return false;}
+        if (fabsf(target[i]) > TRACK_SPEED_RAD_S || fabsf(prev) > TRACK_SPEED_RAD_S) {track = false;}
+        if (target[i] * prev <= 0.0f) {chassis_move.error_rad[i] = 0.0f;}
         max_delta = fmaxf(max_delta, fabsf(delta));
         moving |= target[i] != 0.0f;
     }
     /* 零速、急停和未确认使能一拍清零。失能和故障另走直接关断路径。 */
     float alpha = 1.0f;
+    const float step = WHEEL_SLEW_RAD_S2 * CHASSIS_CTRL_PERIOD_MS * 0.001f;
     if (moving && max_delta > 0.001f)
     {
-        const float step = WHEEL_SLEW_RAD_S2 * CHASSIS_CTRL_PERIOD_MS * 0.001f;
         alpha = fminf(CHASSIS_CTRL_PERIOD_MS / (WHEEL_FILTER_MS + CHASSIS_CTRL_PERIOD_MS),
                       step / max_delta);
     }
+    if (!track || !moving) {reset_tracking();}
+    else {chassis_move.tracking = true;}
+    const bool yaw_braking = core->cmd_vx_mmps == 0.0f && core->cmd_vy_mmps == 0.0f &&
+        core->cmd_wz_mradps * core->gyro_z_mradps > 0.0f &&
+        fabsf(core->gyro_z_mradps) > fabsf(core->cmd_wz_mradps) + TRACK_YAW_MARGIN_MRAD_S;
     for (unsigned i = 0; i < num; ++i)
     {
         motor_t *m = wheel_drive[i].motor;
-        const float prev = m->ctrl.vel_set;
-        m->ctrl.vel_set = alpha == 1.0f ? target[i] : prev + alpha * (target[i] - prev);
+        const float prev = chassis_move.reference_rad_s[i];
+        const float base = alpha == 1.0f ? target[i] : prev + alpha * (target[i] - prev);
+        chassis_move.reference_rad_s[i] = base;
+        /* 串口给出速度轨迹。只比较平滑后基准的行程与实测位移，修正量不再积分。 */
+        float desired = base;
+        if (chassis_move.tracking && base * target[i] > 0.0f)
+        {
+            const float error = chassis_move.error_rad[i];
+            const float limit = TRACK_MAX_FRACTION * fabsf(base);
+            const float trim = TRACK_KP_PER_S * fmaxf(fabsf(error) - TRACK_DEADBAND_RAD, 0.0f);
+            /* 纯旋转超速时不能用轮角追赶抵消 IMU 的降速修正。 */
+            if (!yaw_braking || base * error < 0.0f) {desired += copysignf(fminf(trim, limit), error);}
+        }
+        const float speed_limit = core->wheel_limit_mmps[i] / core->geometry.wheel_radius_mm[i];
+        const float actual = m->ctrl.vel_set;
+        desired = fmaxf(-speed_limit, fminf(speed_limit, desired));
+        m->ctrl.vel_set = moving ? fmaxf(actual - step, fminf(actual + step, desired)) : 0.0f;
+        /* 反向/快速切换时，斜率限制留下的旧修正不能跨过基准零点。 */
+        if (m->ctrl.vel_set != desired)
+        {
+            chassis_move.reference_rad_s[i] = m->ctrl.vel_set;
+            chassis_move.error_rad[i] = 0.0f;
+        }
+        chassis_move.correction_rad_s[m - motor] = m->ctrl.vel_set - chassis_move.reference_rad_s[i];
     }
     return true;
 }
@@ -589,6 +690,7 @@ static void chassis_control_loop(uint32_t now, bool healthy, bool enabled)
         dm_motor_begin_enable();
         /* 失能查询与使能后的高速反馈跨越不同采样周期，首帧只建立积分起点。 */
         memset(chassis_move.sampled, 0, sizeof(chassis_move.sampled));
+        chassis_move.encoder.initialized = false;
         chassis_move.enable_ms = now;
         chassis_move.state = CHASSIS_DRV_ENABLING;
     }
@@ -596,7 +698,7 @@ static void chassis_control_loop(uint32_t now, bool healthy, bool enabled)
     {
         /* 三轮均已使能才给非零速度。急停时保持速度环主动制动。 */
         if (enabled) {chassis_move.state = CHASSIS_DRV_RUNNING;}
-        if (!update_speed_targets(core, enabled))
+        if (!update_speed_targets(core, enabled, now))
         {
             chassis_move.send_failed = true;
             chassis_disable_wheels(now);
@@ -652,8 +754,10 @@ void chassis_task_tick(uint32_t now)
         chassis_move.core.mode = CHASSIS_MODE_DISABLE;
     }
 
-    ChassisCore_TickWithHeading(&chassis_move.core, now, valid ? wheels : NULL,
-        imu_ready, (imu.yaw_rate_rad_s - heading->bias_rad_s) * 1000.0f, &heading->yaw_rad);
+    const float gyro = imu.yaw_rate_rad_s - heading->bias_rad_s;
+    const ChassisEncoderStep travel = measure_travel(now, enabled, imu_ready, heading->yaw_rad, gyro);
+    ChassisCore_TickWithEncoder(&chassis_move.core, now, valid ? wheels : NULL,
+        imu_ready, gyro * 1000.0f, &heading->yaw_rad, &travel);
     if (configured) {chassis_control_loop(now, healthy, enabled);}
     if (chassis_move.send_failed) {ChassisCore_SetMotorFault(&chassis_move.core, true);}
     if (chassis_move.state == CHASSIS_DRV_RUNNING &&

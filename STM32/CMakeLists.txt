@@ -37,6 +37,7 @@ set(USER_SOURCES
     Core/Devices/BMI088driver.c
     Core/Algorithm/quaternion_ins.c
     Core/Algorithm/heading_eskf.c
+    Core/Algorithm/wheel_encoder.c
     Core/Devices/dm_motor_drv.c
     Core/Control/dm_motor_ctrl.c
     Core/Control/chassis_core.c

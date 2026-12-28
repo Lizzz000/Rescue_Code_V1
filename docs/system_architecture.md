@@ -14,7 +14,7 @@
 
 每轮以滚动方向 α、有效半径 r 和等效旋臂 L 计算轮速 `(cos(α)·vx + sin(α)·vy + L·wz) / r`。名义轮心半径 115 mm、轮半径 35 mm，URDF 和仿真尺寸保持不变。实车固件暂用共同旋臂 100.4 mm，估算依据见[落地手推与手转记录](../Jetson/tools/chassis_calibration/README.md)。
 
-STM32 将三轮实测切向速度正解为车体速度，缺失反馈时清零上报速度并暂停平移积分。Jetson 从与车体遥测配对的 0x12 帧获取三轮实测速度和累计角，关节名依次为 `wheel_rear_joint`、`wheel_front_right_joint`、`wheel_front_left_joint`。Gazebo 物理模型采用同一顺序。轮速里程计含打滑误差，无法单独判断车辆相对地面的真实位移。
+STM32 将三轮实测切向速度正解为车体速度，用对齐后的编码器增量和 IMU 航向更新平移，缺失反馈时清零上报速度并暂停平移积分。Jetson 从与车体遥测配对的 0x12 帧获取三轮实测速度和累计角，关节名依次为 `wheel_rear_joint`、`wheel_front_right_joint`、`wheel_front_left_joint`。Gazebo 物理模型采用同一顺序。编码器里程计含打滑误差，无法单独判断车辆相对地面的真实位移。
 
 ### 底盘指令的生命周期
 

@@ -30,6 +30,14 @@ typedef struct ChassisGeometry
     float wheel_to_body[3][3];
 } ChassisGeometry;
 
+/* 三轮同一时间段的逻辑轮缘位移和 IMU 航向，等待新反馈时传全零步长。 */
+typedef struct
+{
+    float wheel_mm[3];
+    float start_yaw_rad;
+    float end_yaw_rad;
+} ChassisEncoderStep;
+
 typedef struct ChassisCoreState
 {
     SerialFrameParserC parser;
@@ -98,6 +106,9 @@ void ChassisCore_ZeroCommand(ChassisCoreState *st);
 void ChassisCore_TickWithHeading(
     ChassisCoreState *st, uint32_t now_ms,
     const float wheel_mmps_meas[3], bool imu_ready, float gyro_z_mradps, const float *yaw_rad);
+void ChassisCore_TickWithEncoder(
+    ChassisCoreState *st, uint32_t now_ms, const float wheel_mmps_meas[3],
+    bool imu_ready, float gyro_z_mradps, const float *yaw_rad, const ChassisEncoderStep *step);
 void ChassisCore_Tick1kHz(
     ChassisCoreState *st, uint32_t now_ms,
     const float wheel_mmps_meas[3], bool imu_ready, float gyro_z_mradps);

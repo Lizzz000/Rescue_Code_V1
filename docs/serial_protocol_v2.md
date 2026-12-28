@@ -23,7 +23,7 @@ C99 帧和协议定义见 [serial_frame.h](../STM32/Core/Communication/serial_fr
 
 `0x10` 状态位 `flags` 定义：`bit0 = ENABLED`、`bit1 = WATCHDOG_LATCHED`、`bit2 = IMU_READY`、`bit3 = MOTOR_FAULT`；IMU 就绪时 `gyro_z_mradps` 上报扣除启动零偏和静止期间估计的残余偏置后的竖直轴角速度。`yaw_mrad` 是融合后的相对航向。两者仅在生成遥测时取整，`wz_mradps` 仍为三轮正解角速度。
 
-轮序为后、右前、左前。C 板按新 CAN 反馈的时间间隔梯形积分轮速，避免假设位置寄存器回绕周期。反馈有效时先发 `0x12` 再发同时间戳的 `0x10`。Jetson 仅发布配对成功的 /joint_states，ChassisTelemetry.wheels_valid 标记本周期数据可用，command_seq 是收帧序号，不表示电机已到达目标。轮帧不单独续期。
+轮序为后、右前、左前。C 板按各轮读回的 `2 × PMAX` 周期解绕位置，将三轮对齐到共同 CAN 采样时刻。累计角来自实测位置增量，角速度来自电调速度反馈。静置抑噪时暂时保持显示轮角，恢复运动后追平。断档期间的位移不外推。反馈有效时先发 `0x12` 再发同时间戳的 `0x10`。Jetson 仅发布配对成功的 /joint_states，ChassisTelemetry.wheels_valid 标记本周期数据可用，command_seq 是收帧序号，不表示电机已到达目标。轮帧不单独续期。
 
 本次连接收到有效 `0x10` 后驱动才报告 `link_online`。串口断开、连续 250 ms 没有有效遥测、**`stamp_ms` 回退超过 50 ms 或倒退至零（正常 32 位回绕除外）**或 **`stamp_ms` 连续超过 250 ms 无递增（时间戳冻结）**时判定离线，清除在途夹爪事务和旧速度并发送 `Disable`，已急停时保持主动刹车。小幅乱序帧不刷新在线时间。重启后收到新周期递增帧才恢复。夹爪回执不延长在线时间，且活跃 `0x02` 事务期间忽略 `0x10` 中滞后的 `gripper_state`。IMU 未就绪时清除就绪标志，底盘停止使能并冻结航向，驱动暂停发布 IMU 消息。
 

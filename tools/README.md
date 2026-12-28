@@ -7,6 +7,9 @@
 | `tools/run_host_tests.py` | 宿主机全量自检：C99 协议测试、C++17 主机单测、OpenCV 场地测试、零遗留扫描与 Python 自检 |
 | `tools/protocol/serial_codec_cli.py` | 串口 v2 协议帧编解码与 Golden Hex Vectors 自检（`self-test`） |
 | `tools/protocol/motor_capture.py` | 只读记录 DAPLink 串口，离线将三轮原始反馈和同拍 IMU 解码为 CSV |
+| `tools/protocol/torque_zero.py` | 从连续失能静置段分别估计三台电调的转矩反馈零点与噪声 |
+| `tools/protocol/motor_report.py` | 离线比较带载轮角、速度积分和相对转矩，按各轮失能确认时刻计算回弹 |
+| `tools/protocol/test_wheel_encoder.c` | 编码器解绕、三轮异步对齐、失效重建与带航向的位移积分 |
 | `tools/protocol/mock_stm32_chassis.py` | 虚拟底盘串口模拟器（Linux/WSL2 pty 闭环；Windows 支持 `--self-test`） |
 | `tools/protocol/test_motor_loop.cpp` | Jetson 编解码、C 板控制拍、三轮运动学、纯自转修正与显式反转的 CAN 输出、达妙 CAN 配置重试与编码器回绕 |
 | `tools/protocol/test_dm_h3510_protocol.c` | DM-H3510 控制帧、寄存器读写回包匹配、双缓冲快照、计时回绕、溢出恢复和离线判定 |
@@ -36,9 +39,18 @@ ROS_DOMAIN_ID=174 python3 tools/protocol/test_estop_ros.py --no-gripper
 ```powershell
 python -B tools/protocol/motor_capture.py capture --port COM7 --seconds 15 --output D:/Codex/motors.bin
 python -B tools/protocol/motor_capture.py decode D:/Codex/motors.bin --output D:/Codex/motors.csv
+python -B tools/protocol/torque_zero.py D:/Codex/motors.bin --output D:/Codex/zero.json
 ```
 
 每个完整组生成三行。用 `segment`、`can_id` 分段，检查 `valid`、`fresh` 和 `dt_ms`。缺组、重启、量程变化和失效处不连续计算位置差。原码、转矩、速度设定和位置增量均保留电机方向，只有 `wheel_angle_rad` 与 `wheel_rate_rad_s` 使用逻辑轮方向。详见[诊断帧定义](../docs/serial_protocol_v2.md#4-三电机调试采集)。
+
+静置标定取三台电调均回报失能、目标与补偿为零、IMU 有效且静止的最长连续合格段。跳过最初 500 ms，至少保留 100 组新鲜反馈。查看 `median_code`、`mad_code` 和极差，若电调失能时始终返回同一码，无法据此判断带电噪声。读回的 TMAX 仅供换算，绝对转矩仍需独立力矩基准。
+
+已有带载记录时可离线运行以下命令。工具核对轮位和三项量程，保留原始反馈，同时输出按各轮静置中位码扣零的 `relative_mean_nm` 与 `relative_peak_nm`。每轮从实际回报失能起观察 200 ms，`complete=false` 表示窗口不全。纯静置记录没有使能到失能的转换，不能用于判定回弹。
+
+```powershell
+python -B tools/protocol/motor_report.py D:/Codex/loaded.bin --baseline D:/Codex/zero.json --output D:/Codex/loaded.json
+```
 
 ## 常用命令（仓库根目录）
 

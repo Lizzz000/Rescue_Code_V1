@@ -241,9 +241,10 @@ def main() -> int:
             '../STM32/Core/Algorithm/quaternion_ins.c',
             '../STM32/Core/Algorithm/heading_eskf.c',
         ]
-        for test in ('test_stm32_c99_protocol', 'test_heading'):
+        for test in ('test_stm32_c99_protocol', 'test_heading', 'test_wheel_encoder'):
             exe = tmp_dir / f'{test}.exe'
-            _run([*ins_command, f'../tools/protocol/{test}.c', '-o', str(exe), '-lm'], env)
+            _run([*ins_command, '../STM32/Core/Algorithm/wheel_encoder.c',
+                  f'../tools/protocol/{test}.c', '-o', str(exe), '-lm'], env)
             _run([str(exe)], env)
 
         # 2b. C99 DM-H3510 official motor driver & controller host test
@@ -283,7 +284,8 @@ def main() -> int:
         # Jetson 编解码器与 C 板生产代码互通，只有串口与 CAN 外设用桩替换。
         motor_objects = []
         for folder, name in (('Devices', 'dm_motor_drv'), ('Control', 'dm_motor_ctrl'),
-                             ('Control', 'chassis_core'), ('Task', 'chassis_task')):
+                             ('Control', 'chassis_core'), ('Algorithm', 'wheel_encoder'),
+                             ('Task', 'chassis_task')):
             obj = tmp_dir / f'{name}.o'
             _run([
                 gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',
@@ -308,6 +310,8 @@ def main() -> int:
         _run([str(motor_loop), str(capture)], env)
         _run([sys.executable, '-B', '../tools/protocol/test_motor_capture.py',
               '--fixture', str(capture)], env)
+        for test in ('test_motor_report', 'test_torque_zero'):
+            _run([sys.executable, '-B', f'../tools/protocol/{test}.py'], env)
 
         # 3. omni_control driver host tests
         mission_sources = [
