@@ -24,6 +24,8 @@ extern "C" {
 #define INS_MAX_RATE_RAD_S   8.0f
 #define INS_YAW_ERROR_RAD    0.08726646f /* 5° */
 #define INS_STALE_MS        5U
+#define INS_STILL_US        500000U
+#define INS_STILL_MEAN_RAD_S 0.003f
 
 typedef struct
 {
@@ -36,7 +38,20 @@ typedef struct
     float temp_c;
     bool ready;
     bool predicted;
+    bool still_valid;
+    uint32_t still_end_us;
+    float still_rate_rad_s; /* 完整静止窗口内大地垂直轴平均角速度 */
 } InsSample;
+
+typedef struct
+{
+    uint32_t elapsed_us;
+    float angle[3], energy[3], vertical_angle;
+    float accel_min[3], accel_max[3];
+    uint32_t end_us;
+    float rate_rad_s;
+    bool valid;
+} InsStillWindow;
 
 typedef struct
 {
@@ -61,6 +76,7 @@ typedef struct
     uint32_t last_ms;
     uint32_t time_us;
     InsYawGuard guard;
+    InsStillWindow still;
 
     float q[4];
     float err_int[3];

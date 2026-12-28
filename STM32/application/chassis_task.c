@@ -206,10 +206,24 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
 static WheelObservation wheel_observation(uint32_t now, bool healthy, const float wheels[num])
 {
     const ChassisCoreState *c = &chassis_move.core;
-    if (!healthy || chassis_move.state == CHASSIS_DRV_ENABLING ||
+    if (chassis_move.state == CHASSIS_DRV_ENABLING ||
         c->cmd_vx_mmps != 0.0f || c->cmd_vy_mmps != 0.0f || c->cmd_wz_mradps != 0.0f)
     {
         return WHEELS_UNCERTAIN;
+    }
+    /* 仅首轮配置全部超时才允许单板观测。任何电机应答或运行中掉线均不适用。 */
+    if (!healthy)
+    {
+        if (chassis_move.state != CHASSIS_DRV_FAILED || chassis_move.config_step != 1U ||
+            c->mode != CHASSIS_MODE_DISABLE) {return WHEELS_UNCERTAIN;}
+        for (unsigned i = 0; i < num; ++i)
+        {
+            if (!motor[i].tmp.pending_reg_cmd || motor[i].para.rx_cnt || motor[i].para.online)
+            {
+                return WHEELS_UNCERTAIN;
+            }
+        }
+        return WHEELS_ABSENT;
     }
     bool fresh = true;
     for (unsigned i = 0; i < num; ++i)

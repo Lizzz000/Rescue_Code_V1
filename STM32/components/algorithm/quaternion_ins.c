@@ -142,6 +142,59 @@ bool InsYawGuard_Update(InsYawGuard *guard, InsSample *sample, float dt_s)
     return true;
 }
 
+static void discard_window(InsStillWindow *w)
+{
+    w->elapsed_us = 0U;
+    w->valid = false;
+}
+
+/* 在 DRDY 端检查每一拍，控制环即使跳过某帧，也不能漏掉该帧的冲击。
+ * 时间加权的三轴均值排除慢转，均方值排除振动。仅在完整窗口结束后发布。 */
+static void still_sample(InsStillWindow *w, InsSample *out, uint32_t us,
+                         const float gyro[3], const float a[3])
+{
+    const float dt = us * 1.0e-6f;
+    if (!w->elapsed_us)
+    {
+        w->vertical_angle = 0.0f;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            w->angle[i] = w->energy[i] = 0.0f;
+            w->accel_min[i] = w->accel_max[i] = a[i];
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        if (a[i] < w->accel_min[i]) {w->accel_min[i] = a[i];}
+        if (a[i] > w->accel_max[i]) {w->accel_max[i] = a[i];}
+        if (fabsf(gyro[i]) > 0.035f || w->accel_max[i] - w->accel_min[i] > 0.45f)
+        {
+            discard_window(w);
+            return;
+        }
+        w->angle[i] += gyro[i] * dt;
+        w->energy[i] += gyro[i] * gyro[i] * dt;
+    }
+    w->vertical_angle += out->yaw_rate_rad_s * dt;
+    w->elapsed_us += us;
+    if (w->elapsed_us >= INS_STILL_US)
+    {
+        const float duration = w->elapsed_us * 1.0e-6f;
+        w->valid = true;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            if (fabsf(w->angle[i]) > INS_STILL_MEAN_RAD_S * duration ||
+                w->energy[i] > 0.009f * 0.009f * duration) {w->valid = false;}
+        }
+        w->rate_rad_s = w->vertical_angle / duration;
+        w->end_us = out->time_us;
+        w->elapsed_us = 0U;
+    }
+    out->still_valid = w->valid;
+    out->still_rate_rad_s = w->rate_rad_s;
+    out->still_end_us = w->end_us;
+}
+
 InsSample QuaternionINS_Update(
     QuaternionInsState *ins,
     uint32_t now_ms,
@@ -157,7 +210,7 @@ InsSample QuaternionINS_Update(
 
     if (!ins || !gyro_burst || gyro_burst[1] != BMI088_GYRO_CHIP_ID_VALUE)
     {
-        if (ins) {ins->calibration.count = 0U;}
+        if (ins) {ins->calibration.count = 0U; discard_window(&ins->still);}
         return out;
     }
 
@@ -166,6 +219,7 @@ InsSample QuaternionINS_Update(
     if (ins->guard.fault || !valid_dt(dt_s) ||
         (gap_ms >= INS_STALE_MS && (ins->calibration.count || ins->converged)))
     {
+        discard_window(&ins->still);
         ins->calibration.count = 0U;
         return out;
     }
@@ -211,10 +265,12 @@ InsSample QuaternionINS_Update(
 
     if (!isfinite(earth_wz_radps) || fabsf(earth_wz_radps) > INS_MAX_RATE_RAD_S)
     {
+        discard_window(&ins->still);
         return out; /* 超量程样本不能先污染四元数 */
     }
 
     float cx = gx, cy = gy, cz = gz;
+    bool gravity_ok = false;
     if (has_accel)
     {
         const float alpha = dt_s / (INS_ACCEL_LPF_TAU_S + dt_s);
@@ -237,6 +293,7 @@ InsSample QuaternionINS_Update(
             ins->accel_lpf[1] * ins->accel_lpf[1] +
             ins->accel_lpf[2] * ins->accel_lpf[2]);
         const float g_dev = fabsf(anorm - INS_GRAVITY_MPS2);
+        gravity_ok = g_dev <= INS_GRAVITY_TOL_MPS2;
         if (anorm > 1.0f && g_dev < INS_ACCEL_GATE_MPS2)
         {
             const float gain_scale = 1.0f - g_dev / INS_ACCEL_GATE_MPS2;
@@ -292,9 +349,16 @@ InsSample QuaternionINS_Update(
     out.pitch_rad = asinf(fmaxf(-1.0f, fminf(1.0f, sinp)));
     out.roll_rad = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2));
 
-    ins->time_us += (uint32_t)(dt_s * 1.0e6f + 0.5f);
+    const uint32_t us = (uint32_t)(dt_s * 1.0e6f + 0.5f);
+    ins->time_us += us;
     out.time_us = ins->time_us;
     out.yaw_rate_rad_s = earth_wz_radps;
     out.ready = InsYawGuard_Update(&ins->guard, &out, dt_s);
+    if (out.ready && !out.predicted && gravity_ok && temp_c >= -40.0f && temp_c <= 85.0f)
+    {
+        const float gyro[3] = {gx, gy, gz};
+        still_sample(&ins->still, &out, us, gyro, ins->accel_lpf);
+    }
+    else {discard_window(&ins->still);}
     return out;
 }

@@ -213,8 +213,77 @@ static void eskf_yaw_observation(void)
     assert(f.bias_rad_s == 0.0f);
 }
 
+static void standalone(void)
+{
+    QuaternionInsState ins;
+    QuaternionINS_Init(&ins);
+    HeadingEskf f = {0};
+    uint32_t t = 0;
+    for (unsigned i = 0; i < INS_BIAS_SAMPLES; ++i) {sample(&ins, ++t, 0, 9.81f);}
+    /* 交替噪声中混入超过旧单点门限的尖峰，均值仍为 4 LSB。 */
+    for (unsigned i = 0; i < 6000; ++i)
+    {
+        const int noise = i % 50 < 2 ? 48 : 14;
+        InsSample s = sample(&ins, ++t, 4 + (i % 2 ? noise : -noise), 9.81f);
+        assert(HeadingEskf_Update(&f, &s, WHEELS_ABSENT));
+        check_covariance(&f);
+    }
+    assert(f.standalone_updates == 11);
+    assert(fabsf(f.bias_rad_s - 4 * BMI088_GYRO_500_SEN) < 0.00002f);
+    assert(fabsf(f.yaw_rad) < 0.001f && f.slope_rad_s_c == 0.0f);
+    const float yaw = f.yaw_rad;
+    for (unsigned i = 0; i < 3000; ++i)
+    {
+        InsSample s = sample(&ins, ++t, 24, 9.81f);
+        assert(HeadingEskf_Update(&f, &s, WHEELS_ABSENT));
+    }
+    assert(f.standalone_updates == 11 && f.yaw_rad - yaw > 0.015f);
+    uint8_t g[9] = {0, BMI088_GYRO_CHIP_ID_VALUE}, a[8] = {0};
+    put_i16(a + 6, (int16_t)lroundf(9.81f / BMI088_ACCEL_6G_SEN));
+    for (unsigned i = 0; i < 3000; ++i)
+    {
+        put_i16(g + 3, i < 1000 ? (i % 2 ? 50 : -50) : 0);
+        put_i16(a + 2, i >= 1000 && i < 2000 && i % 100 < 50 ? 500 : 0);
+        InsSample s = QuaternionINS_Update(&ins, ++t, 0.001f, g, a, i < 2000 ? 25 : NAN);
+        assert(s.ready && !s.still_valid);
+    }
+}
+
+static void thermal_ramp(void)
+{
+    HeadingEskf f = {0};
+    InsSample s = {.ready = true, .temp_c = 25};
+    for (unsigned i = 0; i <= 40000; ++i)
+    {
+        s.time_us = i * 1000U;
+        s.temp_c = 25.0f + i * 0.0002f;
+        s.yaw_rate_rad_s = (s.temp_c - 25.0f) * 0.00015f;
+        s.yaw_rad += s.yaw_rate_rad_s * 0.001f;
+        s.still_valid = i > 0 && i % 500 == 0;
+        s.still_end_us = s.time_us;
+        s.still_rate_rad_s = s.yaw_rate_rad_s - 0.0000075f;
+        assert(HeadingEskf_Update(&f, &s, WHEELS_ABSENT));
+        if (i <= 10000) {assert(f.slope_rad_s_c == 0.0f);}
+    }
+    assert(fabsf(f.slope_rad_s_c - 0.00015f) < 0.00002f);
+    const float bias = f.bias_rad_s, slope = f.slope_rad_s_c;
+    s.still_valid = false;
+    for (unsigned i = 0; i < 5000; ++i)
+    {
+        s.temp_c += 0.0002f;
+        s.time_us += 1000;
+        s.yaw_rate_rad_s = 0.1f;
+        s.yaw_rad += 0.0001f;
+        assert(HeadingEskf_Update(&f, &s, WHEELS_ABSENT));
+    }
+    assert(f.slope_rad_s_c == slope && fabsf(f.bias_rad_s - bias - slope) < 0.00001f);
+    assert(f.yaw_rad > 0.48f);
+}
+
 int main(void)
 {
+    standalone();
+    thermal_ramp();
     calibration();
     slow_rotation();
     yaw_guard();

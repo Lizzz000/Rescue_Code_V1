@@ -273,6 +273,25 @@ void testLimitsAndStall()
   assert(telemetry.motor_fault && !telemetry.stm32_enabled);
 }
 
+void testStandaloneHeading()
+{
+  for (bool one_reply : {false, true}) {
+    chassis_task_init();
+    now = 0;
+    telemetry = {};
+    tick();
+    assert(can_tx.size() == 3);
+    if (one_reply) {
+      auto response = can_tx.front();
+      dm_motor_rx_frame(&motor[0], response.data, 8, now);
+    }
+    gyro = 2.0f;
+    while (now < 3000) {tick();}
+    assert(telemetry.imu_ready && telemetry.motor_fault && !telemetry.stm32_enabled);
+    assert(std::abs(telemetry.gyro_z_rad_s - (one_reply ? 0.002 : 0.0)) < 1e-6);
+  }
+}
+
 void testHeadingFeedback()
 {
   // 架空静置，模拟 4 mrad/s 温漂。只有持续更新的三轮零速反馈允许学习。
@@ -457,6 +476,9 @@ extern "C" bool BMI088_ins_read(uint32_t ms, InsSample *out)
   out->time_us = ms * 1000U;
   out->ready = imu_valid;
   out->yaw_rate_rad_s = imu_valid ? gyro * 0.001f : 0.0f;
+  out->still_valid = ms % 500 == 0;
+  out->still_end_us = out->time_us;
+  out->still_rate_rad_s = out->yaw_rate_rad_s;
   imu_yaw = std::remainder(imu_yaw + out->yaw_rate_rad_s * 0.001f, 6.28318530718f);
   out->yaw_rad = imu_yaw;
   return imu_valid;
@@ -508,6 +530,7 @@ extern "C" uint8_t canx_receive(hcan_t *, uint16_t *, uint8_t *) {return 0;}
 
 int main()
 {
+  testStandaloneHeading();
   runLoaded();
   testFaults();
   testReenableRequiresNewFeedback();
