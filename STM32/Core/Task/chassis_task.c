@@ -25,7 +25,7 @@
 #define CHASSIS_AUX_PERIOD_MS  100U
 #define CAN_BUSY_LIMIT_MS      250U
 #define DISABLE_RETRY_MS       50U
-#define STOP_RATE_RAD_S        0.12f /* 仅供陀螺零偏观测，不改变上报轮速 */
+#define STOP_RATE_RAD_S        0.06f /* 仅供陀螺零偏观测，不改变上报轮速 */
 
 /* 大疆 C 板 RGB 状态指示色 (0xAARRGGBB) */
 #define LED_COLOR_IMU_WAIT     0x800000FFU /* 蓝：等待 BMI088 静止零偏 */

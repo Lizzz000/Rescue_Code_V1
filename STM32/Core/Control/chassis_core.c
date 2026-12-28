@@ -155,6 +155,7 @@ float ChassisCore_DesaturateWheels(const ChassisCoreState *st, float wheel_mmps[
 static void reset_yaw_feedback(ChassisCoreState *st)
 {
     st->yaw_rate_filtered_mradps = 0.0f;
+    st->yaw_rate_reduction_mradps = 0.0f;
     st->yaw_rate_filter_valid = false;
 }
 
@@ -248,9 +249,13 @@ void ChassisCore_ForwardKinematics(
     }
 }
 
-/* 仅削减沿参考方向的超速。保留原始指令，斜坡起点取上一拍实际限幅后的角速度。 */
+/* 只对同向超速的削减量限步，保留上位机规划的角速度曲线。 */
 static float apply_yaw_rate_feedback(ChassisCoreState *st, float dt_s)
 {
+    if (st->applied_wz_mradps * st->cmd_wz_mradps < 0.0f)
+    {
+        st->yaw_rate_reduction_mradps = 0.0f;
+    }
     if (!st->yaw_rate_filter_valid)
     {
         st->yaw_rate_filtered_mradps = st->gyro_z_mradps;
@@ -267,11 +272,13 @@ static float apply_yaw_rate_feedback(ChassisCoreState *st, float dt_s)
     const float excess = direction * st->yaw_rate_filtered_mradps - requested - CHASSIS_YAW_RATE_DEADBAND_MRAD_S;
     const float limit = fminf(CHASSIS_YAW_RATE_MAX_REDUCTION_MRAD_S,
                              CHASSIS_YAW_RATE_MAX_REDUCTION_RATIO * requested);
-    const float reduction = fminf(limit, CHASSIS_YAW_RATE_FEEDBACK_KP * fmaxf(excess, 0.0f));
-    const float previous = direction * st->applied_wz_mradps;
+    const float target_reduction = fminf(limit, CHASSIS_YAW_RATE_FEEDBACK_KP * fmaxf(excess, 0.0f));
     const float step = CHASSIS_YAW_ACCEL_MRAD_S2 * dt_s;
-    const float applied = previous + fmaxf(-step, fminf(step, requested - reduction - previous));
-    return direction * fmaxf(0.0f, fminf(requested, applied));
+    const float previous = st->yaw_rate_reduction_mradps;
+    float reduction = previous + fmaxf(-step, fminf(step, target_reduction - previous));
+    reduction = fmaxf(0.0f, fminf(limit, reduction));
+    st->yaw_rate_reduction_mradps = reduction;
+    return direction * fmaxf(0.0f, requested - reduction);
 }
 
 static void ChassisCore_UpdateWheelCommand(ChassisCoreState *st, float dt_s)
@@ -682,7 +689,7 @@ void ChassisCore_TickWithEncoder(
         else if (diff > 50)
         {
             dt_s = 0.001f;
-            /* 里程计不补算丢失区间。偏航斜坡和滤波仅推进 50 ms。 */
+            /* 里程计不补算丢失区间。超速削减量和滤波仅推进 50 ms。 */
             control_dt_s = CHASSIS_CONTROL_MAX_STEP_S;
             st->last_tick_ms = now_ms;
         }

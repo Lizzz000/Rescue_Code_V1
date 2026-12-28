@@ -284,9 +284,22 @@ static void eskf_gates(void)
     assert(!HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
     s.yaw_rate_rad_s = 0.0f;
     assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
-    f.p_yb = 1.0f; /* 模拟非法协方差，禁止继续输出 */
-    s.time_us += 1000U;
-    assert(!HeadingEskf_Update(&f, &s, WHEELS_WAITING) && f.fault);
+
+    HeadingEskf bad[] = {f, f, f};
+    bad[0].p_yb = 1.0f; /* 非半正定 */
+    bad[1].p_yy = -1.0f;
+    bad[2].p_bb = NAN;
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+    {
+        s.time_us = f.last_us + 1000U;
+        assert(!HeadingEskf_Update(&bad[i], &s, WHEELS_WAITING) && bad[i].fault);
+        /* 即使协方差已恢复正常，内部数值故障也必须保持锁存。 */
+        bad[i].p_yy = f.p_yy;
+        bad[i].p_yb = f.p_yb;
+        bad[i].p_bb = f.p_bb;
+        s.time_us += 1000U;
+        assert(!HeadingEskf_Update(&bad[i], &s, WHEELS_STOPPED) && bad[i].fault);
+    }
 }
 
 static void eskf_yaw_observation(void)
@@ -307,6 +320,55 @@ static void eskf_yaw_observation(void)
     assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
     assert(f.yaw_rad > 0.004f && f.yaw_rad < 0.006f);
     assert(f.bias_rad_s == 0.0f);
+}
+
+static void eskf_yaw_jump_recovery(void)
+{
+    HeadingEskf f = {0};
+    InsSample s = {.ready = true, .yaw_rate_rad_s = 0.004f};
+    /* 先完成一次静止零偏更新，在下一次均值窗口中注入一次异常观测。 */
+    for (unsigned ms = 0; ms < 500; ++ms)
+    {
+        s.time_us = ms * 1000U;
+        s.yaw_rad = 0.5f + ms * 0.000004f;
+        assert(HeadingEskf_Update(&f, &s, ms % 10 == 1 ? WHEELS_STOPPED : WHEELS_WAITING));
+    }
+    assert(f.tracking && f.bias_rad_s > 0.0f && f.quiet_us && f.average_us);
+    assert(f.angle_sum_rad > 0.0f && f.stop_mean_square > 0.0f);
+    const float yaw = f.yaw_rad, bias = f.bias_rad_s;
+    s.time_us += 1000U;
+    s.yaw_rate_rad_s = bias; /* 净角速度为零，异常前后的航向应相同。 */
+    s.yaw_rad += 0.1f; /* 约 5.73°，恰逢 10 ms 观测时刻 */
+    HeadingEskf corrupt = f;
+    corrupt.p_bb = NAN; /* 异常观测不能掩盖同一拍的协方差损坏。 */
+    assert(!HeadingEskf_Update(&corrupt, &s, WHEELS_STOPPED) && corrupt.fault);
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+    assert(!f.fault && !f.tracking && f.initialized);
+    assert(!f.quiet_us && !f.average_us && f.angle_sum_rad == 0.0f && f.stop_mean_square == 0.0f);
+    assert(f.yaw_rad == yaw && f.bias_rad_s == bias);
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_WAITING)); /* 重读同一异常快照 */
+    assert(!f.tracking && !f.fault && f.yaw_rad == yaw);
+
+    s.time_us += 1000U;
+    s.yaw_rad = yaw - 0.03f;
+    s.predicted = true;
+    assert(!HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+    assert(!f.tracking && !f.fault && f.yaw_rad == yaw);
+    s.time_us += 1000U;
+    s.predicted = false;
+    assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+    assert(f.tracking && !f.fault && f.yaw_rad == yaw && f.bias_rad_s == bias);
+    assert(fabsf(f.ins_offset_rad + 0.03f) < 1e-6f);
+
+    /* 新基准下的小正残差必须在下一次航向观测中得到融合。 */
+    s.yaw_rad += 0.01f;
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        s.time_us += 1000U;
+        assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    }
+    assert(f.last_observation_us == s.time_us && f.yaw_rad > yaw && f.yaw_rad < yaw + 0.01f);
+    check_covariance(&f);
 }
 
 static void ins_without_wheel_feedback(void)
@@ -387,6 +449,7 @@ int main(void)
     eskf_wheel_noise();
     eskf_gates();
     eskf_yaw_observation();
+    eskf_yaw_jump_recovery();
     puts("test_heading PASSED");
     return 0;
 }

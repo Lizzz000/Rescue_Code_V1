@@ -60,6 +60,7 @@ typedef struct ChassisCoreState
     float applied_vy_mmps;
     float applied_wz_mradps;
     float yaw_rate_filtered_mradps;
+    float yaw_rate_reduction_mradps;
     bool yaw_rate_filter_valid;
     float meas_vx_mmps;
     float meas_vy_mmps;

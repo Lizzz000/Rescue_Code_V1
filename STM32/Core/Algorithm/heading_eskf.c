@@ -48,12 +48,17 @@ static void predict(HeadingEskf *f, float rate, float dt)
     f->p_bb += db;
 }
 
+static float heading_residual(const HeadingEskf *f, const InsSample *imu)
+{
+    return wrap(imu->yaw_rad - f->ins_offset_rad - f->yaw_rad);
+}
+
 /* 六轴 INS 与预测共用陀螺。对齐已扣除的偏置积分，限制观测增益 Kb=0，
  * 避免用同源的相对航向校准零偏。预测替代值不参与观测更新。 */
 static bool observe_heading(HeadingEskf *f, const InsSample *imu)
 {
     if (imu->predicted || imu->time_us - f->last_observation_us < OBSERVE_US) {return true;}
-    const float residual = wrap(imu->yaw_rad - f->ins_offset_rad - f->yaw_rad);
+    const float residual = heading_residual(f, imu);
     if (fabsf(residual) > INS_YAW_ERROR_RAD) {return false;}
     const float k = f->p_yy / (f->p_yy + INS_YAW_VARIANCE);
     f->yaw_rad = wrap(f->yaw_rad + k * residual);
@@ -145,6 +150,11 @@ bool HeadingEskf_Update(HeadingEskf *f, const InsSample *imu, WheelObservation w
             f->p_bb = ZERO_RATE_VARIANCE;
             f->initialized = true;
         }
+        else if (imu->time_us == f->last_us && fabsf(heading_residual(f, imu)) > INS_YAW_ERROR_RAD)
+        {
+            /* 主循环可能重读刚被拒绝的快照，不能用它重建基准。 */
+            return false;
+        }
         /* 丢采后仅重建相对航向基准，不补算缺失区间。 */
         f->ins_offset_rad = wrap(imu->yaw_rad - f->yaw_rad);
         f->last_us = f->last_observation_us = imu->time_us;
@@ -175,11 +185,13 @@ bool HeadingEskf_Update(HeadingEskf *f, const InsSample *imu, WheelObservation w
         predict(f, imu->yaw_rate_rad_s, us * 1.0e-6f);
         if (!observe_heading(f, imu))
         {
-            f->fault = true;
-            return false;
+            /* 丢弃异常观测，保留预测航向，等有效实测样本重新对齐。 */
+            cancel_stop(f);
+            f->tracking = false;
         }
-        observe_stop(f, imu, wheels, us);
+        else {observe_stop(f, imu, wheels, us);}
     }
+    /* 残差越界只打断跟踪，同拍的数值故障仍须锁存。 */
     f->fault = !consistent(f);
-    return !f->fault;
+    return f->tracking && !f->fault;
 }

@@ -306,26 +306,34 @@ void testNoEncoderControlOrVelocityFilter()
 
 void testSpinFeedback()
 {
+  const auto checkSpin = [](double wz) {
+    const double v = -wz * arm_ratio;
+    checkMit({v, v, v});
+  };
   for (int dir : {1, -1}) {
     for (int measured : {0, 160, 183, 210, 750}) {
       boot();
       gyro = static_cast<float>(dir * measured);
       command(ChassisMode::Enable, 0, 0, dir * .16);
+      checkSpecial(0xfc);
+      const double limit = measured == 750 ? .064 : (measured == 210 ? .0225 : 0);
       for (int i = 0; i < 15; ++i) {
         advance();
-        const double rate = -dir * motor[0].ctrl.vel_set / arm_ratio;
-        assert(rate >= 0 && rate <= .16001);
-        if (i == 0) {assert(std::abs(rate - .0176) < 1e-5);}
-        checkMit({-dir * rate * arm_ratio, -dir * rate * arm_ratio, -dir * rate * arm_ratio});
+        // 使能拍已计算一次反馈，随后每 10 个控制拍发一组三轮 MIT 帧。
+        const double reduction = std::min(limit, .0016 * (1 + (i + 1) * 10));
+        checkSpin(dir * (.16 - reduction));
       }
-      const double rate = (measured > 210 ? .096 : (measured == 210 ? .1375 : .16));
-      const double v = -dir * rate * arm_ratio;
-      checkMit({v, v, v});
       gyro = 0;
+      if (measured == 210) {
+        advance();
+        checkSpin(dir * (.16 - .0065));  // 10 ms 释放 0.016 rad/s
+        advance();
+        checkSpin(dir * .16);
+      }
+      // 即使旧方向仍有 40% 的削减量，换向后的第一批也应直接跟随新指令。
       rx = ChassisProtocol::encodeVelocity({52, ChassisMode::Enable, 0, 0, -dir * .16});
       advance();
-      const double reversed = dir * motor[0].ctrl.vel_set / arm_ratio;
-      assert(reversed > 0 && reversed <= .01601);
+      checkSpin(-dir * .16);
     }
   }
 }
@@ -562,19 +570,38 @@ void testImuLoss()
   assert(!telemetry.imu_ready && !telemetry.stm32_enabled);
 }
 
+void testHeadingOutlierStop()
+{
+  boot();
+  command(ChassisMode::Enable, 0, 0, .16);
+  advance();
+  assert(telemetry.stm32_enabled && telemetry.imu_ready);
+  const auto before = telemetry.yaw_rad;
+  imu_yaw += .2f;
+  advance();  // 下一次 ESKF 航向观测
+  checkSpecial(0xfd);
+  assert(!telemetry.imu_ready && !telemetry.stm32_enabled);
+  advance({}, DM_STATE_DISABLE);
+  assert(telemetry.imu_ready && !telemetry.stm32_enabled && telemetry.yaw_rad == before);
+  for (int i = 0; i < 3; ++i) {checkPoll(i);}
+  command(ChassisMode::Enable, 0, 0, -.16);
+  checkSpecial(0xfc);
+}
+
 void testHeadingFeedback()
 {
-  // 架空静置，模拟 4 mrad/s 温漂。只有持续更新的三轮零速反馈允许学习。
-  boot();
-  gyro = 4.0f;
-  for (int i = 0; i < 3000; ++i) {
-    if (i % 10 == 0) {
-      for (int m = 0; m < 3; ++m) {feedback(m, DM_STATE_DISABLE, 0.0);}
+  // VMAX = 40 时，紧邻 0.06 rad/s 的两档反馈为 0.04884 和 0.06838 rad/s。
+  for (double speed : {0., .049, -.049, .068, -.068}) {
+    boot();
+    gyro = 4.0f;
+    for (int i = 0; i < 300; ++i) {advance({0, speed, 0}, DM_STATE_DISABLE);}
+    assert(telemetry.imu_ready && !telemetry.motor_fault);
+    if (std::abs(speed) < .06) {
+      assert(telemetry.gyro_z_rad_s == 0.0 && std::abs(telemetry.yaw_rad) < 0.005);
+    } else {
+      assert(std::abs(telemetry.gyro_z_rad_s - .004) < 1e-6);
     }
-    tick();
   }
-  assert(telemetry.imu_ready && !telemetry.motor_fault);
-  assert(telemetry.gyro_z_rad_s == 0.0 && std::abs(telemetry.yaw_rad) < 0.005);
 
   // 非零速度指令下，电机堵转时的零速码不能当成静止标定依据。
   boot();
@@ -896,6 +923,7 @@ int main(int argc, char **argv)
   testFaults();
   testSerial();
   testImuLoss();
+  testHeadingOutlierStop();
   testHeadingFeedback();
   testSessionMotorFaultAndCanPollFailure();
   testMotorDiagnostics(argc > 1 ? argv[1] : nullptr);
