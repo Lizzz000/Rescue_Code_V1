@@ -13,7 +13,6 @@ extern "C" {
 #include "bsp_adc.h"
 #include "bsp_led.h"
 #include "bsp_usart.h"
-#include "detect_task.h"
 #include "dm_motor_ctrl.h"
 }
 
@@ -43,10 +42,13 @@ uint32_t last_led_color = 0U;
 unsigned imu_reads, led_updates;
 std::optional<WheelFeedback> wheels;
 bool lost, busy, fail_can, pending;
+bool inject_old_enable;
+Frame can_rx;
 
 void tick()
 {
   can_tx.clear();
+  dm_motor_process_rx();
   chassis_task_tick(++now);
   assert(can_tx.size() <= 3);
 }
@@ -259,7 +261,6 @@ void runLoaded()
   assert(telemetry.stm32_enabled && !telemetry.motor_fault && telemetry.imu_ready);
   assert(telemetry.stamp_ms == first_poll_ms + 110 && telemetry.gyro_z_rad_s == 1.5);
   assert(std::abs(telemetry.battery_v - 24.6) < 0.01);
-  assert(!toe_is_error(CHASSIS_MOTOR1_TOE) && !toe_is_error(BOARD_GYRO_TOE));
   assert(last_led_color == 0x8000FF00U);
   assert(std::abs(telemetry.vx_mps - 0.24) < 0.004);
   assert(std::abs(telemetry.vy_mps + 0.12) < 0.004);
@@ -270,6 +271,8 @@ void runLoaded()
 
   assert(wheels && wheels->stamp_ms == telemetry.stamp_ms && wheels->command_seq == 1);
   for (unsigned i = 0; i < 3; ++i) {
+    const auto & fb = motor[i].para;
+    assert(fb.online && fb.state == DM_STATE_ENABLE && now - fb.last_rx_tick == 1U);
     assert(std::abs(wheels->rate_rad_s[i] - expected[i] * 0.8) < 0.07);
     assert(std::abs(wheels->angle_rad[i] - wheels->rate_rad_s[i] * elapsed_s) < 0.02);
   }
@@ -368,13 +371,16 @@ void testReenableRequiresNewFeedback(bool brake_first)
   command(ChassisMode::Disable);
   checkSpecial(0xfd);
   // 失能回包丢失。前次使能状态仍在 30 ms 在线窗口内。
+  // 模拟在切换 CAN 接收槽之后、本次 0xFC 发出之前收到第三轮的旧使能回包。
+  inject_old_enable = brake_first;
   command(ChassisMode::Enable, 0.4);
   checkSpecial(0xfc);
   for (int i = 0; i < 2; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
   tick();
   tick();
   checkSpeed({0, 0, 0});
-  feedback(2, DM_STATE_ENABLE, 0);
+  if (brake_first) {can1_rx_callback(now);}
+  else {feedback(2, DM_STATE_ENABLE, 0);}
   tick();
   tick();
   checkSpeed({0, 0.30, -0.30});
@@ -760,8 +766,9 @@ extern "C" uint16_t bsp_adc_read_battery_mv(void) {return battery_mv_stub;}
 extern "C" void bsp_led_init(void) {last_led_color = 0U; led_updates = 0;}
 extern "C" void aRGB_led_show(uint32_t aRGB) {last_led_color = aRGB; ++led_updates;}
 extern "C" void BMI088_gyro_init(void) {gyro = 0; imu_yaw = 0; imu_valid = true; imu_reads = 0;}
-extern "C" bool BMI088_ins_read(uint32_t ms, InsSample *out)
+extern "C" bool BMI088_ins_read(InsSample *out)
 {
+  const uint32_t ms = now;
   ++imu_reads;
   *out = {};
   out->stamp_ms = ms;
@@ -778,6 +785,11 @@ extern "C" bool BMI088_ins_read(uint32_t ms, InsSample *out)
 
 extern "C" size_t bsp_usart_read(uint8_t *dst, size_t size)
 {
+  if (inject_old_enable) {
+    inject_old_enable = false;
+    can_rx = {0x13, 8, {0x13, 128, 0, 128, 0, 0, 32, 35}};
+    can1_rx_callback(now);
+  }
   if (lost) {lost = false; return BSP_USART_RX_LOST;}
   assert(rx.size() <= size);
   auto len = rx.size();
@@ -818,7 +830,12 @@ extern "C" uint8_t bsp_can_abort_pending()
   return value;
 }
 
-extern "C" uint8_t canx_receive(hcan_t *, uint16_t *, uint8_t *) {return 0;}
+extern "C" uint8_t canx_receive(hcan_t *, uint16_t *id, uint8_t *data)
+{
+  *id = can_rx.id;
+  std::memcpy(data, can_rx.data, can_rx.len);
+  return static_cast<uint8_t>(can_rx.len);
+}
 
 int main()
 {

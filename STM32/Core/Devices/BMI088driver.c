@@ -9,9 +9,9 @@
 #define ACC_CALIBRATION (BMI088_ACC_CONF_MUST_SET | BMI088_ACC_200_HZ) /* OSR4 */
 #define ACC_RUNTIME (BMI088_ACC_CONF_MUST_SET | BMI088_ACC_NORMAL | BMI088_ACC_800_HZ)
 
-/* EXTI 优先级低于 TIM3。写完另一槽后再切换，控制中断可随时抢占。 */
-static volatile InsSample samples[2];
-static volatile unsigned active;
+/* EXTI 是唯一写者。奇数表示写入中，两个相同偶数之间的快照才可用。 */
+static volatile InsSample latest_sample;
+static volatile uint32_t sample_seq;
 static QuaternionInsState ins_state;
 static GyroTempCtrl temp_ctrl;
 static uint32_t ins_dwt_cnt;
@@ -144,6 +144,8 @@ void BMI088_gyro_init(void)
     bsp_imu_pwm_init();
     imu_pwm_set(0U);
     QuaternionINS_Init(&ins_state);
+    latest_sample = (InsSample){0};
+    sample_seq = 0U;
     temp_ctrl.iout = 0.0f;
     temp_div = 0U;
     last_temp_c = NAN;
@@ -198,7 +200,6 @@ void EXTI9_5_IRQHandler(void)
     if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_5) == 0U) {return;}
     __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_5);
 
-    const unsigned next = active ^ 1U;
     const uint32_t stamp = HAL_GetTick();
     const float dt_s = DWT_GetDeltaT(&ins_dwt_cnt);
 
@@ -209,7 +210,7 @@ void EXTI9_5_IRQHandler(void)
     const bool a_ok = (accel_stage == ACC_CALIBRATING || accel_stage == ACC_RUNNING) &&
         transfer_cs(GPIOA, GPIO_PIN_4, abuf, sizeof(abuf));
 
-    /* 100 Hz 恒温闭环，在 EXTI 中独占 SPI1 读温度，避免与控制中断争用总线。 */
+    /* 100 Hz 恒温闭环，在 EXTI 中独占 SPI1 读温度。 */
     if (++temp_div >= 10U)
     {
         temp_div = 0U;
@@ -231,20 +232,36 @@ void EXTI9_5_IRQHandler(void)
         &ins_state, stamp, dt_s, g_ok ? gbuf : NULL, a_ok ? abuf : NULL, last_temp_c);
     restore_accel_bandwidth(stamp);
     if (accel_stage != ACC_RUNNING) {sample.ready = false;}
-    samples[next] = sample;
+    ++sample_seq;
     __DMB();
-    active = next;
+    latest_sample = sample;
+    __DMB();
+    ++sample_seq;
 }
 
-bool BMI088_ins_read(uint32_t now_ms, InsSample *out)
+bool BMI088_ins_read(InsSample *out)
 {
     if (!out) {return false;}
-    const InsSample sample = samples[active];
-    const bool stale = now_ms - sample.stamp_ms >= INS_STALE_MS;
-    /* EXTI 停止时温控也停了，由独立的 TIM3 控制拍关断残留加热输出。 */
-    if (stale) {imu_pwm_set(0U);}
-    const bool fresh = sample.ready && !stale;
-    *out = sample;
-    out->ready = fresh;
-    return fresh;
+    for (unsigned attempt = 0U; attempt < 3U; ++attempt)
+    {
+        const uint32_t before = sample_seq;
+        if (before & 1U) {continue;}
+        __DMB();
+        const InsSample sample = latest_sample;
+        /* 取时也放在序列号保护内，避免跨毫秒抢占导致新帧被判过期。 */
+        const uint32_t now_ms = HAL_GetTick();
+        __DMB();
+        if (sample_seq != before) {continue;}
+
+        const bool stale = now_ms - sample.stamp_ms >= INS_STALE_MS;
+        if (stale) {imu_pwm_set(0U);}
+        *out = sample;
+        out->ready = sample.ready && !stale;
+        return out->ready;
+    }
+
+    /* 限制重试次数，无法取得一致数据时让控制拍正常执行失能路径。 */
+    imu_pwm_set(0U);
+    *out = (InsSample){0};
+    return false;
 }

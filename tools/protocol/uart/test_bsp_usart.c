@@ -1,4 +1,4 @@
-/* 链接真实的 bsp_usart.c。模拟 TIM3 发送节拍与逐字节中断，不模拟 USB 时延。 */
+/* 链接真实的 bsp_usart.c。模拟 DMA、串口中断与主循环节拍，不模拟 USB 时延。 */
 #include "main.h"
 #include "bsp_usart.h"
 #include "chassis_protocol.h"
@@ -7,12 +7,106 @@
 #include <string.h>
 
 USART_TypeDef mock1, mock6;
+DMA_TypeDef dma;
+DMA_Stream_TypeDef rx, tx;
+uint32_t priorities[IRQ_COUNT], enabled[IRQ_COUNT], basepri;
+static void (*interrupt_on_unlock)(void);
+static bool wrap_before_ndtr;
+static size_t ring_size;
+
+/* F4 的 IFCR 为写 1 清除。寄存器桩在中断返回或恢复优先级时执行。 */
+static void clear_flags(void)
+{
+    dma.LISR &= ~dma.LIFCR;
+    dma.HISR &= ~dma.HIFCR;
+    dma.LIFCR = dma.HIFCR = 0U;
+}
+
+void mock_restore_priority(uint32_t saved)
+{
+    assert(basepri == (4U << 4) || (saved && basepri == saved));
+    basepri = saved;
+    clear_flags();
+    if (basepri) {return;}
+    if ((mock1.SR & USART_SR_IDLE) && (mock1.CR1 & USART_CR1_IDLEIE)) {
+        USART1_IRQHandler();
+        clear_flags();
+        assert(!(mock1.CR1 & USART_CR1_IDLEIE));
+    }
+    if (interrupt_on_unlock) {
+        void (*isr)(void) = interrupt_on_unlock;
+        interrupt_on_unlock = NULL;
+        isr();
+    }
+}
+
+static void rx_dma_byte(uint8_t value, bool irq)
+{
+    assert((mock1.CR3 & USART_CR3_DMAR) && (rx.CR & DMA_SxCR_EN));
+    assert(rx.NDTR && rx.NDTR <= ring_size);
+    mock1.DR = value;
+    ((volatile uint8_t *)rx.M0AR)[ring_size - rx.NDTR] = (uint8_t)mock1.DR;
+    mock1.SR &= ~(USART_SR_RXNE | USART_SR_IDLE);
+    if (--rx.NDTR == ring_size / 2U) {dma.LISR |= DMA_LISR_HTIF2;}
+    if (!rx.NDTR) {
+        rx.NDTR = (uint32_t)ring_size;
+        dma.LISR |= DMA_LISR_TCIF2;
+    }
+    if (irq && (dma.LISR & (DMA_LISR_HTIF2 | DMA_LISR_TCIF2))) {
+        DMA2_Stream2_IRQHandler();
+        clear_flags();
+        assert(!(dma.LISR & (DMA_LISR_HTIF2 | DMA_LISR_TCIF2)));
+    }
+}
+
+DMA_Stream_TypeDef *mock_rx_stream(void)
+{
+    if (wrap_before_ndtr && (dma.LIFCR & DMA_LISR_HTIF2)) {
+        wrap_before_ndtr = false;
+        clear_flags();
+        assert(rx.NDTR == 1 && !(dma.LISR & DMA_LISR_HTIF2));
+        rx_dma_byte(0xff, false);
+        assert(rx.NDTR == ring_size && (dma.LISR & DMA_LISR_TCIF2));
+    }
+    return &rx;
+}
+
+static void idle(void)
+{
+    mock1.SR |= USART_SR_IDLE;
+    if (mock1.CR1 & USART_CR1_IDLEIE) {
+        USART1_IRQHandler();
+        clear_flags();
+        assert(!(mock1.CR1 & USART_CR1_IDLEIE));
+    }
+}
+
 typedef struct
 {
     uint8_t bytes[512];
     size_t count;
 } Stream;
 static Stream primary, mirror;
+static size_t tx_index;
+
+static void tx_dma_byte(bool irq)
+{
+    assert(mock1.CR3 & USART_CR3_DMAT);
+    assert(tx.NDTR && tx.NDTR <= 256U);
+    assert(tx.PAR == (uintptr_t)&mock1.DR && tx.M0AR);
+    assert(primary.count < sizeof(primary.bytes));
+    primary.bytes[primary.count++] = ((uint8_t *)tx.M0AR)[tx_index++];
+    if (--tx.NDTR == 0U) {
+        tx_index = 0U;
+        tx.CR &= ~DMA_SxCR_EN;
+        dma.HISR |= DMA_HISR_TCIF7;
+        if (irq) {
+            DMA2_Stream7_IRQHandler();
+            clear_flags();
+            assert(!(mock1.CR3 & USART_CR3_DMAT));
+        }
+    }
+}
 
 static void push(Stream *s, USART_TypeDef *u, void (*isr)(void))
 {
@@ -25,10 +119,10 @@ static void push(Stream *s, USART_TypeDef *u, void (*isr)(void))
 
 static void drain_irqs(bool hold6)
 {
-    /* Interleave IRQs at byte granularity. USART1 can service RX and TX together. */
-    while ((mock1.CR1 & USART_CR1_TXEIE) ||
+    /* 逐字节交错模拟 DMA 发送和 USART6 TXE。 */
+    while ((tx.CR & DMA_SxCR_EN) ||
            (!hold6 && (mock6.CR1 & USART_CR1_TXEIE))) {
-        if (mock1.CR1 & USART_CR1_TXEIE) {push(&primary, &mock1, USART1_IRQHandler);}
+        if (tx.CR & DMA_SxCR_EN) {tx_dma_byte(true);}
         if (!hold6 && (mock6.CR1 & USART_CR1_TXEIE)) {push(&mirror, &mock6, USART6_IRQHandler);}
     }
 }
@@ -142,15 +236,16 @@ static void test_full_duplex(void)
     assert(!bsp_usart_write(pair, 0) && !bsp_usart_write(pair, 257));
     assert(bsp_usart_write(pair, sizeof(pair)));
     bsp_usart_debug_tick();
-    /* Explicitly service simultaneous TXE and RXNE on the primary port. */
+    /* IDLE 与新字节同时到达，DR 留给 DMA。发送 DMA 和调试口不应受影响。 */
     for (size_t i = 0; i < sizeof(command); ++i) {
         mock1.DR = command[i];
         mock1.SR |= USART_SR_RXNE;
-        USART1_IRQHandler();
-        mock1.SR &= ~USART_SR_RXNE;
-        primary.bytes[primary.count++] = (uint8_t)mock1.DR;
+        if (!i) {idle();}
+        rx_dma_byte((uint8_t)mock1.DR, true);
+        tx_dma_byte(true);
         push(&mirror, &mock6, USART6_IRQHandler);
     }
+    idle();
     drain_irqs(false);
     assert(bsp_usart_read(readback, sizeof(readback)) == sizeof(command));
     assert(memcmp(command, readback, sizeof(command)) == 0);
@@ -163,10 +258,13 @@ static void test_full_duplex(void)
 
 static void receive_byte(uint8_t byte, uint32_t error)
 {
-    mock1.DR = byte;
-    mock1.SR |= USART_SR_RXNE | error;
-    USART1_IRQHandler();
-    mock1.SR &= ~(USART_SR_RXNE | error);
+    if (rx.CR & DMA_SxCR_EN) {rx_dma_byte(byte, true);}
+    if (error) {
+        mock1.SR |= error;
+        USART1_IRQHandler();
+        clear_flags();
+        mock1.SR &= ~error;
+    }
 }
 
 static void test_rx_loss_recovery(void)
@@ -189,16 +287,196 @@ static void test_rx_loss_recovery(void)
     for (unsigned i = 0; i < 255; ++i) {assert(data[i] == i);}
 }
 
+static void test_continuous_rx(void)
+{
+    uint8_t data[128];
+    /* 921600 8N1 每毫秒约 92 B。无 IDLE、跨半环/整环，分两次取走。 */
+    uint32_t cursor = 0;
+    for (unsigned ms = 0; ms < 10000; ++ms) {
+        const size_t n = 92U + (ms % 25U < 4U);
+        for (size_t i = 0; i < n; ++i) {rx_dma_byte((uint8_t)(cursor + i), true);}
+        const size_t first = ms % 47U;
+        assert(bsp_usart_read(data, first) == first);
+        assert(bsp_usart_read(data + first, sizeof(data) - first) == n - first);
+        for (size_t i = 0; i < n; ++i) {assert(data[i] == (uint8_t)cursor++);}
+    }
+    assert(cursor == 921600U);
+    /* 先后到达的 HT/TC、IDLE 观察到同一位置，不能重复消费。 */
+    for (unsigned i = 0; i < 512; ++i) {
+        rx_dma_byte((uint8_t)i, false);
+        idle();
+        DMA2_Stream2_IRQHandler();
+        clear_flags();
+        assert(bsp_usart_read(data, sizeof(data)) == 1 && data[0] == (uint8_t)i);
+        assert(bsp_usart_read(data, sizeof(data)) == 0);
+    }
+    /* 中断长期未处理，不能将 DMA 再次回到同一位置误判为零字节。 */
+    for (size_t i = 0; i < ring_size; ++i) {rx_dma_byte((uint8_t)i, false);}
+    DMA2_Stream2_IRQHandler();
+    clear_flags();
+    assert(bsp_usart_read(data, sizeof(data)) == BSP_USART_RX_LOST);
+    assert(bsp_usart_read(data, sizeof(data)) == 0);
+    /* 最后一字节落在清 HT 与读 NDTR 之间。低 8 位位置回到零，仍须报丢。 */
+    for (size_t i = 0; i < ring_size - 1; ++i) {rx_dma_byte((uint8_t)i, false);}
+    wrap_before_ndtr = true;
+    assert(bsp_usart_read(data, sizeof(data)) == BSP_USART_RX_LOST);
+    assert(!wrap_before_ndtr && bsp_usart_read(data, sizeof(data)) == 0);
+}
+
+static void inject_overrun(void)
+{
+    for (unsigned i = 0; i < 255; ++i) {rx_dma_byte((uint8_t)i, true);}
+}
+
+static void inject_more(void)
+{
+    rx_dma_byte(0x7e, true);
+    idle();
+}
+
+static void inject_error(void) {receive_byte(0x02, USART_SR_FE);}
+
+static void test_concurrent_read(void)
+{
+    uint8_t data[32];
+    rx_dma_byte(0xa5, true);
+    interrupt_on_unlock = inject_more;
+    assert(bsp_usart_read(data, sizeof(data)) == 1 && data[0] == 0xa5);
+    assert(bsp_usart_read(data, sizeof(data)) == 1 && data[0] == 0x7e);
+    rx_dma_byte(0x33, true);
+    interrupt_on_unlock = inject_overrun;
+    assert(bsp_usart_read(data, sizeof(data)) == BSP_USART_RX_LOST);
+    rx_dma_byte(0x34, true);
+    interrupt_on_unlock = inject_error;
+    assert(bsp_usart_read(data, sizeof(data)) == BSP_USART_RX_LOST);
+    assert(bsp_usart_read(data, sizeof(data)) == 0);
+    basepri = 2U << 4;
+    assert(bsp_usart_read(data, sizeof(data)) == 0);
+    assert(basepri == (2U << 4));
+    basepri = 0U;
+}
+
+static void test_rx_dma_errors(void)
+{
+    uint8_t data[32], cmd[15];
+    const uint8_t payload[9] = {7, 0, CHASSIS_MODE_ENABLE, 60};
+    assert(SerialFrame_Encode(CHASSIS_MSG_VELOCITY_CMD, payload, 9, cmd) == sizeof(cmd));
+    const uint32_t errors[] = {DMA_LISR_TEIF2, DMA_LISR_DMEIF2, DMA_LISR_FEIF2};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        SerialFrameParserC parser;
+        SerialFrame frame;
+        SerialFrame_ParserInit(&parser);
+        for (size_t j = 0; j < 5; ++j) {rx_dma_byte(cmd[j], true);}
+        idle();
+        assert(bsp_usart_read(data, sizeof(data)) == 5);
+        for (size_t j = 0; j < 5; ++j) {assert(!SerialFrame_ParserFeedByte(&parser, data[j], &frame));}
+        rx_dma_byte(0xff, true);
+        dma.LISR |= errors[i] | DMA_LISR_HTIF2;
+        if (!i) {rx.CR &= ~DMA_SxCR_EN;}
+        DMA2_Stream2_IRQHandler();
+        clear_flags();
+        assert(!(rx.CR & DMA_SxCR_EN) && !(mock1.CR3 & USART_CR3_DMAR));
+        assert(bsp_usart_read(data, sizeof(data)) == BSP_USART_RX_LOST);
+        SerialFrame_ParserInit(&parser); /* chassis_read_command 在丢失时丢弃残帧。 */
+        assert(rx.NDTR == ring_size && (rx.CR & DMA_SxCR_EN));
+        for (size_t j = 5; j < sizeof(cmd); ++j) {rx_dma_byte(cmd[j], true);}
+        for (size_t j = 0; j < sizeof(cmd); ++j) {rx_dma_byte(cmd[j], true);}
+        idle();
+        const size_t n = bsp_usart_read(data, sizeof(data));
+        assert(n == 25U);
+        for (size_t j = 0; j < n; ++j) {
+            assert(SerialFrame_ParserFeedByte(&parser, data[j], &frame) == (j + 1U == n));
+        }
+        assert(frame.msg_id == CHASSIS_MSG_VELOCITY_CMD && memcmp(frame.payload, payload, 9) == 0);
+    }
+}
+
+static void test_corrupt_frame_at_wrap(void)
+{
+    uint8_t data[256], cmd[15];
+    const uint8_t payload[9] = {8, 0, CHASSIS_MODE_ENABLE, 60};
+    assert(SerialFrame_Encode(CHASSIS_MSG_VELOCITY_CMD, payload, 9, cmd) == sizeof(cmd));
+    const size_t padding = (rx.NDTR + ring_size - 8U) % ring_size;
+    for (size_t i = 0; i < padding; ++i) {rx_dma_byte(0, true);}
+    assert(bsp_usart_read(data, sizeof(data)) == padding);
+    assert(rx.NDTR == 8U);
+    for (size_t i = 0; i < sizeof(cmd); ++i) {rx_dma_byte(cmd[i] ^ (i == 7), true);}
+    idle();
+    for (size_t i = 0; i < sizeof(cmd); ++i) {rx_dma_byte(cmd[i], true);}
+    assert(bsp_usart_read(data, sizeof(data)) == 30);
+    SerialFrameParserC parser;
+    SerialFrame frame;
+    SerialFrame_ParserInit(&parser);
+    for (size_t i = 0; i < 30; ++i) {
+        assert(SerialFrame_ParserFeedByte(&parser, data[i], &frame) == (i == 29));
+    }
+    assert(parser.crc_errors == 1 && memcmp(frame.payload, payload, 9) == 0);
+}
+
+static void test_tx_dma_errors(void)
+{
+    uint8_t pair[70], reply;
+    const uint32_t errors[] = {DMA_HISR_TEIF7, DMA_HISR_DMEIF7, DMA_HISR_FEIF7};
+    assert(!bsp_usart_write(NULL, 1));
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        primary.count = 0;
+        make_group(pair, (uint32_t)i);
+        assert(bsp_usart_write(pair, sizeof(pair)));
+        const uint32_t setup = DMA_SxCR_CHSEL_2 | DMA_SxCR_MINC | DMA_SxCR_DIR_0 |
+            DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE;
+        assert((tx.CR & setup) == setup && !(tx.CR & DMA_SxCR_CIRC));
+        assert(tx.FCR & DMA_SxFCR_FEIE);
+        receive_byte(0xff, USART_SR_ORE);
+        assert(bsp_usart_read(&reply, 1) == BSP_USART_RX_LOST);
+        assert((mock1.CR3 & USART_CR3_DMAT) && (tx.CR & DMA_SxCR_EN));
+        tx_dma_byte(true);
+        DMA2_Stream7_IRQHandler(); /* 无中断标记，不能释放仍在使用的缓冲区。 */
+        assert(!bsp_usart_write(pair, 1));
+        dma.HISR |= errors[i] | (i == 0 ? DMA_HISR_TCIF7 : 0);
+        DMA2_Stream7_IRQHandler();
+        clear_flags();
+        tx_index = 0;
+        assert(!(tx.CR & DMA_SxCR_EN) && !(mock1.CR3 & USART_CR3_DMAT));
+        assert(primary.count == 1);
+        rx_dma_byte(0x33, true);
+        assert(bsp_usart_read(&reply, 1) == 1 && reply == 0x33);
+        assert(bsp_usart_write(pair, sizeof(pair)));
+        while (tx.CR & DMA_SxCR_EN) {tx_dma_byte(false);}
+        /* EN 已由硬件清零，但中断还未消费 TC，不能覆盖正在交接的缓冲。 */
+        assert(!bsp_usart_write(pair, 1));
+        DMA2_Stream7_IRQHandler();
+        clear_flags();
+        assert(primary.count == 71 && memcmp(primary.bytes + 1, pair, 70) == 0);
+    }
+}
+
 int main(void)
 {
     mock1.SR = mock6.SR = USART_SR_TXE | USART_SR_TC;
     bsp_usart_init();
+    clear_flags();
+    ring_size = rx.NDTR;
     assert(mock1.BRR == 91 && mock6.BRR == 91 && !(mock6.CR1 & USART_CR1_RE));
+    assert(enabled[USART1_IRQn] && enabled[USART6_IRQn] && enabled[DMA2_Stream2_IRQn] && enabled[DMA2_Stream7_IRQn]);
+    assert(priorities[USART1_IRQn] == 4 && priorities[USART6_IRQn] == 5);
+    assert(priorities[DMA2_Stream2_IRQn] == 4 && priorities[DMA2_Stream7_IRQn] == 4);
+    assert((mock1.CR1 & USART_CR1_IDLEIE) && !(mock1.CR1 & (USART_CR1_RXNEIE | USART_CR1_TXEIE)));
+    assert((mock1.CR3 & USART_CR3_DMAR) && (mock1.CR3 & USART_CR3_EIE));
+    assert(rx.PAR == (uintptr_t)&mock1.DR && rx.M0AR && ring_size == 256);
+    const uint32_t setup = DMA_SxCR_EN | DMA_SxCR_MINC | DMA_SxCR_CIRC | DMA_SxCR_HTIE |
+        DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE | DMA_SxCR_CHSEL_2;
+    assert((rx.CR & setup) == setup && !(rx.CR & DMA_SxCR_DIR_0));
+    assert(rx.FCR & DMA_SxFCR_FEIE);
     test_periodic_frames();
     test_interleaved_ack();
     test_mirror_congestion();
     test_full_duplex();
     test_rx_loss_recovery();
-    puts("test_bsp_usart PASSED (100000 telemetry pairs, ACK, congestion, duplex, RX recovery)");
+    test_continuous_rx();
+    test_concurrent_read();
+    test_rx_dma_errors();
+    test_corrupt_frame_at_wrap();
+    test_tx_dma_errors();
+    puts("test_bsp_usart PASSED (100000 telemetry pairs, ACK, congestion, duplex, IDLE, DMA wrap and recovery)");
     return 0;
 }

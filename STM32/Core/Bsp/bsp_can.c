@@ -37,7 +37,7 @@ void bsp_can_init(void)
 
 uint8_t bsp_can_abort_pending(void)
 {
-    /* 本总线只由 TIM3 发送。一批三轮命令和回包应在 1 ms 内完成。 */
+    /* 只由主循环发送。一批三轮命令和回包应在 1 ms 内完成。 */
     const uint32_t all = CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2;
     if (!HAL_CAN_IsTxMessagePending(&hcan1, all)) {return 0U;}
     HAL_CAN_AbortTxRequest(&hcan1, all);
@@ -98,13 +98,11 @@ void HAL_CAN_RxFifo0MsgPendingCallback(hcan_t *hcan)
 {
     if (hcan == &hcan1)
     {
-        while (HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO0) > 0U)
+        /* 本次只取入口时已有的帧，后续帧由下一次中断处理。 */
+        const uint32_t available = HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO0);
+        for (uint32_t i = 0U; i < available; ++i)
         {
-            can1_rx_callback();
+            can1_rx_callback(HAL_GetTick());
         }
     }
-}
-
-__weak void can1_rx_callback(void)
-{
 }

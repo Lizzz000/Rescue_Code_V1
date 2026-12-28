@@ -4,6 +4,7 @@
 #include "quaternion_ins.h"
 #include "heading_eskf.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 
 static void put_i16(uint8_t *data, int16_t value)
@@ -158,7 +159,7 @@ static void eskf_repeated_snapshot(void)
     HeadingEskf f = {0};
     InsSample s = {.ready = true, .yaw_rate_rad_s = 0.004f};
     assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
-    /* 100 Hz 三轮回包；第 401 ms 的回包在 TIM3 重读同一 EXTI 快照时才到。 */
+    /* 100 Hz 三轮回包，第 401 ms 的回包在主循环重读同一 EXTI 快照时才到。 */
     for (unsigned ms = 1; ms <= 411; ++ms)
     {
         s.time_us = ms * 1000U;

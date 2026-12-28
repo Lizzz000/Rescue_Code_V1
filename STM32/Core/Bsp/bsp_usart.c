@@ -4,14 +4,22 @@
 #include <string.h>
 
 #define JETSON_BAUD 921600U
+#define JETSON_IRQ_PRIO 4U
 #define RX_ERRORS (USART_SR_ORE | USART_SR_NE | USART_SR_FE | USART_SR_PE)
+#define RX_DMA_ERRORS (DMA_LISR_TEIF2 | DMA_LISR_DMEIF2 | DMA_LISR_FEIF2)
+#define RX_BOUNDARIES (DMA_LISR_HTIF2 | DMA_LISR_TCIF2)
+#define TX_DMA_ERRORS (DMA_HISR_TEIF7 | DMA_HISR_DMEIF7 | DMA_HISR_FEIF7)
+#define TX_FLAGS (TX_DMA_ERRORS | DMA_HISR_HTIF7 | DMA_HISR_TCIF7)
+#define DMA_COMMON (DMA_SxCR_CHSEL_2 | DMA_SxCR_MINC | DMA_SxCR_TCIE | DMA_SxCR_TEIE | DMA_SxCR_DMEIE)
 #define MIRROR_BURST_BYTES 36U
 
-/* 单生产者、单消费者。8 位下标自然回绕，留一格区分满和空。 */
+/* DMA2 Stream2/7 Channel4。环地址取累计字节数的低 8 位，保留整圈计数检测覆盖。 */
 static volatile uint8_t rx_data[UINT8_MAX + 1U];
-static volatile uint8_t rx_head;
-static volatile uint8_t rx_tail;
+static volatile uint32_t rx_head;
+static uint32_t rx_tail;
 static volatile bool rx_lost;
+static uint8_t jetson_tx[256];
+static volatile bool tx_busy;
 
 typedef struct
 {
@@ -20,12 +28,30 @@ typedef struct
     volatile size_t index;
 } UartTx;
 
-static UartTx jetson_tx;
 static UartTx debug_tx;
-/* 队列只由 TIM3 访问。USART6 中断仅消费已复制到 debug_tx 的分段。 */
+/* 队列只由主循环访问。USART6 中断仅消费已复制到 debug_tx 的分段。 */
 static uint8_t mirror_pending[sizeof(debug_tx.data)];
 static size_t mirror_len;
 static bool mirror_gap;
+
+/* 仅在 DMA 接收停用时清掉旧 DR，正常 IDLE 中断不能和 DMA 抢读。 */
+static void start_rx(void)
+{
+    (void)USART1->SR;
+    (void)USART1->DR;
+    DMA2->LIFCR = RX_DMA_ERRORS | RX_BOUNDARIES;
+    DMA2_Stream2->PAR = (uintptr_t)&USART1->DR;
+    DMA2_Stream2->M0AR = (uintptr_t)rx_data;
+    DMA2_Stream2->NDTR = sizeof(rx_data);
+    DMA2_Stream2->FCR = DMA_SxFCR_FEIE;
+    DMA2_Stream2->CR = DMA_COMMON | DMA_SxCR_PL_1 | DMA_SxCR_CIRC | DMA_SxCR_HTIE;
+    rx_head = rx_tail = 0U;
+    rx_lost = false;
+    __DMB();
+    DMA2_Stream2->CR |= DMA_SxCR_EN;
+    USART1->CR3 |= USART_CR3_DMAR | USART_CR3_EIE;
+    USART1->CR1 |= USART_CR1_IDLEIE | USART_CR1_PEIE;
+}
 
 void bsp_usart_init(void)
 {
@@ -37,6 +63,7 @@ void bsp_usart_init(void)
     __HAL_RCC_GPIOG_CLK_ENABLE();
     __HAL_RCC_USART6_CLK_ENABLE();
     __HAL_RCC_USART1_CLK_ENABLE();
+    __HAL_RCC_DMA2_CLK_ENABLE();
 
     /* 大疆 C 板四针 UART1，PA9 发，PB7 收。 */
     pins.Pin = GPIO_PIN_9;
@@ -58,35 +85,97 @@ void bsp_usart_init(void)
     USART1->CR2 = 0U;
     USART1->CR3 = 0U;
     USART1->BRR = (HAL_RCC_GetPCLK2Freq() + JETSON_BAUD / 2U) / JETSON_BAUD;
-    HAL_NVIC_SetPriority(USART1_IRQn, 0U, 0U);
+    DMA2_Stream2->CR &= ~DMA_SxCR_EN;
+    DMA2_Stream7->CR &= ~DMA_SxCR_EN;
+    DMA2->HIFCR = TX_FLAGS;
+    tx_busy = false;
+    rx_lost = true;
+    if (!(DMA2_Stream2->CR & DMA_SxCR_EN)) {start_rx();}
+    HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, JETSON_IRQ_PRIO, 0U);
+    HAL_NVIC_SetPriority(DMA2_Stream7_IRQn, JETSON_IRQ_PRIO, 0U);
+    HAL_NVIC_SetPriority(USART1_IRQn, JETSON_IRQ_PRIO, 0U);
+    HAL_NVIC_EnableIRQ(DMA2_Stream2_IRQn);
+    HAL_NVIC_EnableIRQ(DMA2_Stream7_IRQn);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
     USART6->CR1 = 0U;
     USART6->CR2 = 0U;
     USART6->CR3 = 0U;
     USART6->BRR = USART1->BRR;
-    HAL_NVIC_SetPriority(USART6_IRQn, 1U, 0U);
+    HAL_NVIC_SetPriority(USART6_IRQn, 5U, 0U);
     HAL_NVIC_EnableIRQ(USART6_IRQn);
     USART6->CR1 = USART_CR1_UE | USART_CR1_TE;
-    USART1->CR1 = USART_CR1_UE | USART_CR1_RE | USART_CR1_TE | USART_CR1_RXNEIE;
+    USART1->CR1 |= USART_CR1_UE | USART_CR1_RE | USART_CR1_TE;
+}
+
+/* 串口和 DMA 同抢占级。主循环仅在读写共享游标和寄存器时屏蔽该级及以下。 */
+static uint32_t lock_uart(void)
+{
+    const uint32_t saved = __get_BASEPRI();
+    __set_BASEPRI_MAX(JETSON_IRQ_PRIO << (8U - __NVIC_PRIO_BITS));
+    return saved;
+}
+
+static void sample_rx(bool uart_irq)
+{
+    const uint32_t status = USART1->SR;
+    uint32_t flags = DMA2->LISR & (RX_DMA_ERRORS | RX_BOUNDARIES);
+    if (flags) {DMA2->LIFCR = flags;}
+    if (rx_lost) {return;}
+    const uint8_t pos = (uint8_t)(sizeof(rx_data) - DMA2_Stream2->NDTR);
+    /* 清 HT 和读 NDTR 之间也可能跨 TC。合并前后标志判丢，新事件留给下一次中断。 */
+    flags |= DMA2->LISR;
+    if (((status | USART1->SR) & RX_ERRORS) || (flags & RX_DMA_ERRORS) ||
+        (flags & RX_BOUNDARIES) == RX_BOUNDARIES || !(DMA2_Stream2->CR & DMA_SxCR_EN))
+    {
+        USART1->CR1 &= ~(USART_CR1_IDLEIE | USART_CR1_PEIE);
+        USART1->CR3 &= ~(USART_CR3_DMAR | USART_CR3_EIE);
+        DMA2_Stream2->CR &= ~DMA_SxCR_EN;
+        rx_lost = true;
+        return;
+    }
+    const uint8_t delta = (uint8_t)(pos - rx_head);
+    rx_head += delta;
+    if (uart_irq && (status & USART_SR_IDLE))
+    {
+        /* F4 读 SR 后由 DMA 下一次读 DR 清 IDLE。暂时屏蔽，避免空闲时反复进中断。 */
+        USART1->CR1 &= ~USART_CR1_IDLEIE;
+    }
+    else if ((delta || !(status & USART_SR_IDLE)) && !(USART1->CR1 & USART_CR1_IDLEIE))
+    {
+        USART1->CR1 |= USART_CR1_IDLEIE;
+    }
+}
+
+void USART1_IRQHandler(void) {sample_rx(true);}
+void DMA2_Stream2_IRQHandler(void) {sample_rx(false);}
+
+static size_t rx_available(void)
+{
+    const uint32_t saved = lock_uart();
+    sample_rx(false);
+    size_t count = rx_head - rx_tail;
+    if (rx_lost || count >= sizeof(rx_data))
+    {
+        /* 先丢弃旧批次再重启。EN 尚未清零时留到下一拍，不能卡在中断里。 */
+        rx_tail = rx_head;
+        if (rx_lost && !(DMA2_Stream2->CR & DMA_SxCR_EN)) {start_rx();}
+        count = BSP_USART_RX_LOST;
+    }
+    __set_BASEPRI(saved);
+    return count;
 }
 
 size_t bsp_usart_read(uint8_t *dst, size_t capacity)
 {
-    uint8_t tail = rx_tail;
-    const uint8_t head = rx_head;
-    size_t count = 0U;
-    while (tail != head && count < capacity)
-    {
-        dst[count++] = rx_data[tail++];
-    }
-    rx_tail = tail;
-    if (rx_lost)
-    {
-        /* 中断在丢帧标记清除前不再写入，避免跨越错误拼接控制指令。 */
-        rx_tail = rx_head;
-        rx_lost = false;
-        return BSP_USART_RX_LOST;
-    }
+    const size_t available = rx_available();
+    if (available == BSP_USART_RX_LOST || !available) {return available;}
+    const size_t count = available < capacity ? available : capacity;
+    __DMB();
+    for (size_t n = 0U; n < count; ++n) {dst[n] = rx_data[(uint8_t)(rx_tail + n)];}
+    /* 复制期间 DMA 仍在写。提交消费游标前再次检查覆盖和错误，避免拼接残帧。 */
+    __DMB();
+    if (rx_available() == BSP_USART_RX_LOST) {return BSP_USART_RX_LOST;}
+    rx_tail += count;
     return count;
 }
 
@@ -101,11 +190,24 @@ static void start_tx(USART_TypeDef *uart, UartTx *tx, const uint8_t *src, size_t
 
 bool bsp_usart_write(const uint8_t *src, size_t size)
 {
-    if (size == 0U || size > sizeof(jetson_tx.data) || (USART1->CR1 & USART_CR1_TXEIE) != 0U)
+    if (!src || size == 0U || size > sizeof(jetson_tx) || tx_busy ||
+        (DMA2_Stream7->CR & DMA_SxCR_EN))
     {
         return false;
     }
-    start_tx(USART1, &jetson_tx, src, size);
+    memcpy(jetson_tx, src, size);
+    const uint32_t saved = lock_uart();
+    DMA2->HIFCR = TX_FLAGS;
+    DMA2_Stream7->PAR = (uintptr_t)&USART1->DR;
+    DMA2_Stream7->M0AR = (uintptr_t)jetson_tx;
+    DMA2_Stream7->NDTR = size;
+    DMA2_Stream7->FCR = DMA_SxFCR_FEIE;
+    DMA2_Stream7->CR = DMA_COMMON | DMA_SxCR_DIR_0;
+    tx_busy = true;
+    __DMB();
+    DMA2_Stream7->CR |= DMA_SxCR_EN;
+    USART1->CR3 |= USART_CR3_DMAT;
+    __set_BASEPRI(saved);
     /* 调试口积压时只丢整批新数据，绝不反压主串口。 */
     if (size <= sizeof(mirror_pending) - mirror_len)
     {
@@ -149,26 +251,12 @@ void USART6_IRQHandler(void)
     }
 }
 
-void USART1_IRQHandler(void)
+void DMA2_Stream7_IRQHandler(void)
 {
-    const uint32_t status = USART1->SR;
-    if ((status & (USART_SR_RXNE | RX_ERRORS)) != 0U)
-    {
-        /* STM32F4 依次读取 SR 和 DR 清接收错误。 */
-        const uint8_t byte = (uint8_t)USART1->DR;
-        const uint8_t next = (uint8_t)(rx_head + 1U);
-        if ((status & RX_ERRORS) != 0U || next == rx_tail)
-        {
-            rx_lost = true;
-        }
-        else if (!rx_lost)
-        {
-            rx_data[rx_head] = byte;
-            rx_head = next;
-        }
-    }
-    if ((status & USART_SR_TXE) != 0U && (USART1->CR1 & USART_CR1_TXEIE) != 0U)
-    {
-        send_next(USART1, &jetson_tx);
-    }
+    const uint32_t flags = DMA2->HISR & TX_FLAGS;
+    DMA2->HIFCR = flags;
+    if (!(flags & (DMA_HISR_TCIF7 | TX_DMA_ERRORS))) {return;}
+    USART1->CR3 &= ~USART_CR3_DMAT;
+    DMA2_Stream7->CR &= ~DMA_SxCR_EN;
+    tx_busy = false;
 }

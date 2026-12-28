@@ -38,7 +38,7 @@ set(USER_SOURCES
     Core/Algorithm/heading_eskf.c
     Core/Devices/dm_motor_drv.c
     Core/Control/dm_motor_ctrl.c
-    Core/Task/detect_task.c
+    Core/Control/chassis_core.c
     Core/Task/chassis_task.c
 )
 

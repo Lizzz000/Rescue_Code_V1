@@ -877,6 +877,7 @@ static void test_precision_and_safety_hardening(void)
     {
         QuaternionInsState ins;
         QuaternionINS_Init(&ins);
+        assert(isnan(QuaternionINS_PitchRad(&ins)) && isnan(QuaternionINS_RollRad(&ins)));
         const float tilt = 15.0f * (CHASSIS_CORE_PI / 180.0f);
         const float g = 9.80665f;
         const int16_t ax_raw = (int16_t)lroundf((-g * sinf(tilt)) / BMI088_ACCEL_6G_SEN);
@@ -899,8 +900,8 @@ static void test_precision_and_safety_hardening(void)
             s = QuaternionINS_Update(&ins, t, 0.001f, gbuf, abuf, 40.0f);
             assert(s.ready == (t == INS_BIAS_SAMPLES));
         }
-        assert(fabsf(s.pitch_rad - tilt) < 0.01f);
-        assert(fabsf(s.roll_rad) < 0.01f);
+        assert(fabsf(QuaternionINS_PitchRad(&ins) - tilt) < 0.01f);
+        assert(fabsf(QuaternionINS_RollRad(&ins)) < 0.01f);
         assert(fabsf(s.yaw_rate_rad_s) <= 0.001f);
 
         /* Rotate around Earth vertical +Z at 1.0 rad/s while pitched 15 deg:
@@ -921,7 +922,7 @@ static void test_precision_and_safety_hardening(void)
         assert(fabsf(s.yaw_rad - 0.50f) < 0.01f);
 
         /* 2g lateral shock must be gated out and not pull roll */
-        const float roll_before = s.roll_rad;
+        const float roll_before = QuaternionINS_RollRad(&ins);
         const int16_t shock_y = (int16_t)lroundf(20.0f / BMI088_ACCEL_6G_SEN);
         abuf[4] = (uint8_t)(shock_y & 0xFF); abuf[5] = (uint8_t)((uint16_t)shock_y >> 8U);
         gbuf[3] = (uint8_t)(bx & 0xFF); gbuf[4] = (uint8_t)((uint16_t)bx >> 8U);
@@ -930,7 +931,9 @@ static void test_precision_and_safety_hardening(void)
         {
             s = QuaternionINS_Update(&ins, t, 0.001f, gbuf, abuf, 40.0f);
         }
-        assert(fabsf(s.roll_rad - roll_before) < 0.02f);
+        assert(s.ready && fabsf(QuaternionINS_RollRad(&ins) - roll_before) < 0.02f);
+        ins.guard.fault = true;
+        assert(isnan(QuaternionINS_PitchRad(&ins)) && isnan(QuaternionINS_RollRad(&ins)));
     }
 
     /* 8. Minimum wheel speed floor lifts proportionally without distorting ratios */

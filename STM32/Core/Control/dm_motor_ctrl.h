@@ -40,6 +40,8 @@ void dm_motor_set_pos_vel(motor_num idx, float pos, float vel);
 void dm_motor_set_psi(motor_num idx, float pos, float vel, float cur);
 
 /* RX/online hooks (host-testable) */
+void dm_motor_process_rx(void);
+void dm_motor_begin_enable(void);
 void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_tick);
 void dm_motor_poll_online(uint32_t now_tick);
 

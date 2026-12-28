@@ -26,6 +26,21 @@ void QuaternionINS_Init(QuaternionInsState *ins)
     ins->q[0] = 1.0f;
 }
 
+float QuaternionINS_PitchRad(const QuaternionInsState *ins)
+{
+    if (!ins || !ins->converged || ins->guard.fault) {return NAN;}
+    const float *q = ins->q;
+    const float sinp = 2.0f * (q[0] * q[2] - q[3] * q[1]);
+    return asinf(fmaxf(-1.0f, fminf(1.0f, sinp)));
+}
+
+float QuaternionINS_RollRad(const QuaternionInsState *ins)
+{
+    if (!ins || !ins->converged || ins->guard.fault) {return NAN;}
+    const float *q = ins->q;
+    return atan2f(2.0f * (q[0] * q[1] + q[2] * q[3]), 1.0f - 2.0f * (q[1] * q[1] + q[2] * q[2]));
+}
+
 static void init_attitude_from_accel(QuaternionInsState *ins, const float a[3])
 {
     const float norm = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
@@ -345,9 +360,6 @@ InsSample QuaternionINS_Update(
 
     q0 = ins->q[0]; q1 = ins->q[1]; q2 = ins->q[2]; q3 = ins->q[3];
     out.yaw_rad = atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3));
-    const float sinp = 2.0f * (q0 * q2 - q3 * q1);
-    out.pitch_rad = asinf(fmaxf(-1.0f, fminf(1.0f, sinp)));
-    out.roll_rad = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2));
 
     const uint32_t us = (uint32_t)(dt_s * 1.0e6f + 0.5f);
     ins->time_us += us;

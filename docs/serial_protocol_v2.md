@@ -1,7 +1,7 @@
 # STM32 串口通信协议 v2（三轮全向）
 
-物理层：USB 转串口（CH340 / CP2102N / FT232），**`921600 bps, 8N1`**。Linux POSIX 串口端禁用 `HUPCL` 并开启 `ASYNC_LOW_LATENCY`，配合 `99-omni-chassis.rules` 将 FTDI `latency_timer` 设为 `1`。
-C99 权威定义见：[serial_frame.h](../STM32/Core/Communication/serial_frame.h)、[chassis_protocol.h](../STM32/Core/Communication/chassis_protocol.h)、[chassis_core.h](../STM32/Core/Control/chassis_core.h)。
+USB 转串口使用 **`921600 bps, 8N1`**。Jetson 默认连接 CDC-ACM 设备 `/dev/ttyACM0`。使用 CH340、CP2102N 或 FT232 时按实际设备设置 `serial.device`，可参考 [udev 规则](../Jetson/src/omni_control/udev/99-omni-chassis.rules)。Linux POSIX 串口端禁用 `HUPCL`，驱动支持时开启 `ASYNC_LOW_LATENCY`。FTDI 的 `latency_timer` 由规则设为 `1`。
+C99 帧和协议定义见 [serial_frame.h](../STM32/Core/Communication/serial_frame.h) 和 [chassis_protocol.h](../STM32/Core/Communication/chassis_protocol.h)。控制接口与实现见 [chassis_core.h](../STM32/Core/Control/chassis_core.h) 和 [chassis_core.c](../STM32/Core/Control/chassis_core.c)。
 
 [C 板电机固件](../STM32/Core/Task/chassis_task.c) 通过 USART1 收发。0x10 每 10 ms 发送，电机故障发生时提前上报。车体速度由三轮反馈计算，航向由 BMI088 与平面 ESKF 估计，电池电压由 C 板 ADC3_IN8 采样上报。夹爪测量字段为 0，0x02 请求以 0x11 返回 REJECTED。
 

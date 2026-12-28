@@ -1,5 +1,8 @@
 #include "chassis_task.h"
 
+#include <math.h>
+#include <string.h>
+
 #include "BMI088driver.h"
 #include "heading_eskf.h"
 #include "bsp_adc.h"
@@ -7,7 +10,6 @@
 #include "bsp_usart.h"
 #include "chassis_calibration.h"
 #include "chassis_core.h"
-#include "detect_task.h"
 #include "dm_motor_ctrl.h"
 
 /* 与 robot.yaml 的 chassis 一致。正轮速为底盘逆时针旋转时的切向速度。 */
@@ -66,7 +68,6 @@ typedef struct
     uint32_t last_report_ms;
     uint32_t last_aux_ms;
     uint32_t enable_ms;
-    uint32_t rx_count_at_enable[num];
     bool send_failed;
     bool fault_reported;
     uint32_t motion_ms[num];
@@ -87,7 +88,6 @@ static uint8_t reject_gripper(void *user, const ChassisGripperCmd *cmd, int16_t 
 void chassis_task_init(void)
 {
     memset(&chassis_move, 0, sizeof(chassis_move));
-    detect_init(0U);
     bsp_led_init();
     bsp_adc_init();
     BMI088_gyro_init();
@@ -281,13 +281,7 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
     for (unsigned i = 0; i < num; ++i)
     {
         const motor_fbpara_t *fb = &motor[i].para;
-        const uint8_t toe = (uint8_t)(CHASSIS_MOTOR1_TOE + i);
-        if (fb->online)
-        {
-            detect_hook(toe, fb->last_rx_tick);
-        }
         const bool faulted = !fb->online || fb->state > DM_STATE_ENABLE;
-        detect_set_data_error(toe, fb->online && fb->state > DM_STATE_ENABLE);
         if (faulted) {all_ok = false;}
     }
     if (!all_ok) {return false;}
@@ -296,8 +290,7 @@ static bool chassis_feedback_update(uint32_t now, float wheels[num], bool *enabl
     {
         const motor_fbpara_t *fb = &motor[i].para;
         const bool enabling = chassis_move.state == CHASSIS_DRV_ENABLING;
-        const bool confirmed = fb->state == DM_STATE_ENABLE &&
-            (!enabling || fb->rx_cnt != chassis_move.rx_count_at_enable[i]);
+        const bool confirmed = fb->state == DM_STATE_ENABLE && (!enabling || fb->after_enable);
         if (!confirmed) {*enabled = false;}
         const float vel = measured_wheel_rate(i, fb);
         if (!enabling || confirmed)
@@ -361,10 +354,6 @@ static void chassis_read_command(uint32_t now)
         SerialFrame_ParserInit(&chassis_move.core.parser);
         ChassisCore_ZeroCommand(&chassis_move.core);
         return;
-    }
-    if (len > 0U)
-    {
-        detect_hook(JETSON_UART_TOE, now);
     }
     ChassisCore_OnRxBytes(&chassis_move.core, rx, len, now);
 }
@@ -517,10 +506,9 @@ static void chassis_control_loop(uint32_t now, bool healthy, bool enabled)
     {
         for (unsigned i = 0; i < num; ++i)
         {
-            /* 同一毫秒可有多帧，按接收次数排除上次使能留下的反馈。 */
-            chassis_move.rx_count_at_enable[i] = motor[i].para.rx_cnt;
             chassis_move.send_failed |= enable_motor_mode(&hcan1, motor[i].id, SPD_MODE) != 0U;
         }
+        dm_motor_begin_enable();
         /* 失能查询与使能后的高速反馈跨越不同采样周期，首帧只建立积分起点。 */
         memset(chassis_move.sampled, 0, sizeof(chassis_move.sampled));
         chassis_move.enable_ms = now;
@@ -576,12 +564,10 @@ void chassis_task_tick(uint32_t now)
 
     chassis_read_command(now);
     InsSample imu = {0};
-    const bool fresh = BMI088_ins_read(now, &imu);
+    const bool fresh = BMI088_ins_read(&imu);
     HeadingEskf *heading = &chassis_move.heading;
     const bool imu_ready = HeadingEskf_Update(heading, fresh ? &imu : NULL,
         wheel_observation(now, healthy, wheels));
-    if (imu_ready) {detect_hook(BOARD_GYRO_TOE, now);}
-    detect_tick(now);
     if (!imu_ready && chassis_move.core.mode == CHASSIS_MODE_ENABLE)
     {
         ChassisCore_ZeroCommand(&chassis_move.core);

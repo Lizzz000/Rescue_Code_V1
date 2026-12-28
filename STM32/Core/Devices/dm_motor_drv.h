@@ -187,6 +187,7 @@ typedef struct
     uint32_t rx_cnt;
     uint32_t last_rx_tick;
     uint8_t online;
+    uint8_t after_enable; /* 本次使能请求之后收到的有效反馈 */
 } motor_fbpara_t;
 
 /* 电机参数设置结构体 */

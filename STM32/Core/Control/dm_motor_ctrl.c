@@ -4,11 +4,40 @@
 
 motor_t motor[num];
 
+/* 单核上 CAN1_RX0 是唯一生产者，只写当前槽。主循环先一次切换槽号，
+ * 再按到达顺序解析上一槽，避免中断修改正在使用的反馈和寄存器状态。 */
+typedef struct
+{
+    uint32_t stamp_ms;
+    uint16_t id;
+    uint8_t dlc;
+    uint8_t enable_epoch;
+    uint8_t data[8];
+} MotorRxFrame;
+
+typedef struct
+{
+    MotorRxFrame frames[16]; /* 1 Mbps 下足以容纳一拍内的完整三轮回包和寄存器应答 */
+    unsigned count;
+    uint8_t overflow;
+} MotorRxBatch;
+
+static volatile MotorRxBatch rx_batches[2];
+static volatile unsigned rx_active;
+static volatile uint8_t enable_epoch;
+
 void dm_motor_init(void)
 {
     uint8_t i;
 
     memset(motor, 0, sizeof(motor));
+    rx_active = 0U;
+    enable_epoch = 0U;
+    for (i = 0U; i < 2U; ++i)
+    {
+        rx_batches[i].count = 0U;
+        rx_batches[i].overflow = 0U;
+    }
 
     /*
      * User-confirmed 3x DM-H3510 layout on CAN1 (1 Mbps):
@@ -306,7 +335,16 @@ void dm_motor_set_psi(motor_num idx, float pos, float vel, float cur)
     motor[idx].ctrl.cur_set = cur;
 }
 
-void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_tick)
+void dm_motor_begin_enable(void)
+{
+    /* 三帧使能都发出后划界。换槽后、发出前收到的旧帧仍可用于诊断，
+     * 但不能作为此次使能的确认。每个原始帧至多保留到下一拍。 */
+    ++enable_epoch;
+    for (unsigned i = 0U; i < num; ++i) {motor[i].para.after_enable = 0U;}
+}
+
+static void decode_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_tick,
+                         uint8_t received_epoch)
 {
     if ((m == NULL) || (rx_data == NULL) || (dlc < 4U))
     {
@@ -355,6 +393,12 @@ void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_t
     m->para.rx_cnt++;
     m->para.last_rx_tick = now_tick;
     m->para.online = 1U;
+    m->para.after_enable = (received_epoch == enable_epoch);
+}
+
+void dm_motor_rx_frame(motor_t *m, uint8_t *rx_data, uint8_t dlc, uint32_t now_tick)
+{
+    decode_frame(m, rx_data, dlc, now_tick, enable_epoch);
 }
 
 void dm_motor_poll_online(uint32_t now_tick)
@@ -370,29 +414,48 @@ void dm_motor_poll_online(uint32_t now_tick)
     }
 }
 
-void can1_rx_callback(void)
+void can1_rx_callback(uint32_t now_ms)
 {
-    uint16_t rec_id = 0U;
-    uint8_t rx_data[8] = {0};
-    uint8_t dlc = canx_receive(&hcan1, &rec_id, rx_data);
-    uint32_t now_tick = 0U;
-    uint8_t i;
+    MotorRxFrame frame = {.stamp_ms = now_ms, .enable_epoch = enable_epoch};
+    frame.dlc = canx_receive(&hcan1, &frame.id, frame.data);
+    if (frame.dlc != 4U && frame.dlc != 8U) {return;}
 
-#ifndef DM_MOTOR_HOST_TEST
-    now_tick = HAL_GetTick();
-#endif
-
-    if (dlc == 0U)
+    volatile MotorRxBatch *batch = &rx_batches[rx_active];
+    const unsigned n = batch->count;
+    if (n >= sizeof(batch->frames) / sizeof(batch->frames[0]))
     {
+        batch->overflow = 1U;
         return;
     }
+    batch->frames[n] = frame;
+    batch->count = n + 1U;
+}
 
-    for (i = 0U; i < num; ++i)
+void dm_motor_process_rx(void)
+{
+    const unsigned take = rx_active;
+    rx_active = take ^ 1U;
+    volatile MotorRxBatch *batch = &rx_batches[take];
+    if (batch->overflow)
     {
-        if (rec_id == motor[i].mst_id)
+        /* 不使用截断批次刷新在线状态，寄存器请求沿用原超时重试。 */
+        for (unsigned i = 0U; i < num; ++i) {motor[i].para.online = 0U;}
+        batch->overflow = 0U;
+    }
+    else
+    {
+        for (unsigned k = 0U; k < batch->count; ++k)
         {
-            dm_motor_rx_frame(&motor[i], rx_data, dlc, now_tick);
-            return;
+            MotorRxFrame frame = batch->frames[k];
+            for (unsigned i = 0U; i < num; ++i)
+            {
+                if (frame.id == motor[i].mst_id)
+                {
+                    decode_frame(&motor[i], frame.data, frame.dlc, frame.stamp_ms, frame.enable_epoch);
+                    break;
+                }
+            }
         }
     }
+    batch->count = 0U;
 }

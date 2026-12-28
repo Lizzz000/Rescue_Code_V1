@@ -230,10 +230,6 @@ def main() -> int:
         ], env)
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
-            *core_includes, '-fsyntax-only', '../STM32/Core/Bsp/chassis_hal_hooks.h',
-        ], env)
-        _run([
-            gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
             *core_includes, '-fsyntax-only', '../STM32/Core/Control/chassis_core.h',
         ], env)
 
@@ -241,6 +237,7 @@ def main() -> int:
         ins_command = [
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror',
             *core_includes,
+            '../STM32/Core/Control/chassis_core.c',
             '../STM32/Core/Algorithm/quaternion_ins.c',
             '../STM32/Core/Algorithm/heading_eskf.c',
         ]
@@ -263,7 +260,7 @@ def main() -> int:
         ], env)
         _run([str(dm_exe)], env)
 
-        # 仅本目标使用模拟寄存器。不要将桩 main.h 加入 core_includes。
+        # UART 和 ADC 各自使用独立的模拟寄存器，不把桩 main.h 加入 core_includes。
         uart_exe = tmp_dir / 'test_bsp_usart.exe'
         _run([
             gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', '-DBSP_UART_HOST_TEST',
@@ -274,10 +271,19 @@ def main() -> int:
         ], env)
         _run([str(uart_exe)], env)
 
+        adc_exe = tmp_dir / 'test_bsp_adc.exe'
+        _run([
+            gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', '-DBSP_ADC_HOST_TEST',
+            '-I', '../tools/protocol/adc', '-I', '../STM32/Core/Bsp',
+            '../STM32/Core/Bsp/bsp_adc.c', '../tools/protocol/adc/test_bsp_adc.c',
+            '-o', str(adc_exe),
+        ], env)
+        _run([str(adc_exe)], env)
+
         # Jetson 编解码器与 C 板生产代码互通，只有串口与 CAN 外设用桩替换。
         motor_objects = []
         for folder, name in (('Devices', 'dm_motor_drv'), ('Control', 'dm_motor_ctrl'),
-                             ('Task', 'detect_task'), ('Task', 'chassis_task')):
+                             ('Control', 'chassis_core'), ('Task', 'chassis_task')):
             obj = tmp_dir / f'{name}.o'
             _run([
                 gcc, '-std=c99', '-Wall', '-Wextra', '-Werror', '-DDM_MOTOR_HOST_TEST',

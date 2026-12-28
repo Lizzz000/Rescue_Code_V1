@@ -29,13 +29,20 @@ static void mock_tx_reset(void)
     memset(g_tx_len, 0, sizeof(g_tx_len));
 }
 
-static void mock_inject_rx(uint16_t std_id, const uint8_t *data, uint8_t dlc)
+static void mock_rx_irq(uint16_t std_id, const uint8_t *data, uint8_t dlc, uint32_t now)
 {
     g_rx_id = std_id;
     g_rx_dlc = dlc;
+    assert(dlc <= sizeof(g_rx_data));
     memset(g_rx_data, 0, sizeof(g_rx_data));
     memcpy(g_rx_data, data, dlc);
-    can1_rx_callback();
+    can1_rx_callback(now);
+}
+
+static void mock_inject_rx(uint16_t std_id, const uint8_t *data, uint8_t dlc)
+{
+    mock_rx_irq(std_id, data, dlc, 0U);
+    dm_motor_process_rx();
 }
 
 uint8_t canx_send_data(hcan_t *hcan, uint16_t id, uint8_t *data, uint32_t len)
@@ -307,6 +314,74 @@ static void test_ack_and_feedback_tick_wrap(void)
     assert(!m->para.online);
 }
 
+static void test_rx_snapshot(void)
+{
+    const float vmax = 40.0f;
+    uint8_t ack[8] = {0x01, 0x00, 0x33, RID_VMAX};
+    uint8_t fb[8] = {0x11, 0x80, 0x00, 0x7F, 0xF8, 0x00, 40, 31};
+    motor_t *m = &motor[Motor1];
+    dm_motor_init();
+    mock_tx_reset();
+    assert(read_motor_data(m->id, RID_VMAX) == 0U);
+    memcpy(&ack[4], &vmax, sizeof(vmax));
+    mock_rx_irq(0x11U, ack, 8U, UINT32_MAX - 1U);
+    mock_rx_irq(0x11U, fb, 8U, UINT32_MAX);
+    mock_rx_irq(0x11U, ack, 8U, 0U);
+    assert(m->tmp.pending_reg_cmd && m->tmp.VMAX == DM_H3510_VMAX);
+    assert(!m->para.online && m->para.rx_cnt == 0U);
+    dm_motor_process_rx();
+    assert(!m->tmp.pending_reg_cmd && m->tmp.VMAX == vmax);
+    assert(m->tmp.last_reg_ack_ms == UINT32_MAX - 1U);
+    assert(m->para.online && m->para.rx_cnt == 1U && m->para.last_rx_tick == UINT32_MAX);
+    dm_motor_process_rx();
+    assert(m->para.rx_cnt == 1U);
+
+    for (uint32_t tick = 1U; tick <= 1000U; ++tick)
+    {
+        for (unsigned i = 0U; i < num; ++i)
+        {
+            fb[0] = (uint8_t)(0x11U + i);
+            mock_rx_irq(motor[i].mst_id, fb, 8U, tick);
+            assert(motor[i].para.last_rx_tick != tick);
+        }
+        dm_motor_process_rx();
+        for (unsigned i = 0U; i < num; ++i)
+        {
+            assert(motor[i].para.online && motor[i].para.last_rx_tick == tick);
+            assert(motor[i].para.rx_cnt == tick + (i == Motor1));
+        }
+    }
+
+    /* 超量回包导致的残缺快照必须整批丢弃，随后仍能从新样本恢复。 */
+    fb[0] = 0x11U;
+    for (unsigned i = 0U; i < 32U; ++i) {mock_rx_irq(0x11U, fb, 8U, 1001U);}
+    assert(m->para.online && m->para.rx_cnt == 1001U);
+    dm_motor_process_rx();
+    for (unsigned i = 0U; i < num; ++i) {assert(!motor[i].para.online);}
+    mock_rx_irq(0x11U, fb, 8U, 1002U);
+    dm_motor_process_rx();
+    assert(m->para.online && m->para.rx_cnt == 1002U && m->para.last_rx_tick == 1002U);
+    dm_motor_process_rx();
+    assert(m->para.online && m->para.rx_cnt == 1002U);
+
+    /* 同毫秒、同载荷的两帧跨越使能边界。代次回绕后仍需新确认。 */
+    for (uint32_t tick = 1003U; tick < 1303U; ++tick)
+    {
+        mock_rx_irq(0x11U, fb, 8U, tick);
+        dm_motor_begin_enable();
+        dm_motor_process_rx();
+        assert(m->para.last_rx_tick == tick && !m->para.after_enable);
+        mock_rx_irq(0x11U, fb, 8U, tick);
+        dm_motor_process_rx();
+        assert(m->para.last_rx_tick == tick && m->para.after_enable);
+    }
+    fb[0] = (uint8_t)((DM_ERR_OVERLOAD << 4) | 1U);
+    mock_rx_irq(0x11U, fb, 8U, 1303U);
+    dm_motor_begin_enable();
+    dm_motor_process_rx();
+    assert(m->para.state == DM_ERR_OVERLOAD && !m->para.after_enable);
+}
+
 int main(void)
 {
     test_init_and_limits();
@@ -314,6 +389,7 @@ int main(void)
     test_commands_and_modes();
     test_reg_ack_disambiguation_and_feedback();
     test_ack_and_feedback_tick_wrap();
+    test_rx_snapshot();
     printf("test_dm_h3510_protocol PASSED\n");
     return 0;
 }

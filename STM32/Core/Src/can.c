@@ -48,8 +48,8 @@ void HAL_CAN_MspInit(CAN_HandleTypeDef *canHandle)
         GPIO_InitStruct.Alternate = GPIO_AF9_CAN1;
         HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
-        /* 与 TIM3 同级，控制拍读取三轮数据时不会被 CAN 回调改写。 */
-        HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 2, 0);
+        /* 优先收走硬件 FIFO，电机状态只由主循环更新。 */
+        HAL_NVIC_SetPriority(CAN1_RX0_IRQn, 1, 0);
         HAL_NVIC_EnableIRQ(CAN1_RX0_IRQn);
     }
 }

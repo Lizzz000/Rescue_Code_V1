@@ -3,12 +3,17 @@
 #include "tim.h"
 #include "gpio.h"
 
+#include "bsp_adc.h"
 #include "bsp_can.h"
 #include "bsp_dwt.h"
 #include "bsp_usart.h"
 #include "chassis_task.h"
+#include "dm_motor_ctrl.h"
+#include <stdbool.h>
 
 void SystemClock_Config(void);
+
+static volatile bool control_pending;
 
 static void watchdog_reload(void)
 {
@@ -34,9 +39,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM3)
     {
-        chassis_task_tick(HAL_GetTick());
-        bsp_usart_debug_tick();
-        watchdog_reload();
+        control_pending = true;
     }
 }
 
@@ -64,7 +67,25 @@ int main(void)
     }
     while (1)
     {
-        __WFI();
+        /* PRIMASK 使检查和休眠之间到来的中断保持挂起并唤醒 WFI。
+         * 主循环落后时只处理最新一拍，避免连发过时的三轮命令。 */
+        __disable_irq();
+        if (!control_pending)
+        {
+            __DSB();
+            __WFI();
+            __enable_irq();
+            continue;
+        }
+        control_pending = false;
+        __enable_irq();
+
+        dm_motor_process_rx();
+        const uint32_t now = HAL_GetTick();
+        bsp_adc_tick(now);
+        chassis_task_tick(now);
+        bsp_usart_debug_tick();
+        watchdog_reload();
     }
 }
 

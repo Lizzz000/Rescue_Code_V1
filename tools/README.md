@@ -8,9 +8,10 @@
 | `tools/protocol/serial_codec_cli.py` | 串口 v2 协议帧编解码与 Golden Hex Vectors 自检（`self-test`） |
 | `tools/protocol/mock_stm32_chassis.py` | 虚拟底盘串口模拟器（Linux/WSL2 pty 闭环；Windows 支持 `--self-test`） |
 | `tools/protocol/test_motor_loop.cpp` | Jetson 编解码、C 板控制拍、三轮运动学、达妙 CAN 配置重试与编码器回绕 |
-| `tools/protocol/test_dm_h3510_protocol.c` | DM-H3510 控制帧、寄存器读写回包匹配、反馈解码与离线判定 |
+| `tools/protocol/test_dm_h3510_protocol.c` | DM-H3510 控制帧、寄存器读写回包匹配、双缓冲快照、计时回绕、溢出恢复和离线判定 |
 | `tools/protocol/test_heading.c` | 航向 ESKF 静止零偏、重复 IMU 快照、丢采和异常航向保护 |
-| `tools/protocol/uart/test_bsp_usart.c` | 模拟双串口寄存器，检查遥测镜像、收发并行、拥塞和接收错误恢复 |
+| `tools/protocol/uart/test_bsp_usart.c` | 模拟 USART1 DMA 环、空闲中断、收发并行、覆盖和错误恢复，核验 USART6 遥测镜像 |
+| `tools/protocol/adc/test_bsp_adc.c` | 模拟 ADC1、ADC3 异步转换，检查出厂校准、分组平均、超时和异常恢复 |
 | `tools/protocol/test_stm32_c99_protocol.c` | 纯 C99 运动学、IMU 校准和温控、电机故障联锁、指令看门狗与 [5 组串口 v2 标准向量](../docs/serial_protocol_v2.md) |
 | `tools/sim/ros2_sim_harness.py` | 2027 场地路线预览（`--preview`）、自检（`--self-test`）、ROS 2 闭环与 Gazebo Harmonic 闭环 |
 | `tools/sim/gazebo_backend.py` / `gazebo_robot.py` / `gazebo_world.py` | Gazebo Sim 场地生成、三轮全向车体 SDF 与传输后端 |

@@ -32,8 +32,6 @@ typedef struct
     uint32_t stamp_ms;
     uint32_t time_us; /* 累加有效 DWT 步长，用于区分同一毫秒内的两次采样 */
     float yaw_rad;
-    float pitch_rad;
-    float roll_rad;
     float yaw_rate_rad_s;
     float temp_c;
     bool ready;
@@ -86,6 +84,9 @@ typedef struct
 } QuaternionInsState;
 
 void QuaternionINS_Init(QuaternionInsState *ins);
+/* 按需从同一份已更新的四元数计算倾角。未完成校准或姿态故障时返回 NAN。 */
+float QuaternionINS_PitchRad(const QuaternionInsState *ins);
+float QuaternionINS_RollRad(const QuaternionInsState *ins);
 /* 原地检查角度与角速度的一致性。持续跳变锁存至重新初始化。 */
 bool InsYawGuard_Update(InsYawGuard *guard, InsSample *sample, float dt_s);
 
