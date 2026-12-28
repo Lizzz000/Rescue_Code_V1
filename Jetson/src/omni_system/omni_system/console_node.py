@@ -124,26 +124,31 @@ class OmniConsoleNode(Node):
         self.get_logger().warn(message)
         self.web.update_telemetry({'last_action_error': message})
 
+    def _action_failed(self, message: str, mode_request: int | None) -> None:
+        if mode_request is not None and not self.web.mode_rejected(mode_request):
+            return
+        self._report_action_error(message)
+
     def _attach_result_logger(self, future, label: str, *, release_teleop: bool = False,
                               mode_request: int | None = None) -> None:
         def _done(fut) -> None:
             try:
                 res = fut.result()
             except Exception as exc:
-                self._report_action_error(f'{label} failed: {exc}')
+                self._action_failed(f'{label} failed: {exc}', mode_request)
                 return
             if res is None:
-                self._report_action_error(f'{label}: empty response')
+                self._action_failed(f'{label}: empty response', mode_request)
                 return
-            ok = getattr(res, 'accepted', getattr(res, 'success', True))
+            ok = getattr(res, 'accepted', getattr(res, 'success', mode_request is None))
             if not ok:
                 detail = getattr(res, 'message', 'rejected')
-                self._report_action_error(f'{label} rejected: {detail}')
+                self._action_failed(f'{label} rejected: {detail}', mode_request)
             else:
+                if mode_request is not None and not self.web.mode_accepted(mode_request):
+                    return
                 if release_teleop:
                     self.teleop.release(time.monotonic())
-                if mode_request is not None:
-                    self.web.mode_accepted(mode_request)
                 self.web.update_telemetry({'last_action_error': ''})
         future.add_done_callback(_done)
 
@@ -259,7 +264,7 @@ class OmniConsoleNode(Node):
         if mode == DriveMode.ESTOP:
             self.teleop.release(time.monotonic())
         if SetDriveMode is None or not self.mode_client.service_is_ready():
-            self._report_action_error('drive_mode service unavailable')
+            self._action_failed('drive_mode service unavailable', request_id)
             return
         req = SetDriveMode.Request()
         req.mode = int(mode)
@@ -288,7 +293,7 @@ class OmniConsoleNode(Node):
     def _call_clear_estop(self, request_id: int) -> None:
         self.teleop.release(time.monotonic())
         if Trigger is None or not self.clear_estop_client.service_is_ready():
-            self._report_action_error('clear_estop service unavailable')
+            self._action_failed('clear_estop service unavailable', request_id)
             return
         self._attach_result_logger(
             self.clear_estop_client.call_async(Trigger.Request()), 'clear_estop', mode_request=request_id)
@@ -312,23 +317,26 @@ class OmniConsoleNode(Node):
 
     def _on_tick(self) -> None:
         for kind, payload in self.web.poll_actions():
+            mode_request = None
             try:
                 if kind == 'drive_mode':
-                    self._call_drive_mode(*payload)
+                    mode, mode_request = payload
+                    self._call_drive_mode(mode, mode_request)
                 elif kind == 'gripper':
                     action, target_deg = payload
                     self._call_gripper(action, target_deg)
                 elif kind == 'clear_watchdog':
                     self._call_clear_wd()
                 elif kind == 'clear_estop':
-                    self._call_clear_estop(payload)
+                    mode_request = payload
+                    self._call_clear_estop(mode_request)
                 elif kind == 'mission':
                     self._call_mission(payload)
                 elif kind == 'lifecycle':
                     cmd, target = payload
                     self._call_lifecycle(cmd, target)
             except Exception as exc:
-                self._report_action_error(f'action {kind} error: {exc}')
+                self._action_failed(f'action {kind} error: {exc}', mode_request)
         self._update_preview_subscription()
         if not self.web.manual_enabled():
             return

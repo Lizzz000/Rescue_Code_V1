@@ -223,15 +223,8 @@ void EXTI9_5_IRQHandler(void)
         {
             last_temp_c = Gyro_DecodeTempC(tbuf[2], tbuf[3]);
         }
-        if (last_temp_c >= -40.0f && last_temp_c <= 85.0f)
-        {
-            imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, last_temp_c, 0.01f));
-        }
-        else
-        {
-            temp_ctrl.iout = 0.0f;
-            imu_pwm_set(0U);
-        }
+        /* 温控器在读温失败或超温时清除积分，本拍直接写零占空比。 */
+        imu_pwm_set(Gyro_TempCtrlStep(&temp_ctrl, last_temp_c, 0.01f));
     }
 
     InsSample sample = QuaternionINS_Update(

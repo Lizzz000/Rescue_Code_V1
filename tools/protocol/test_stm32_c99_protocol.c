@@ -839,6 +839,19 @@ static void test_precision_and_safety_hardening(void)
         assert(Gyro_TempCtrlStep(&tc, 25.0f, 0.01f) == (uint16_t)GYRO_TEMP_PWM_MAX);
         assert(Gyro_TempCtrlStep(&tc, 45.0f, 0.01f) == 0U);
         assert(tc.iout >= 0.0f && tc.iout <= GYRO_TEMP_IOUT_MAX);
+
+        /* One sensor step below 50 C still uses PI. At the limit, clear any stored heat demand. */
+        assert(Gyro_TempCtrlStep(&tc, -40.0f, 0.01f) == (uint16_t)GYRO_TEMP_PWM_MAX);
+        assert(Gyro_TempCtrlStep(&tc, 49.875f, 0.01f) == 0U && tc.iout > 0.0f);
+        const float cutoff[] = {50.0f, 50.125f, 85.0f, -40.125f, NAN, INFINITY, -INFINITY};
+        for (size_t i = 0; i < sizeof(cutoff) / sizeof(cutoff[0]); ++i)
+        {
+            tc.iout = GYRO_TEMP_IOUT_MAX;
+            assert(Gyro_TempCtrlStep(&tc, cutoff[i], 0.01f) == 0U);
+            assert(tc.iout == 0.0f);
+            assert(Gyro_TempCtrlStep(&tc, 40.0f, 0.01f) == 0U);
+        }
+        assert(Gyro_TempCtrlStep(&tc, 39.0f, 0.01f) > 0U);
     }
 
     /* 7d. 6-axis Quaternion INS: 3-axis bias, tilted-board gravity-aligned yaw rate & accel shock gating */

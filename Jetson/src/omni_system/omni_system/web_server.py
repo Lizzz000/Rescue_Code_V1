@@ -158,7 +158,7 @@ class ConsoleWebServer:
             self._revoke_manual(now)
 
     def _queue_mode(self, mode: int, *, clear_estop: bool = False) -> None:
-        # HTTP 请求先撤销租约，服务返回成功且后续遥测确认模式后才能重新接管。
+        # 请求先撤销租约。成功后等待新遥测确认，失败时按当前底盘状态重新判断。
         with self._telemetry_lock:
             self._revoke_manual(time.monotonic())
             self._mode_request += 1
@@ -168,11 +168,36 @@ class ConsoleWebServer:
             else:
                 self._actions.put(('drive_mode', (mode, self._mode_request)))
 
-    def mode_accepted(self, request_id: int) -> None:
+    def mode_accepted(self, request_id: int) -> bool:
         with self._telemetry_lock:
             # 迟到的旧应答不能解除新请求的闭锁。
-            if request_id == self._mode_request:
-                self._mode_accepted = request_id
+            if request_id != self._mode_request or self.telemetry['pending_mode'] is None:
+                return False
+            self._mode_accepted = request_id
+            return True
+
+    def mode_rejected(self, request_id: int) -> bool:
+        with self._telemetry_lock:
+            if (request_id != self._mode_request or self.telemetry['pending_mode'] is None
+                    or request_id == self._mode_accepted):
+                return False
+            now = time.monotonic()
+            self._expire_chassis(now)
+            self.telemetry['pending_mode'] = None
+            self._refresh_manual(now)
+            return True
+
+    def _refresh_manual(self, now: float) -> None:
+        # 调用方持有遥测锁。纯遥控档没有任务节点，自动搬运时必须先确认接管。
+        mode = self.telemetry['drive_mode']
+        enabled = (
+            self.telemetry['link_online'] and self.telemetry['imu_ready']
+            and not self.telemetry['motor_fault'] and not self.telemetry['watchdog_latched']
+            and self.telemetry['pending_mode'] is None
+            and (mode == DriveMode.TELEOP_ONLY or (self._teleop_profile and mode == DriveMode.AUTO)))
+        if not enabled and self.telemetry['manual_enabled']:
+            self._revoke_manual(now)
+        self.telemetry['manual_enabled'] = enabled
 
     def update_telemetry(self, patch: dict) -> None:
         with self._telemetry_lock:
@@ -197,16 +222,7 @@ class ConsoleWebServer:
                 self.telemetry['pending_mode'] = None
             if any(k in patch for k in ('drive_mode', 'link_online', 'imu_ready',
                                          'motor_fault', 'watchdog_latched')):
-                # 纯遥控档没有任务节点。自动搬运时必须由底盘确认接管后才能调试。
-                mode = self.telemetry['drive_mode']
-                enabled = (
-                    self.telemetry['link_online'] and self.telemetry['imu_ready']
-                    and not self.telemetry['motor_fault'] and not self.telemetry['watchdog_latched']
-                    and self.telemetry['pending_mode'] is None
-                    and (mode == DriveMode.TELEOP_ONLY or (self._teleop_profile and mode == DriveMode.AUTO)))
-                if not enabled and self.telemetry['manual_enabled']:
-                    self._revoke_manual(now)
-                self.telemetry['manual_enabled'] = enabled
+                self._refresh_manual(now)
 
     def manual_enabled(self) -> bool:
         with self._telemetry_lock:

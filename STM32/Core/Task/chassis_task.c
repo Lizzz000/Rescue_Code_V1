@@ -223,7 +223,7 @@ static void sample_wheel(unsigned i, uint32_t stamp, float rad_s)
  * 低速噪声，保持对慢转、失能滑行与回弹的响应。用 CAN 时间，不以缓存续期。 */
 static float measured_wheel_rate(unsigned i, const motor_fbpara_t *fb)
 {
-    const int delta = fb->p_int - chassis_move.encoder_anchor[i];
+    const int16_t delta = (int16_t)((uint16_t)fb->p_int - (uint16_t)chassis_move.encoder_anchor[i]);
     if (!chassis_move.sampled[i] || delta < -WHEEL_QUIET_COUNTS || delta > WHEEL_QUIET_COUNTS ||
         fabsf(fb->vel) > WHEEL_NOISE_RAD_S ||
         fb->last_rx_tick - chassis_move.sample_ms[i] > DM_MOTOR_OFFLINE_MS)

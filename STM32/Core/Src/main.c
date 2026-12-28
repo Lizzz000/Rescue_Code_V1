@@ -10,12 +10,33 @@
 
 void SystemClock_Config(void);
 
+static void watchdog_reload(void)
+{
+    IWDG->KR = 0xAAAAU;
+}
+
+static void watchdog_start(void)
+{
+    /* LSI nominally 32 kHz, /32 and 200 counts give about 200 ms. */
+    IWDG->KR = 0xCCCCU;
+    IWDG->KR = 0x5555U;
+    IWDG->PR = IWDG_PR_PR_1 | IWDG_PR_PR_0;
+    IWDG->RLR = 200U - 1U;
+    const uint32_t start = HAL_GetTick();
+    while ((IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U)
+    {
+        if (HAL_GetTick() - start > 5U) {Error_Handler();}
+    }
+    watchdog_reload();
+}
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == TIM3)
     {
         chassis_task_tick(HAL_GetTick());
         bsp_usart_debug_tick();
+        watchdog_reload();
     }
 }
 
@@ -35,6 +56,8 @@ int main(void)
     chassis_task_init();
     bsp_can_init();
     bsp_usart_init();
+    /* All blocking power-up and BMI088 reset delays have completed. */
+    watchdog_start();
     if (HAL_TIM_Base_Start_IT(&htim3) != HAL_OK)
     {
         Error_Handler();
@@ -85,6 +108,7 @@ void SystemClock_Config(void)
 void Error_Handler(void)
 {
     __disable_irq();
+    TIM10->CCR1 = 0U;
     while (1)
     {
     }

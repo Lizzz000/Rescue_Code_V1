@@ -65,6 +65,7 @@ static inline GyroSample Gyro_Decode(GyroBias *bias, uint32_t now_ms, const uint
 
 /* BMI088 加速度计内置温度寄存器 (0x22/0x23) 11 位补码解码，对齐 INS 例程。 */
 #define GYRO_TEMP_TARGET_C     40.0f
+#define GYRO_TEMP_SHUTOFF_C    50.0f
 #define GYRO_TEMP_KP           1000.0f
 #define GYRO_TEMP_KI           20.0f
 #define GYRO_TEMP_IOUT_MAX     300.0f
@@ -88,10 +89,14 @@ static inline float Gyro_DecodeTempC(uint8_t temp_msb, uint8_t temp_lsb)
 /* 恒温 PI 控制器，输出限幅到 [0, GYRO_TEMP_PWM_MAX]（TIM10 ARR=4999）。 */
 static inline uint16_t Gyro_TempCtrlStep(GyroTempCtrl *ctrl, float temp_c, float dt_s)
 {
-    if (!ctrl || !(dt_s > 0.0f))
+    if (!ctrl) {return 0U;}
+    /* 仅允许有效且低于关断阈值的温度进入 PI，读温失败时 temp_c 为 NaN。 */
+    if (!(temp_c >= -40.0f && temp_c < GYRO_TEMP_SHUTOFF_C))
     {
+        ctrl->iout = 0.0f;
         return 0U;
     }
+    if (!(dt_s > 0.0f)) {return 0U;}
     const float err = GYRO_TEMP_TARGET_C - temp_c;
     ctrl->iout += GYRO_TEMP_KI * err * dt_s;
     if (ctrl->iout > GYRO_TEMP_IOUT_MAX)

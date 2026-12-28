@@ -153,6 +153,41 @@ static void eskf_drift(void)
     }
 }
 
+static void eskf_repeated_snapshot(void)
+{
+    HeadingEskf f = {0};
+    InsSample s = {.ready = true, .yaw_rate_rad_s = 0.004f};
+    assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+    /* 100 Hz 三轮回包；第 401 ms 的回包在 TIM3 重读同一 EXTI 快照时才到。 */
+    for (unsigned ms = 1; ms <= 411; ++ms)
+    {
+        s.time_us = ms * 1000U;
+        s.yaw_rad = ms * 0.000004f;
+        const bool fresh = ms % 10 == 1 && ms != 401;
+        assert(HeadingEskf_Update(&f, &s, fresh ? WHEELS_STOPPED : WHEELS_WAITING));
+        if (ms == 401)
+        {
+            const HeadingEskf before = f;
+            assert(before.average_us >= 100000U && before.bias_rad_s == 0.0f);
+            assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+            assert(f.quiet_us == before.quiet_us && f.average_us == before.average_us);
+            assert(f.angle_sum_rad == before.angle_sum_rad && f.bias_rad_s == before.bias_rad_s);
+        }
+    }
+    /* 同一快照不应提前融合；下一组回包应能完成本轮均值更新。 */
+    assert(f.bias_rad_s > 0.0f && f.average_us == 0U);
+    const uint32_t last_stop = f.last_stop_us;
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        s.time_us += 1000U;
+        s.predicted = i == 0;
+        s.yaw_rate_rad_s = i == 1 ? -2.0f * INS_BIAS_LIMIT_RAD_S : INS_BIAS_LIMIT_RAD_S;
+        assert(HeadingEskf_Update(&f, &s, WHEELS_WAITING));
+        assert(HeadingEskf_Update(&f, &s, WHEELS_STOPPED));
+        assert(f.last_stop_us == (i == 2 ? s.time_us : last_stop));
+    }
+}
+
 static void eskf_gates(void)
 {
     HeadingEskf f = {0};
@@ -288,6 +323,7 @@ int main(void)
     slow_rotation();
     yaw_guard();
     eskf_drift();
+    eskf_repeated_snapshot();
     eskf_gates();
     eskf_yaw_observation();
     puts("test_heading PASSED");

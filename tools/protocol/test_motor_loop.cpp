@@ -463,6 +463,19 @@ void testStationaryWheels()
   observe(32040, 2020);
   assert(wheels->rate_rad_s[0] < -0.5);
 
+  // 16 位位置码在零点两侧静置抖动。相对锚点 ±7 码仍静止，±8 码须恢复实测速度。
+  for (int n = 0; n < 20; ++n) {observe(n % 2 ? 1 : 65534, 2051);}
+  assert(wheels->rate_rad_s[0] == 0);
+  observe(5, 2051);  // 65534 + 7
+  assert(wheels->rate_rad_s[0] == 0);
+  observe(6, 2051);  // 65534 + 8，更新锚点
+  assert(wheels->rate_rad_s[0] > 0.06);
+  for (int n = 0; n < 12; ++n) {observe(6, 2044);}
+  observe(65535, 2044);  // 6 - 7
+  assert(wheels->rate_rad_s[0] == 0);
+  observe(65534, 2044);  // 6 - 8
+  assert(wheels->rate_rad_s[0] < -0.06);
+
   // 轮速量化在零速码，编码器仍在缓慢移动，不能把慢转当成静止零偏。
   boot();
   for (auto & m : motor) {m.tmp.VMAX = 40.0f;}

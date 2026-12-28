@@ -3,6 +3,7 @@ import math
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -72,6 +73,86 @@ def test_drive_mode_lease_release() -> None:
     assert len(errors) == 1
     node.teleop.set_command(0.4, 0, 0, 1.0)
     assert node.teleop.sample_to_publish(1.09).vx == 0
+
+
+def test_failed_mode_requests_restore_only_fresh_manual_control() -> None:
+    node = object.__new__(OmniConsoleNode)
+    node.teleop = TeleopState()
+    node._preview_qos = None
+    node.cmd_pub = Mock()
+    node.get_logger = Mock()
+    client = node.mode_client = node.clear_estop_client = Mock()
+    with patch('omni_system.web_server._DaemonThreadingHTTPServer'):
+        web = node.web = ConsoleWebServer(node.teleop, ROOT / 'web')
+
+    def submit(clear: bool, failure: str = ''):
+        client.service_is_ready.return_value = failure != 'unavailable'
+        client.call_async.side_effect = RuntimeError('send failed') if failure == 'send' else None
+        future = client.call_async.return_value = Future()
+        web._queue_mode(DriveMode.DISABLED if clear else DriveMode.AUTO, clear_estop=clear)
+        assert not web.manual_enabled()
+        node._on_tick()
+        return future
+
+    service = SimpleNamespace(Request=SimpleNamespace)
+    with patch('time.monotonic', return_value=10.0), patch.multiple(
+            'omni_system.console_node', SetDriveMode=service, Trigger=service, Twist=Mock()):
+        web.update_telemetry({'link_online': True, 'imu_ready': True, 'drive_mode': DriveMode.TELEOP_ONLY})
+        for clear in (True, False):
+            for failure in ('unavailable', 'send', 'failed', 'empty', 'rejected'):
+                assert web.manual_enabled()
+                node.teleop.set_command(0.3, 0.1, 0.2, 10.0)
+                web.update_telemetry({'last_action_error': ''})
+                future = submit(clear, failure)
+                if failure == 'failed':
+                    future.set_exception(RuntimeError('response failed'))
+                elif failure == 'empty':
+                    future.set_result(None)
+                elif failure == 'rejected':
+                    future.set_result(SimpleNamespace(success=False) if clear else SimpleNamespace(accepted=False))
+                status = web.snapshot_telemetry()
+                assert failure in status['last_action_error']
+                assert status['pending_mode'] is None and status['manual_enabled']
+                stopped = node.teleop.sample_to_publish(10.0)
+                assert (stopped.vx, stopped.vy, stopped.wz) == (0.0, 0.0, 0.0)
+                assert node.teleop.sample_to_publish(10.21) is None
+
+        old_mode = submit(False)
+        old_clear = submit(True)
+        latest = submit(False)
+        old_clear.set_result(SimpleNamespace(success=False))
+        assert web.snapshot_telemetry()['pending_mode'] == DriveMode.AUTO
+        assert not web.manual_enabled()
+        latest.set_result(SimpleNamespace(accepted=False, message='latest'))
+        assert web.manual_enabled()
+        fresh = node.teleop.set_command(0.2, 0, 0, 10.0)
+        old_mode.set_result(SimpleNamespace(accepted=True))
+        assert node.teleop.sample_to_publish(10.0) == fresh
+        assert 'latest' in web.snapshot_telemetry()['last_action_error']
+
+
+def test_rejected_mode_respects_chassis_gates() -> None:
+    with patch('omni_system.web_server._DaemonThreadingHTTPServer'):
+        web = ConsoleWebServer(TeleopState(), ROOT / 'web')
+    healthy = {'link_online': True, 'imu_ready': True, 'drive_mode': DriveMode.TELEOP_ONLY,
+               'motor_fault': False, 'watchdog_latched': False}
+    with patch('time.monotonic', return_value=10.0) as clock:
+        for blocked in ({'drive_mode': DriveMode.ESTOP}, {'drive_mode': DriveMode.AUTO},
+                        {'drive_mode': DriveMode.DISABLED}, {'link_online': False},
+                        {'imu_ready': False}, {'motor_fault': True}, {'watchdog_latched': True}, {}):
+            web.update_telemetry(healthy)
+            assert web.manual_enabled()
+            web._queue_mode(DriveMode.DISABLED, clear_estop=True)
+            _, request = web.poll_actions()[0]
+            if blocked:
+                web.update_telemetry(blocked)
+            else:
+                clock.return_value += 0.250  # 回包到达时遥测刚好过期
+            web.mode_rejected(request)
+            status = web.snapshot_telemetry()
+            assert status['pending_mode'] is None and not status['manual_enabled']
+            if not blocked:
+                assert not status['link_online']
 
 
 def test_web_server_validation_and_actions() -> None:
@@ -329,7 +410,10 @@ def test_http_chassis_bridge() -> None:
             assert not telemetry(drive_mode=0)['manual_enabled']
             mode(1)
             ack(False)
-            assert errors and not telemetry(drive_mode=1)['manual_enabled']
+            assert errors and node.web.snapshot_telemetry()['pending_mode'] is None
+            teleop(409)  # 申请手动失败，底盘仍为禁用
+            assert telemetry(drive_mode=1)['manual_enabled']
+            teleop(200)
             mode(0)
             ack()
             assert telemetry(drive_mode=0, wheels_valid=False)['command_seq'] is None
@@ -590,6 +674,8 @@ if __name__ == '__main__':
     test_lifecycle_partial_failure()
     test_teleop_state_lease_and_clamp()
     test_drive_mode_lease_release()
+    test_failed_mode_requests_restore_only_fresh_manual_control()
+    test_rejected_mode_respects_chassis_gates()
     test_web_server_validation_and_actions()
     test_manual_control_requires_takeover()
     test_chassis_silence_revokes_manual_control()

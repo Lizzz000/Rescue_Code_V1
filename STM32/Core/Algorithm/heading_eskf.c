@@ -184,7 +184,17 @@ bool HeadingEskf_Update(HeadingEskf *f, const InsSample *imu, WheelObservation w
     {
         const uint32_t us = imu->time_us - f->last_us;
         if (wheels == WHEELS_UNCERTAIN) {cancel_stop(f);}
-        if (us == 0U) {return true;} /* TIM3 可能再次读到同一 EXTI 快照 */
+        if (us == 0U)
+        {
+            /* TIM3 重读同一 EXTI 快照时，仍可能收到新一组三轮回包。
+             * 只刷新静止回包时间，不重复积分或提前融合均值。 */
+            if (wheels == WHEELS_STOPPED && !imu->predicted &&
+                fabsf(imu->yaw_rate_rad_s) <= INS_BIAS_LIMIT_RAD_S)
+            {
+                f->last_stop_us = imu->time_us;
+            }
+            return true;
+        }
         if (us >= INS_STALE_MS * 1000U)
         {
             f->tracking = false;
