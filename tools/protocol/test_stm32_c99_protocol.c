@@ -416,6 +416,46 @@ static void test_realtime_yaw_feedback(void)
     assert(st.cmd_wheel_mmps[0] == 0 && st.cmd_wheel_mmps[1] == 0 && st.cmd_wheel_mmps[2] == 0);
 }
 
+static void test_spin_feedback_direction(void)
+{
+    const float stopped[3] = {0};
+    for (int sign = -1; sign <= 1; sign += 2)
+    {
+        ChassisCoreState st;
+        ChassisVelocityCmd cmd = {0};
+        assert(ChassisCore_Init(&st, chassis_calibration));
+        cmd.mode = CHASSIS_MODE_ENABLE;
+        cmd.wz_mradps = (int16_t)(sign * 46);
+        ChassisCore_ApplyVelocity(&st, &cmd, 0U);
+
+        /* 实测 +46 / +705 mrad/s 原会修正到 -52.85 mrad/s，反向同理。 */
+        ChassisCore_Tick1kHz(&st, 1U, stopped, true, sign * 705);
+        assert(st.mode == CHASSIS_MODE_ENABLE && st.cmd_wz_mradps == cmd.wz_mradps);
+        for (size_t i = 0; i < 3; ++i) {assert(st.cmd_wheel_mmps[i] == 0.0f);}
+
+        /* 不重发命令，回落后按原增益恢复至同向 16 mrad/s。 */
+        ChassisCore_Tick1kHz(&st, 2U, stopped, true, sign * 246);
+        for (size_t i = 0; i < 3; ++i)
+        {
+            assert(fabsf(st.cmd_wheel_mmps[i] - sign * 1.6064f) < 1e-3f);
+        }
+        cmd.wz_mradps = (int16_t)(-sign * 46);
+        ChassisCore_ApplyVelocity(&st, &cmd, 3U);
+        assert(fabsf(st.cmd_wheel_mmps[0] + sign * 9.01592f) < 1e-3f);
+
+        /* 有前向或侧向平移时，仍允许角速度反馈跨零纠偏。 */
+        cmd.vx_mmps = sign > 0 ? 100 : 0;
+        cmd.vy_mmps = sign < 0 ? 100 : 0;
+        cmd.wz_mradps = (int16_t)(sign * 46);
+        ChassisCore_ApplyVelocity(&st, &cmd, 4U);
+        ChassisCore_Tick1kHz(&st, 4U, stopped, true, sign * 705);
+        float vx, vy, wz;
+        ChassisCore_ForwardKinematics(&st, st.cmd_wheel_mmps, &vx, &vy, &wz);
+        assert(fabsf(vx - cmd.vx_mmps) < 1e-3f && fabsf(vy - cmd.vy_mmps) < 1e-3f);
+        assert(fabsf(wz + sign * 52.85f) < 1e-3f);
+    }
+}
+
 static void test_missing_feedback_stops_odometry(void)
 {
     ChassisCoreState st;
@@ -989,6 +1029,7 @@ int main(void)
     test_calibrated_wheel_geometry();
     test_hand_turn_geometry();
     test_realtime_yaw_feedback();
+    test_spin_feedback_direction();
     test_missing_feedback_stops_odometry();
     test_yaw_wrap_and_gripper_lifecycle();
     test_gripper_retry();

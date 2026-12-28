@@ -564,6 +564,43 @@ void testSpeedReversalAndStop()
   for (const auto & m : motor) {assert(m.ctrl.vel_set == 0.0f);}
 }
 
+void testSpinCorrectionDoesNotReverse()
+{
+  for (const int direction : {1, -1}) {
+    boot();
+    gyro = direction * 160.0f;
+    command(ChassisMode::Enable, 0, 0, direction * 0.160);
+    checkSpecial(0xfc);
+    for (int i = 0; i < 3; ++i) {feedback(i, DM_STATE_ENABLE, 0);}
+    tick();
+    tick();
+    // 三轮原始 CAN 极性与逻辑自转相反，首个发送拍滤波系数为 0.5。
+    const double start = -direction * 0.5 * 0.160 * 100.4 / 35;
+    checkSpeed({start, start, start});
+
+    // spin2 末段及其镜像。46 + 0.15 × (46 − 705) = −52.85 mrad/s。
+    gyro = direction * 705.0f;
+    command(ChassisMode::Enable, 0, 0, direction * 0.046);
+    tick();
+    checkSpeed({0, 0, 0});
+    for (int i = 0; i < 4; ++i) {
+      tick();
+      tick();
+      checkSpeed({0, 0, 0});
+    }
+    assert(telemetry.stm32_enabled && telemetry.imu_ready && !telemetry.motor_fault);
+    assert(std::abs(telemetry.gyro_z_rad_s - direction * 0.705) < 1e-6);
+
+    // 同一陀螺仪读数下，明确反转仍须保留比例修正并输出反向速度。
+    command(ChassisMode::Enable, 0, 0, -direction * 0.046);
+    tick();
+    const double reverse = direction * 0.5 * (0.046 + 0.15 * (0.046 + 0.705)) * 100.4 / 35;
+    checkSpeed({reverse, reverse, reverse});
+    command(ChassisMode::Disable);
+    checkSpecial(0xfd);
+  }
+}
+
 void testStationaryWheels()
 {
   boot();
@@ -924,6 +961,7 @@ int main()
   testFrontWheelLimits();
   testStationaryWheels();
   testSpeedReversalAndStop();
+  testSpinCorrectionDoesNotReverse();
   testStandaloneHeading();
   testDelayedPower();
   runLoaded();

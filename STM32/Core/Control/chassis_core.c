@@ -283,6 +283,11 @@ static void ChassisCore_UpdateWheelCommand(ChassisCoreState *st)
     if (st->flags & CHASSIS_FLAG_IMU_READY)
     {
         wz += CHASSIS_YAW_RATE_KP * (st->cmd_wz_mradps - st->gyro_z_mradps);
+        /* 纯自转超速时只减到零。保留上位机目标，回落后继续跟踪。 */
+        if (st->cmd_vx_mmps == 0.0f && st->cmd_vy_mmps == 0.0f && wz * st->cmd_wz_mradps < 0.0f)
+        {
+            wz = 0.0f;
+        }
     }
     ChassisCore_InverseKinematics(st, st->cmd_vx_mmps, st->cmd_vy_mmps, wz, st->cmd_wheel_mmps);
     ChassisCore_ApplyMinWheelSpeed(st->cmd_wheel_mmps, st->min_wheel_mmps);
